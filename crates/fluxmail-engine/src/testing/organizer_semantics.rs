@@ -46,6 +46,7 @@ fn expense(status: ExpenseStatus) -> Expense {
         currency: "CNY".to_owned(),
         number: "AB-002".to_owned(),
         note: "Train".to_owned(),
+        ..Expense::default()
     }
 }
 

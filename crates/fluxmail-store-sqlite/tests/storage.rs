@@ -3112,6 +3112,7 @@ fn private_records_and_one_click_requests_return_only_with_their_own_mailbox() {
             note: "Station".to_owned(),
             currency: "CNY".to_owned(),
             hundredths: Some(400),
+            ..Expense::default()
         }),
         ..Default::default()
     };

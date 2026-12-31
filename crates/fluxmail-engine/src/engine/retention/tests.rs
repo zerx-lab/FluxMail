@@ -352,6 +352,7 @@ fn preview_and_automatic_deletion_keep_local_tasks_and_expenses_until_removed() 
                     number: "AC123".to_owned(),
                     currency: "CNY".to_owned(),
                     hundredths: Some(5248),
+                    ..Expense::default()
                 }),
                 ..Default::default()
             },

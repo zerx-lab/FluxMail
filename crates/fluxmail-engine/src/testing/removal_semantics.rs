@@ -93,6 +93,7 @@ fn removal_includes_parked_reminders_and_each_preserved_record_version_once() {
         hundredths: None,
         currency: "USD".into(),
         status: ExpenseStatus::Pending,
+        ..Expense::default()
     };
     db.set_message_record(
         held,

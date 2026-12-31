@@ -170,6 +170,7 @@ fn a_compared_receipt_is_renumbered_when_an_earlier_match_goes() {
             currency: String::new(),
             number: "TX-1".into(),
             note: String::new(),
+            ..Expense::default()
         }),
         ..Default::default()
     };
@@ -202,6 +203,7 @@ fn a_compared_receipt_stays_in_place_until_it_stops_matching() {
             currency: String::new(),
             number: "TX-1".into(),
             note: String::new(),
+            ..Expense::default()
         }),
         ..Default::default()
     };

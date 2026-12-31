@@ -702,6 +702,7 @@ fn removing_an_account_names_only_its_private_records_and_cancel_preserves_them(
             currency: "USD".to_owned(),
             number: "X123".to_owned(),
             note: String::new(),
+            ..Expense::default()
         }),
         ..Default::default()
     };
@@ -778,6 +779,7 @@ fn seed_receipt(dir: &Path) {
                     currency: "USD".to_owned(),
                     number: "TX-12".to_owned(),
                     note: "Trip".to_owned(),
+                    ..Expense::default()
                 }),
                 ..Default::default()
             },
@@ -2694,6 +2696,7 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
             currency: "USD".to_owned(),
             number: "TX-1".to_owned(),
             note: "Hotel".to_owned(),
+            ..Expense::default()
         }),
         other_expenses: vec![Expense {
             status: ExpenseStatus::Submitted,
@@ -2701,6 +2704,7 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
             currency: "CNY".to_owned(),
             number: "TX-2".to_owned(),
             note: "Lunch".to_owned(),
+            ..Expense::default()
         }],
     };
     db.set_message_record(id, &record).unwrap();

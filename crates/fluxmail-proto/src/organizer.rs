@@ -186,16 +186,26 @@ fn valid_line(text: &str, limit: usize) -> bool {
         })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpenseStatus {
+    #[default]
     Pending,
     Submitted,
     Reimbursed,
     Ignored,
 }
 
+/// A private, explicit association. Names survive device transfer, but a
+/// local MIME reference must be reselected on the destination device.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExpenseFile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::AttachmentRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Expense {
     pub status: ExpenseStatus,
     /// Decimal amount in hundredths. No currency conversion or floating point.
@@ -204,9 +214,44 @@ pub struct Expense {
     pub currency: String,
     pub number: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub originals: Vec<ExpenseFile>,
+    /// Independent invoices in the same mail. Stored as one versioned
+    /// value with the first invoice. Child entries cannot nest further.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional: Vec<Expense>,
 }
 
 impl Expense {
+    pub const MAX_LINES: usize = 50;
+    pub const MAX_ORIGINALS: usize = 20;
+
+    pub fn lines(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.additional)
+    }
+
+    pub fn line(&self, index: usize) -> Option<&Self> {
+        if index == 0 {
+            Some(self)
+        } else {
+            self.additional.get(index - 1)
+        }
+    }
+
+    /// A copy suitable for a one-invoice report. Never include the other
+    /// invoices, their private notes or their original-file references.
+    pub fn standalone(&self) -> Self {
+        Self {
+            status: self.status,
+            hundredths: self.hundredths,
+            currency: self.currency.clone(),
+            number: self.number.clone(),
+            note: self.note.clone(),
+            originals: self.originals.clone(),
+            additional: Vec::new(),
+        }
+    }
+
     /// Unicode White_Space, also used by SQL for numbers copied from PDFs.
     pub const NUMBER_SPACING: &str = concat!(
         "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}",
@@ -229,7 +274,8 @@ pub struct MessageRecord {
     pub task: Option<MailTask>,
     pub expense: Option<Expense>,
     /// Different work saved on another label of the same server message.
-    /// Only the primary task rings and only the primary expense is counted.
+    /// Only the primary task rings. Only the current expense and its
+    /// independent invoice lines are counted, never older versions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_tasks: Vec<MailTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -888,6 +934,7 @@ mod tests {
                 currency: "CNY".into(),
                 number: label.into(),
                 note: String::new(),
+                ..Expense::default()
             }),
             ..MessageRecord::default()
         };

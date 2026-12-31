@@ -45,6 +45,7 @@ fn current() -> MessageRecord {
             currency: "USD".into(),
             number: "Q4".into(),
             note: "Venue".into(),
+            ..Expense::default()
         }),
         ..Default::default()
     }

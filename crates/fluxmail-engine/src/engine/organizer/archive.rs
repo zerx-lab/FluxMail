@@ -74,6 +74,10 @@ struct Entry {
     /// Require a reader that preserves action items, including other copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     task_steps: bool,
+    /// Prevent readers predating independent invoices from silently
+    /// discarding additional lines or the names of their originals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    invoices: bool,
     record: MessageRecord,
     /// Old readers reject unknown entry fields rather than silently
     /// dropping actions. A notes-only archive keeps its original format.
@@ -167,6 +171,17 @@ impl Archive {
                 return Err(invalid());
             }
             validate(&entry.record)?;
+            if entry
+                .record
+                .expense
+                .iter()
+                .chain(&entry.record.other_expenses)
+                .flat_map(|bundle| bundle.lines())
+                .flat_map(|line| &line.originals)
+                .any(|file| file.source.is_some())
+            {
+                return Err(invalid());
+            }
         }
         Ok(file)
     }
@@ -290,7 +305,7 @@ impl Engine {
         let total = count(sources.len())?;
         let copies = by_key(&candidates, &folders);
         let mut entries = Vec::new();
-        for source in sources {
+        for mut source in sources {
             let (Some(key), Some(folder)) = (Key::of(&source), folders.get(&source.mailbox)) else {
                 continue;
             };
@@ -306,7 +321,26 @@ impl Engine {
                 continue;
             }
             validate(&source.record)?;
+            let mut invoices = false;
+            for bundle in source
+                .record
+                .expense
+                .iter_mut()
+                .chain(&mut source.record.other_expenses)
+            {
+                invoices |= !bundle.additional.is_empty() || !bundle.originals.is_empty();
+                for file in bundle.originals.iter_mut().chain(
+                    bundle
+                        .additional
+                        .iter_mut()
+                        .flat_map(|invoice| &mut invoice.originals),
+                ) {
+                    // Attachment IDs and MIME generations are device-local.
+                    file.source = None;
+                }
+            }
             entries.push(Entry {
+                invoices,
                 key,
                 folder: folder.path.clone(),
                 require_folder: group.distinct_objects,

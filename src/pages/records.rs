@@ -541,6 +541,7 @@ impl Fields {
                     hundredths,
                     currency,
                     note,
+                    ..record.expense.take().unwrap_or_default()
                 });
             }
         }

@@ -295,6 +295,7 @@ fn delegated_receipt_claims_and_native_status_confirmations_expire_on_switch() {
         currency: "EUR".to_owned(),
         hundredths: Some(1234),
         note: String::new(),
+        ..Expense::default()
     });
     db.set_message_record(MESSAGE, &row).unwrap();
     app.press("role:button[Receipts]").unwrap();

@@ -50,6 +50,7 @@ fn add(
                 currency: currency.to_owned(),
                 number: number.to_owned(),
                 note: "=Private booking".to_owned(),
+                ..Expense::default()
             }),
             ..Default::default()
         },

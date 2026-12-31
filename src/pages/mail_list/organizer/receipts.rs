@@ -338,6 +338,7 @@ async fn change(
                 hundredths: None,
                 currency: String::new(),
                 note: String::new(),
+                ..Expense::default()
             })
             .status = status;
         match state
@@ -379,6 +380,7 @@ mod tests {
             currency: currency.to_owned(),
             number: number.to_owned(),
             note: String::new(),
+            ..Expense::default()
         };
         let rows = [
             expense("USD", "AB-01", Some(22)),
@@ -409,6 +411,7 @@ mod tests {
             currency: "USD".to_owned(),
             hundredths: Some(100),
             note: String::new(),
+            ..Expense::default()
         };
         let ignored = Expense {
             status: ExpenseStatus::Ignored,
@@ -439,6 +442,7 @@ mod tests {
             currency: "USD".to_owned(),
             hundredths: Some(100),
             note: String::new(),
+            ..Expense::default()
         };
         let rows = [
             (first, Some(&ignored), 2),

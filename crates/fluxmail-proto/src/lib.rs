@@ -147,12 +147,12 @@ pub use operation::{
     MessageMove, OperationId, OperationKind, PendingOperation, UndoOutcome, UndoneMove,
 };
 pub use organizer::{
-    AttachmentCache, CleanupCriteria, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
-    LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
-    OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT, RecordAddition,
-    RecordArchive, RecordImport, RecordState, RecordStateCounts, SubscriptionFilter,
-    SubscriptionKey, TaskFilter, TaskLabelField, TaskStatus, TaskStep, TaskStepChange,
-    TaskStepSelection,
+    AttachmentCache, CleanupCriteria, CleanupFilter, Expense, ExpenseFile, ExpenseFilter,
+    ExpenseStatus, LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem,
+    OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT,
+    RecordAddition, RecordArchive, RecordImport, RecordState, RecordStateCounts,
+    SubscriptionFilter, SubscriptionKey, TaskFilter, TaskLabelField, TaskStatus, TaskStep,
+    TaskStepChange, TaskStepSelection,
 };
 pub use protocol::{Command, Event, Query, Response};
 pub use reminder::ReplyReminder;
