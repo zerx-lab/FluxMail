@@ -917,6 +917,14 @@ pub trait Storage: Send {
     /// The stored RFC 5322 identifiers for a reply, without fetching its body.
     fn message_links(&self, id: MessageId) -> Result<Option<ThreadLinks>, StorageError>;
 
+    /// Direct In-Reply-To links within this account, including sent copies
+    /// assigned to a different thread by the server.
+    fn direct_replies(
+        &self,
+        account: AccountId,
+        original: &str,
+    ) -> Result<Vec<MessageId>, StorageError>;
+
     /// The messages in `mailbox` that have one of `ids`, Message-IDs in the
     /// form [`ThreadLinks::message_id`] keeps, by that id. Those still
     /// waiting for their server are included.

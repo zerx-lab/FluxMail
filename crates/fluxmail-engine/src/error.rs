@@ -85,6 +85,8 @@ pub enum Error {
     NotEditable(&'static str),
     #[error("the outbox entry {0} is being sent, so it cannot be edited")]
     OutboxBusy(OutboxId),
+    #[error("another reply appeared or changed after review")]
+    ReplyActivityChanged,
     #[error("the outbox entry {0} may already have been sent, so it cannot be taken back")]
     OutboxUnconfirmed(OutboxId),
     #[error("{0}")]
@@ -366,6 +368,7 @@ impl From<Error> for Failure {
             Error::MessageBusy(_)
             | Error::MessageMoved(_)
             | Error::MailboxBusy(_)
+            | Error::ReplyActivityChanged
             | Error::OutboxBusy(_) => FailureKind::Conflict,
             Error::NotEditable(_) => FailureKind::InvalidInput,
             Error::OutboxUnconfirmed(_) => FailureKind::Unconfirmed,

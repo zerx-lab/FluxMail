@@ -12,6 +12,34 @@ id! {
     OutboxId
 }
 
+/// Only local evidence directly linked to one original. A subject match,
+/// a reply to a different branch, and saving a draft do not count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyActivity {
+    pub original: MessageId,
+    pub account: AccountId,
+    pub sent: Vec<SentReply>,
+    pub queued: Vec<OutboxId>,
+    /// The source has a Message-ID and this mailbox has a Sent folder.
+    /// This makes a local comparison possible, not a claim about server state.
+    pub comparable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentReply {
+    pub id: MessageId,
+    pub mailbox: crate::MailboxId,
+    pub date: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ReplyTiming {
+    Now,
+    WithUndo { seconds: u32 },
+    Later { at: i64, server_hold: bool },
+}
+
 /// A compose window's own id, chosen by the client (any value unique among
 /// its open compose windows). The engine echoes it in the outbox and in
 /// [`Event::DraftSaved`](crate::Event::DraftSaved), so a window recognizes

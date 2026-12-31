@@ -2157,6 +2157,36 @@ fn gmail_classifications_match_exact_all_mail_keywords_or_the_star_flag() {
 }
 
 /// A message with the headers that link it to others.
+#[test]
+fn direct_reply_candidates_obey_account_and_exact_parent_even_for_shared_threads() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (one, _) = account_with_inbox(&mut db, "one@org.test", 0);
+    let (two, _) = account_with_inbox(&mut db, "two@org.test", 0);
+    for account in [one, two] {
+        let sent = upsert(&mut db, account, &record("Sent", MailboxRole::Sent))
+            .mailbox
+            .id;
+        let rows = db
+            .insert_messages(
+                sent,
+                vec![
+                    linked("direct@x", 100, &["ticket@x"], &["ticket@x"]),
+                    linked("branch@x", 200, &["other@x"], &["ticket@x", "other@x"]),
+                    linked("unrelated@x", 300, &[], &[]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            db.direct_replies(account, "ticket@x").unwrap(),
+            [rows.added[0].id]
+        );
+        assert_eq!(
+            db.direct_replies(account, "other@x").unwrap(),
+            [rows.added[1].id]
+        );
+    }
+}
+
 fn linked(message_id: &str, date: i64, in_reply_to: &[&str], references: &[&str]) -> NewMessage {
     NewMessage {
         uid: u32::try_from(date).unwrap(),
