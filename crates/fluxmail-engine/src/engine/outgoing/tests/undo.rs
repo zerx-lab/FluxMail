@@ -1480,6 +1480,9 @@ fn a_locally_held_undo_send_can_be_canceled_after_a_restart() {
 }
 
 fn queue_later(engine: &Engine, account: AccountId, at: i64, server_hold: bool) -> OutboxId {
+    // The worker may finish an already-due send before execute returns.
+    // The queue event still identifies the accepted request.
+    let queued = engine.subscribe();
     engine
         .execute(Command::SendLater {
             draft: draft(account),
@@ -1488,7 +1491,15 @@ fn queue_later(engine: &Engine, account: AccountId, at: i64, server_hold: bool) 
             server_hold,
         })
         .unwrap();
-    outbox(engine).first().unwrap().id
+    std::iter::from_fn(|| queued.try_recv().ok())
+        .find_map(|event| {
+            event
+                .outbox_items()
+                .iter()
+                .find(|item| item.account == account)
+                .map(|item| item.id)
+        })
+        .unwrap()
 }
 
 fn scheduled(engine: &Engine) -> Option<Scheduled> {
@@ -1623,8 +1634,9 @@ fn a_scheduled_time_that_has_passed_sends_at_once() {
     let id = queue_later(&engine, account, START, true);
     until(
         &events,
-        |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+        |event| matches!(event, Event::MessageSent { id: sent, account: owner } if (*sent, *owner) == (id, account)),
     );
+    assert!(outbox(&engine).is_empty());
     let state = smtp.0.lock().unwrap();
     assert_eq!(state.sends.len(), 1);
     assert_eq!(state.sends[0].0.hold_until, None);
