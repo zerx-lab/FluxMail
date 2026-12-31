@@ -15,6 +15,32 @@ id!(
     CalendarEventId
 );
 
+/// Time fields only, so a recurrence preview never sends notes, contacts
+/// or an unfinished title to the backend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarPattern {
+    pub start: EventTime,
+    pub end: EventTime,
+    pub rule: String,
+    pub exdates: Vec<EventTime>,
+    pub exceptions: Vec<PatternException>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternException {
+    pub instance: EventTime,
+    pub start: Option<EventTime>,
+    pub end: Option<EventTime>,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarPreviewTime {
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+}
+
 /// A proposed meeting with private buffers. All values are UTC seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarSlot {

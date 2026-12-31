@@ -95,11 +95,12 @@ pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation
 pub use bytes::Bytes;
 pub use calendar::{
     CALENDAR_UNDO_SECONDS, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId,
-    CalendarHold, CalendarId, CalendarImport, CalendarKind, CalendarOccurrence, CalendarReplyScope,
-    CalendarSchedule, CalendarSlot, EventOverride, EventReminder, EventStatus, EventTime,
-    EventZone, Invitation, InvitationMethod, InvitationResponse, InvitationState,
-    MAX_CALENDAR_BYTES, NewInvitation, Participant, ParticipantRole, ParticipationStatus,
-    ScheduleChange, ScheduleOrigin, ScheduleSource,
+    CalendarHold, CalendarId, CalendarImport, CalendarKind, CalendarOccurrence, CalendarPattern,
+    CalendarPreviewTime, CalendarReplyScope, CalendarSchedule, CalendarSlot, EventOverride,
+    EventReminder, EventStatus, EventTime, EventZone, Invitation, InvitationMethod,
+    InvitationResponse, InvitationState, MAX_CALENDAR_BYTES, NewInvitation, Participant,
+    ParticipantRole, ParticipationStatus, PatternException, ScheduleChange, ScheduleOrigin,
+    ScheduleSource,
 };
 pub use compose::{
     AttachmentContent, BlindCopy, BlindCopyState, ComposeId, DeliverBy, DeliverByMode, Draft,

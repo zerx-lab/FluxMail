@@ -3,6 +3,7 @@
 
 mod files;
 mod holds;
+pub(super) mod preview;
 mod reminders;
 
 use std::collections::HashSet;

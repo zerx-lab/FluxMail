@@ -366,6 +366,13 @@ impl Engine {
                 .contact_group_review(id, &scope)
                 .map(Response::ContactGroupReview),
             Query::Calendars => self.calendars().map(Response::Calendars),
+            Query::CalendarRepeatPreview {
+                pattern,
+                from,
+                zone,
+            } => {
+                calendar::preview::times(*pattern, from, &zone).map(Response::CalendarRepeatPreview)
+            }
             Query::CalendarHolds => self.calendar_holds().map(Response::CalendarHolds),
             Query::CalendarScheduleNames { calendar } => self
                 .calendar_schedule_names(calendar)

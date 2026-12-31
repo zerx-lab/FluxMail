@@ -615,6 +615,13 @@ pub enum Query {
     Calendars,
     /// Current local options for the active mailbox of each account.
     CalendarHolds,
+    /// Up to five upcoming occurrences with the same rules and exceptions
+    /// as the saved calendar. Does not create an event or arm reminders.
+    CalendarRepeatPreview {
+        pattern: Box<crate::CalendarPattern>,
+        from: i64,
+        zone: String,
+    },
     /// Review a reusable schedule without changing its local copy.
     CalendarSchedule {
         calendar: CalendarId,
@@ -1003,6 +1010,7 @@ pub enum Response {
     Calendars(Vec<Calendar>),
     CalendarHolds(Vec<crate::CalendarHold>),
     CalendarImportPreview(crate::CalendarImport),
+    CalendarRepeatPreview(Vec<crate::CalendarPreviewTime>),
     CalendarSchedule(crate::CalendarSchedule),
     CalendarScheduleNames(Vec<String>),
     CalendarExport(Bytes),
@@ -5858,6 +5866,29 @@ mod tests {
                 response: InvitationResponse::Tentative,
             });
         }
+        round_trip(&Query::CalendarRepeatPreview {
+            pattern: Box::new(crate::CalendarPattern {
+                start: event.start.clone(),
+                end: event.end.clone(),
+                rule: "FREQ=MONTHLY;BYDAY=-1FR".to_owned(),
+                exdates: vec![],
+                exceptions: vec![crate::PatternException {
+                    instance: event.start.clone(),
+                    start: None,
+                    end: None,
+                    cancelled: true,
+                }],
+            }),
+            zone: "Europe/London".to_owned(),
+            from: event.start.seconds,
+        });
+        round_trip(&Response::CalendarRepeatPreview(vec![
+            crate::CalendarPreviewTime {
+                start: event.start.seconds,
+                end: event.end.seconds,
+                all_day: false,
+            },
+        ]));
         let source = crate::ScheduleSource::Named("Team rota".to_owned());
         let data = Bytes(b"BEGIN:VCALENDAR".to_vec());
         round_trip(&Query::CalendarSchedule {
