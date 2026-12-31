@@ -114,6 +114,13 @@ impl Engine {
     pub(super) fn template_draft(&self, request: &TemplateRequest) -> Result<Draft, Error> {
         let (template, identity) =
             self.load(request.template, request.account, request.identity)?;
+        if request
+            .expected_template
+            .as_ref()
+            .is_some_and(|expected| *expected != template.merge_text_fingerprint())
+        {
+            return Err(Error::MergeTemplateChanged);
+        }
         Ok(fill_draft(
             &template,
             request.account,
@@ -182,6 +189,13 @@ impl Engine {
             self.load(request.template, request.account, request.identity)?;
         // The template can change between approval and dispatch. Compare
         // against the same owned draft used for every row, before queuing any.
+        let reviewed = match &request.expected_template {
+            Some(expected) => *expected == template.merge_text_fingerprint(),
+            None => request.rows.iter().all(|row| row.personal_file.is_none()),
+        };
+        if !reviewed {
+            return Err(Error::MergeTemplateChanged);
+        }
         if template.attachments != request.checked_attachments {
             return Err(invalid(
                 "the template attachments changed; check them again",
@@ -281,8 +295,9 @@ fn verify_row_files(request: &MergeRequest, directory: bool) -> Result<(), Error
     let mut names: HashSet<_> = request
         .checked_attachments
         .iter()
-        .map(|f| f.name.to_lowercase())
+        .map(|f| f.name.trim().to_lowercase())
         .collect();
+    let shared = fluxmail_proto::MergeFile::shared_contents(&request.checked_attachments);
     let mut addresses = HashSet::new();
     let mut total = 0_usize;
     for row in &request.rows {
@@ -298,6 +313,7 @@ fn verify_row_files(request: &MergeRequest, directory: bool) -> Result<(), Error
             || file.data.0.len() > MergeFile::MAX_BYTES
             || total > MergeFile::MAX_BATCH_BYTES
             || !names.insert(file.name.to_lowercase())
+            || shared.contains(file.data.0.as_slice())
             || !addresses.insert(address)
         {
             return Err(invalid("invalid or ambiguous individual attachment"));

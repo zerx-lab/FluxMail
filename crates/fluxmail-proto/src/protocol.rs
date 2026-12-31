@@ -6446,6 +6446,7 @@ mod tests {
             .collect();
         let request = TemplateRequest {
             template: template.id,
+            expected_template: None,
             account: AccountId::new(1),
             compose: ComposeId(7),
             identity: None,
@@ -6455,6 +6456,12 @@ mod tests {
         round_trip(&Response::Templates(vec![template.clone()]));
         round_trip(&Query::TemplateDraft {
             request: request.clone(),
+        });
+        round_trip(&Query::TemplateDraft {
+            request: TemplateRequest {
+                expected_template: Some(template.draft.merge_text_fingerprint()),
+                ..request.clone()
+            },
         });
         round_trip(&Response::TemplateDraft(draft()));
         round_trip(&Command::AddTemplate {
@@ -6469,6 +6476,7 @@ mod tests {
         round_trip(&Command::RemoveTemplate { id: template.id });
         let merge = crate::MergeRequest {
             template: template.id,
+            expected_template: None,
             checked_attachments: template.draft.attachments.clone(),
             account: AccountId::new(1),
             identity: Some(IdentityId::new(2)),
@@ -6489,11 +6497,17 @@ mod tests {
         assert!(
             !serde_json::to_string(&legacy)
                 .unwrap()
+                .contains("\"expected_template\"")
+        );
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
                 .contains("\"receipt\"")
         );
         let token = Bytes(vec![5; MergeRequest::RECEIPT_BYTES]);
         round_trip(&Command::SendMerge {
             request: crate::MergeRequest {
+                expected_template: Some(template.draft.merge_text_fingerprint()),
                 expected_mailbox: Some("reviewed-mailbox".into()),
                 ..merge.clone()
             },

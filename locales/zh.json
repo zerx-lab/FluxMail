@@ -5291,6 +5291,8 @@
   "compose.merge.individual.field": "逐人附件",
   "compose.merge.individual.choose": "选择文件并预览…",
   "compose.merge.individual.hint": "每行填写完整文件名，不填路径。从你选择的文件中逐一匹配。模板自带的附件仍会发给所有人。单个文件最多 16 MiB，整批最多 64 MiB。",
+  "compose.merge.individual.shared": "第 %{line} 行的个人文件与模板附件同名或内容相同，若继续会发给所有收件人。请从模板移除该附件，或改用其他模板。",
+  "compose.merge.individual.unchecked": "无法核对第 %{line} 行的文件与发给所有人的模板附件。请检查文件能否读取、大小是否超限，或改用不含附件的模板。",
   "compose.merge.individual.failed": "无法读取所选文件，请重新选择。",
   "compose.merge.individual.none": "没有可发的记录。缺件或文件名无效 %{missing} 行，重复 %{ambiguous} 行，无法读取、空文件或超限 %{unreadable} 行。",
   "compose.merge.individual.missing": "%{count} 行缺件或文件名无效，暂停发送。行号 %{lines}",

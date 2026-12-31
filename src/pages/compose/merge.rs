@@ -11,7 +11,9 @@ mod steps;
 
 use std::{collections::BTreeSet, path::Path, rc::Rc};
 
-use fluxmail_proto::{ComposeId, Event, MergeRequest, OutboxId, Protection, Template};
+use fluxmail_proto::{
+    Bytes, ComposeId, Event, MergeRequest, OutboxId, Protection, Template, TemplateId,
+};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -165,6 +167,7 @@ impl Merge {
             self.step.set(Step::Template);
             self.run.set(None);
             self.directory.reset();
+            self.mapping.set(Mapping::default());
             self.plan.set(Rc::new(Plan::default()));
             self.table.set(None);
             self.source.set(None);
@@ -261,7 +264,15 @@ impl Merge {
         };
         batch(|| {
             self.directory.reset();
-            self.mapping.set(Mapping::guess(&table, self.names()));
+            if self
+                .table
+                .with_untracked(|previous| previous.as_deref() == Some(&table))
+            {
+                let names = self.names();
+                self.mapping.update(|mapping| mapping.fit(&table, names));
+            } else {
+                self.mapping.set(Mapping::guess(&table, self.names()));
+            }
             self.table.set(Some(Rc::new(table)));
             // The file takes the place of what was pasted.
             if source.is_some() {
@@ -346,6 +357,16 @@ impl Merge {
             ));
             return;
         }
+        if let Some(line) = self.template.with_untracked(|template| {
+            let shared = &template.as_ref()?.draft.attachments;
+            plan.files.shared_conflict(shared).or_else(|| {
+                self.mapping
+                    .with_untracked(|mapping| mapping.private_copies.shared_conflict(shared))
+            })
+        }) {
+            self.shared_attachment_warning(line);
+            return;
+        }
         if !plan.files.targets.is_empty() {
             self.choose_individual(plan);
             return;
@@ -362,6 +383,14 @@ impl Merge {
         });
     }
 
+    fn reviewed_template(self) -> Option<(TemplateId, Bytes)> {
+        self.template.with_untracked(|template| {
+            template
+                .as_ref()
+                .map(|template| (template.id, template.draft.merge_text_fingerprint()))
+        })
+    }
+
     fn send(self) {
         if self.busy.get_untracked()
             || self.plan.with_untracked(|plan| plan.files.skipped())
@@ -369,10 +398,7 @@ impl Merge {
         {
             return;
         }
-        let Some(template) = self
-            .template
-            .with_untracked(|template| template.as_ref().map(|template| template.id))
-        else {
+        let Some((template, reviewed)) = self.reviewed_template() else {
             return;
         };
         let sender = self.sender.get_untracked();
@@ -384,6 +410,7 @@ impl Merge {
         self.review_before_files(Run::new(
             MergeRequest {
                 template,
+                expected_template: Some(reviewed),
                 checked_attachments: Vec::new(),
                 account: sender.account,
                 identity: Some(sender.identity),
@@ -492,12 +519,17 @@ impl Merge {
     /// checked them when they were attached or saved.
     fn check_files(self, run: Run) {
         let checked = self.stored_template();
-        if self.step.get_untracked() == Step::RetryPeople
-            && (checked.is_none() || checked != self.template.get_untracked())
+        if checked.is_none()
+            || self
+                .template
+                .with_untracked(|selected| *selected != checked)
         {
-            self.issue.set(Some(
-                nsh_core::t!("contacts.team.merge_retry_template").into(),
-            ));
+            let message = if self.step.get_untracked() == Step::RetryPeople {
+                nsh_core::t!("contacts.team.merge_retry_template")
+            } else {
+                nsh_core::t!("office.review.merge_changed")
+            };
+            self.issue.set(Some(message.into()));
             return;
         }
         let mut files = checked

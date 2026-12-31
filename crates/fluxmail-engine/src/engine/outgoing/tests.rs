@@ -698,6 +698,71 @@ fn restart_resumes_an_accepted_copy_and_quarantines_an_interrupted_submission() 
 }
 
 #[test]
+fn removing_a_failed_merge_keeps_proof_of_submission_without_promoting_lost_answers() {
+    use fluxmail_proto::MergeStatus;
+
+    for (failure, before, after, attempts) in [
+        (
+            FailureKind::Conflict,
+            MergeStatus::Sent,
+            MergeStatus::Sent,
+            1,
+        ),
+        (
+            FailureKind::Unconfirmed,
+            MergeStatus::Unknown,
+            MergeStatus::Unknown,
+            1,
+        ),
+        (
+            FailureKind::InvalidInput,
+            MergeStatus::Failed,
+            MergeStatus::Canceled,
+            0,
+        ),
+    ] {
+        let (fixture, account, smtp) = setup();
+        if after == MergeStatus::Sent {
+            fixture.server.set_append_limit(Some(1));
+        } else if after == MergeStatus::Unknown {
+            smtp.0
+                .lock()
+                .unwrap()
+                .send_errors
+                .push_back(RemoteErrorKind::Unreachable);
+        } else {
+            smtp.0.lock().unwrap().max_size = Some(50);
+        }
+        let (engine, events) = start(&fixture, &smtp, Http::default());
+        let mut mail = draft(account);
+        mail.bcc.clear();
+        let mut queued = Vec::new();
+        engine.send_all(account, [mail], None, &mut queued).unwrap();
+        let id = failed(&events, failure);
+        assert_eq!(queued, [id]);
+        let history = || {
+            let Response::MergeHistory(Some(page)) = engine
+                .query(Query::MergeHistory {
+                    account,
+                    before: None,
+                })
+                .unwrap()
+            else {
+                panic!("missing merge history")
+            };
+            assert_eq!(page.batch, id);
+            page.rows.first().unwrap().status
+        };
+        assert_eq!(history(), before);
+        engine.execute(Command::CancelOutgoing { id }).unwrap();
+        assert!(outbox(&engine).is_empty());
+        assert_eq!(history(), after);
+        assert_eq!(smtp.0.lock().unwrap().sends.len(), attempts);
+        assert!(fixture.server.uids_of("Sent").is_empty());
+    }
+}
+
+#[test]
 fn retry_after_a_failed_sent_copy_does_not_submit_again() {
     let (fixture, account, smtp) = setup();
     fixture.server.set_append_limit(Some(1));

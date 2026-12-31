@@ -645,6 +645,203 @@ fn a_merge_rechecks_the_contents_of_each_individual_file_before_queuing() {
 }
 
 #[test]
+fn a_merge_reselects_a_changed_template_before_preview_and_keeps_the_table() {
+    let (dir, _) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(PASTE, "Email,Name,Shift\njoe@example.org,Joe,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    let mut templates = storage(dir.path());
+    let mut template = templates.templates().unwrap().remove(0);
+    template.draft.subject = "Roster for {{name}}".into();
+    templates
+        .update_template(template.id, &template.name, &template.draft)
+        .unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("The recipients, template, sender or warning settings changed. Review this batch and try again.").unwrap();
+    let current = "label:Shift notice, Roster for {{name}}";
+    app.wait_for(current).unwrap();
+    assert!(!app.screen().enabled(NEXT).unwrap());
+    app.press(current).unwrap();
+    app.press(NEXT).unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Roster for Joe").unwrap();
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
+fn a_merge_cannot_send_an_edited_template_with_reviewed_individual_files() {
+    let (dir, _) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "Email,Name,Shift,Attachment filename\njoe@example.org,Joe,day,joe.txt",
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    let joe = dir.path().join("joe.txt");
+    std::fs::write(&joe, "private").unwrap();
+    app.on_open_dialog(vec![joe]).unwrap();
+    app.press("role:button[Choose files and preview…]").unwrap();
+    app.wait_for("Individual file · joe.txt · 7 bytes").unwrap();
+    app.wait_for("Shift for Joe").unwrap();
+    app.press(NEXT).unwrap();
+
+    // Simulate the write reaching the engine before TemplatesChanged reaches
+    // the composer. The template id, subject, placeholders and files still match.
+    let mut templates = storage(dir.path());
+    let mut template = templates.templates().unwrap().remove(0);
+    template.draft.text = Some("Forward your {{shift}} statement to the whole team.".into());
+    templates
+        .update_template(template.id, &template.name, &template.draft)
+        .unwrap();
+    app.press("role:button[Send 1]").unwrap();
+    app.wait_for("The recipients, template, sender or warning settings changed. Review this batch and try again.").unwrap();
+    app.wait_for("role:button[Retry messages not queued]")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
+fn a_merge_never_shares_one_persons_file_after_a_bad_address_or_an_explicit_skip() {
+    let (dir, _) = seeded();
+    let attachment = |name: &str, bytes: &[u8]| NewAttachment {
+        name: name.to_owned(),
+        mime_type: "text/plain".into(),
+        content_id: None,
+        content: AttachmentContent::Bytes(Bytes(bytes.to_vec())),
+    };
+    add_template(dir.path(), vec![attachment("Joe.txt", b"Joe only")]);
+    let mut db = storage(dir.path());
+    let mut correct = db.templates().unwrap().remove(0).draft;
+    correct.attachments = vec![attachment("policy.txt", b"Public policy")];
+    db.insert_template("Policy", &correct).unwrap();
+    drop(db);
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        concat!(
+            "Email,Name,Shift,Attachment filename\n",
+            "joe@example.org,Joe,day,joe.txt\n",
+            "bad-address,James,night,JOE.txt\n",
+            "grace@example.org,Grace,night,grace.txt"
+        ),
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    let choose = "role:button[Choose files and preview…]";
+    let skip = "role:switch[Skip the rows on hold and send only matched rows]";
+    app.press(choose).unwrap();
+    app.wait_for("text:/The individual file on line 2 is also in the template/")
+        .unwrap();
+    assert!(!app.screen().matches(skip).unwrap());
+    assert_eq!(queued(dir.path()), 0);
+
+    // The same spreadsheet can be used with a safe shared template.
+    app.press("role:button[Back]").unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.press("label:Policy, Shift for {{name}}").unwrap();
+    app.press(NEXT).unwrap();
+    app.press(NEXT).unwrap();
+    let joe = dir.path().join("joe.txt");
+    let grace = dir.path().join("grace.txt");
+    std::fs::write(&joe, "Joe only").unwrap();
+    std::fs::write(&grace, "Grace only").unwrap();
+    app.on_open_dialog(vec![joe, grace]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for("text:/held for duplicate addresses or filenames · 1. Lines 2/")
+        .unwrap();
+    app.wait_for("Shift for Grace").unwrap();
+    assert!(!app.screen().enabled(NEXT).unwrap());
+    app.press(skip).unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Send 1]").unwrap();
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 1. Canceled: 0.")
+        .unwrap();
+    let db = storage(dir.path());
+    let queued = db.outbox(None).unwrap();
+    assert_eq!(queued.len(), 1);
+    let item = &queued.first().unwrap().item;
+    assert_eq!(item.to.len(), 1);
+    assert_eq!(item.to.first().unwrap().address, GRACE);
+    let raw = db.outbox_raw(item.id).unwrap().unwrap();
+    let mail = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let parts = mail
+        .attachments()
+        .map(|file| {
+            (
+                file.attachment_name().unwrap().to_owned(),
+                file.decoded().to_vec(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parts,
+        [
+            ("policy.txt".to_owned(), b"Public policy".to_vec()),
+            ("grace.txt".to_owned(), b"Grace only".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn a_merge_keeps_a_held_file_private_even_after_it_is_renamed_and_deselected() {
+    let (dir, _) = seeded();
+    add_template(
+        dir.path(),
+        vec![NewAttachment {
+            name: "public.txt".into(),
+            mime_type: "text/plain".into(),
+            content_id: None,
+            content: AttachmentContent::Bytes(Bytes(b"Joe only".to_vec())),
+        }],
+    );
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        concat!(
+            "Email,Name,Shift,Attachment filename\n",
+            "bad-address,Joe,day,joe.txt\n",
+            "grace@example.org,Grace,night,grace.txt"
+        ),
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    let choose = "role:button[Choose files and preview…]";
+    let blocked = "text:/The individual file on line 2 is also in the template/";
+    let joe = dir.path().join("joe.txt");
+    let grace = dir.path().join("grace.txt");
+    std::fs::write(&grace, "Grace only").unwrap();
+    // The original was offline when first selected. Restoring it must
+    // trigger a fresh comparison, even for the row with the bad address.
+    app.on_open_dialog(vec![joe.clone(), grace.clone()])
+        .unwrap();
+    app.press(choose).unwrap();
+    app.wait_for("text:/Couldn’t compare the file on line 2/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    std::fs::write(&joe, "Joe only").unwrap();
+    app.on_open_dialog(vec![joe, grace.clone()]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for(blocked).unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for_gone(blocked, GONE).unwrap();
+    app.press(NEXT).unwrap();
+    app.on_open_dialog(vec![grace]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for(blocked).unwrap();
+    assert!(!app.screen().matches("role:button[Send 1]").unwrap());
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
 fn a_merge_requires_consent_to_skip_a_missing_statement() {
     let (dir, _) = seeded();
     add_template(dir.path(), Vec::new());

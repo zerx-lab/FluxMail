@@ -5292,6 +5292,8 @@
   "compose.merge.individual.choose": "Choose files and preview…",
   "compose.merge.individual.hint": "Match each row to one file you pick by its exact filename. Do not use paths. Other template files go to everyone. Up to 16 MiB per file and 64 MiB per batch.",
   "compose.merge.individual.failed": "Couldn't open the selected files. Choose them again.",
+  "compose.merge.individual.shared": "The individual file on line %{line} is also in the template by name or content. It would go to everyone. Remove it from the template or choose another template.",
+  "compose.merge.individual.unchecked": "Couldn’t compare the file on line %{line} with attachments sent to everyone. Check that the file is accessible and within the size limits, or choose a template without attachments.",
   "compose.merge.individual.none": "No rows matched. Missing or invalid names %{missing} · Duplicates %{ambiguous} · Unreadable, empty or over limit %{unreadable}",
   "compose.merge.individual.missing": "Rows held for missing files or invalid filenames · %{count}. Lines %{lines}",
   "compose.merge.individual.ambiguous": "Rows held for duplicate addresses or filenames · %{count}. Lines %{lines}",

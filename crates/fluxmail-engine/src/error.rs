@@ -265,6 +265,8 @@ pub enum Error {
     TemplateNotFound(TemplateId),
     #[error("a template named {0:?} exists already")]
     TemplateExists(String),
+    #[error("the reviewed mail merge template changed")]
+    MergeTemplateChanged,
     /// A template or a mail merge that cannot be kept or run as given.
     #[error("{0}")]
     InvalidTemplate(String),
@@ -335,6 +337,7 @@ impl From<Error> for Failure {
             | Error::TemplateExists(_)
             | Error::ContactChanged(_)
             | Error::ContactMergeChanged
+            | Error::MergeTemplateChanged
             | Error::ContactImportConflict
             | Error::RecordChanged
             | Error::RecordMailboxUnknown
