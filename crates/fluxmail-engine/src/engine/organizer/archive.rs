@@ -521,10 +521,11 @@ fn by_key<'a>(
 }
 
 fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
-    let mut matching = storage
-        .accounts()?
-        .into_iter()
-        .filter(|a| a.address == file.address);
+    let mut matching = storage.accounts()?.into_iter().filter(|a| {
+        a.address
+            .as_str()
+            .eq_ignore_ascii_case(file.address.as_str())
+    });
     let account = if let Some(who) = matching.next()
         && matching.next().is_none()
         && mailbox(storage, &who)? == file.jmap_mailbox

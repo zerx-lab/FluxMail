@@ -112,6 +112,32 @@ fn a_small_or_empty_record_transfer_is_identical_to_the_desktop_archive() {
     check(1, 1);
 }
 
+#[test]
+fn records_find_their_account_whatever_the_case_of_its_address() {
+    let device = |address: &str| {
+        let fx = Fixture::new();
+        let who = fx.account(address).id;
+        let inbox = fx
+            .storage
+            .clone()
+            .seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let id = issue(&fx, inbox, 1, "receipt@vendor", 200);
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        (fx, engine, who, id)
+    };
+    let (writer, exporting, from, noted) = device("Ada@example.org");
+    let mut db = writer.storage.clone();
+    db.set_message_record(noted, &record(1900)).unwrap();
+    db.set_aside(&[noted], true).unwrap();
+    let data = exporting.record_archive(from).unwrap().data;
+
+    let (_reader, importing, to, _) = device(ADDRESS);
+    let review = importing.record_import_preview(data).unwrap();
+
+    assert_eq!(review.account, Some(to));
+    assert_eq!(review.additions.len(), 1);
+}
+
 fn large_record(due: i64, versions: usize) -> MessageRecord {
     let mut saved = record(due);
     let task = saved.task.as_ref().unwrap();
