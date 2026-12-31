@@ -3821,6 +3821,22 @@ impl Storage for MemoryStorage {
             .map(|(message, _)| message.links.clone()))
     }
 
+    fn direct_replies(
+        &self,
+        account: AccountId,
+        original: &str,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        Ok(locked(&self.0)
+            .messages
+            .iter()
+            .filter(|message| {
+                message.summary.account == account
+                    && message.links.in_reply_to.iter().any(|id| id == original)
+            })
+            .map(|message| message.summary.id)
+            .collect())
+    }
+
     fn messages_by_message_id(
         &self,
         mailbox: MailboxId,

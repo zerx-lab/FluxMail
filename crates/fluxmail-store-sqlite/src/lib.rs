@@ -1111,6 +1111,16 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::links(db, id))
     }
 
+    fn direct_replies(
+        &self,
+        account: AccountId,
+        original: &str,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        let original = original.to_owned();
+        self.worker
+            .run(move |db| messages::direct_replies(db, account, &original))
+    }
+
     fn messages_by_message_id(
         &self,
         mailbox: MailboxId,

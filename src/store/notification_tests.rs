@@ -36,6 +36,7 @@ thread_local! {
     /// Identities sign, and a switch can take the answered message away.
     static SIGNED_MAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ORIGINAL_GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALREADY_REPLIED:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
 }
 
 fn delivery(id: i64) -> MessageSummary {
@@ -262,6 +263,19 @@ impl Backend for ScriptedBackend {
                 }]))
                 .unwrap(),
             ),
+            Query::ReplyActivity { original } => {
+                Response::ReplyActivity(fluxmail_proto::ReplyActivity {
+                    original,
+                    account: ACCOUNT,
+                    comparable: true,
+                    sent: Vec::new(),
+                    queued: ALREADY_REPLIED
+                        .get()
+                        .then(|| OutboxId::new(5))
+                        .into_iter()
+                        .collect(),
+                })
+            }
             Query::QuotedDraft { request } => {
                 let mut draft: fluxmail_proto::Draft = serde_json::from_value(serde_json::json!({
                     "compose": request.compose, "account": ACCOUNT, "identity": 1,
@@ -346,7 +360,15 @@ impl Backend for ScriptedBackend {
                 Err(Failure::new(FailureKind::Unavailable, "flag update failed"))
             });
         }
-        if let Command::SendWithUndo { draft, .. } = command {
+        if let Command::SendReviewedReply {
+            draft,
+            reviewed,
+            timing: fluxmail_proto::ReplyTiming::WithUndo { .. },
+            ..
+        } = command
+        {
+            assert!(reviewed.sent.is_empty() && reviewed.queued.is_empty());
+            assert_eq!(draft.reply_of, Some(reviewed.original));
             self.sender
                 .try_send(Event::OutboxChanged(vec![OutboxItem {
                     id: OutboxId::new(1),
@@ -655,6 +677,7 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     on_host_event("refuse-cancel", move |_| REFUSE_CANCEL.set(true));
     on_host_event("encrypted-mail", move |_| ENCRYPTED_MAIL.set(true));
     on_host_event("signed-replies", move |_| SIGNED_MAIL.set(true));
+    on_host_event("already-replied", move |_| ALREADY_REPLIED.set(true));
     on_host_event("switch-mailbox", move |_| {
         ORIGINAL_GONE.set(true);
         store.apply(Event::AccountUpdated(Account {
@@ -1238,6 +1261,24 @@ fn an_alert_without_a_sender_says_so() -> Result<(), String> {
     app.send_host_event("island-unsigned", nsh_core::JsonValue::Null)?;
     app.wait_for("Delivery 43")?;
     app.wait_for("Unknown sender")
+}
+
+#[test]
+fn a_quick_reply_with_another_outgoing_answer_stays_in_the_composer() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("already-replied", nsh_core::JsonValue::Null)?;
+    app.press("Incoming mail")?;
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("role:button[Save draft]")?;
+    app.wait_for("text:/Sent 0 · Outbox 1/")?;
+    if app.screen().matches("id:dynamic-island-undo")? {
+        return Err("A second reply was queued from the notification".into());
+    }
+    match app.screen().input_text("label:Message")?.map(str::trim_end) {
+        Some("Unsent reply") => Ok(()),
+        text => Err(format!("unexpected reply draft {text:?}")),
+    }
 }
 
 #[test]

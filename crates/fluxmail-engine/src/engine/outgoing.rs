@@ -5,6 +5,7 @@ mod deliver;
 mod invitation;
 mod receipt;
 mod relay;
+mod reply_activity;
 
 use fluxmail_proto::{
     Account, AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, DeliverBy,
@@ -265,6 +266,12 @@ struct MergeSubmission<'a> {
     check: Option<&'a mut super::contacts::MergeCheck>,
 }
 
+#[derive(Default)]
+struct DraftContext<'a> {
+    header: Option<DraftHeader>,
+    activity: Option<&'a fluxmail_proto::ReplyActivity>,
+}
+
 impl Engine {
     pub(super) fn forwarded_message(&self, id: MessageId) -> Result<Bytes, Error> {
         Ok(without_blind(self.message_source(id)?.raw))
@@ -459,7 +466,14 @@ impl Engine {
                 first: queued.first().copied(),
                 check: check.as_mut(),
             };
-            let id = self.store_draft(draft, None, OutboxKind::Send, None, None, Some(merge))?;
+            let id = self.store_draft(
+                draft,
+                None,
+                OutboxKind::Send,
+                None,
+                DraftContext::default(),
+                Some(merge),
+            )?;
             // Record the committed prefix even when the final announcement
             // fails, or a worker has already filed and removed this entry.
             queued.push(id);
@@ -557,7 +571,17 @@ impl Engine {
         engine_header: Option<DraftHeader>,
     ) -> Result<(), Error> {
         let account = draft.account;
-        self.store_draft(draft, replaces, kind, hold, engine_header, None)?;
+        self.store_draft(
+            draft,
+            replaces,
+            kind,
+            hold,
+            DraftContext {
+                header: engine_header,
+                activity: None,
+            },
+            None,
+        )?;
         announce_queued(&self.shared, account)
     }
 
@@ -568,7 +592,7 @@ impl Engine {
         replaces: Option<MessageId>,
         kind: OutboxKind,
         hold: Option<Hold>,
-        engine_header: Option<DraftHeader>,
+        context: DraftContext<'_>,
         merge: Option<MergeSubmission<'_>>,
     ) -> Result<OutboxId, Error> {
         let sending = kind == OutboxKind::Send;
@@ -772,7 +796,7 @@ impl Engine {
             autocrypt: None,
             priority: draft.priority,
             sensitivity: draft.sensitivity,
-            headers: draft.headers.into_iter().chain(engine_header).collect(),
+            headers: draft.headers.into_iter().chain(context.header).collect(),
             calendar: match (&prepared, &draft.invitation) {
                 (Some(prepared), Some(new)) => Some(Calendar {
                     method: new.method,
@@ -928,6 +952,11 @@ impl Engine {
                     })
                 {
                     return Err(sender_changed());
+                }
+                if let Some(expected) = context.activity
+                    && reply_activity::read(&**storage, expected.original)? != *expected
+                {
+                    return Err(Error::ReplyActivityChanged);
                 }
                 if let Some(check) = merge.as_ref().and_then(|row| row.check.as_ref()) {
                     check.check(storage)?;

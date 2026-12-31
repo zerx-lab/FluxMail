@@ -370,6 +370,10 @@ pub enum Query {
     MessageSummary {
         id: MessageId,
     },
+    /// Check only downloaded Sent headers and local outgoing replies.
+    ReplyActivity {
+        original: MessageId,
+    },
     /// An account's local junk filter: whether it is on and how much it has
     /// learned.
     JunkFilter {
@@ -950,6 +954,7 @@ pub enum Response {
     Correspondence(crate::CorrespondencePage),
     CorrespondenceStats(Vec<crate::CorrespondenceStats>),
     MessageSummary(MessageSummary),
+    ReplyActivity(crate::ReplyActivity),
     JunkFilter(JunkFilter),
     SyncStates(Vec<AccountSync>),
     PendingOperations(Vec<PendingOperation>),
@@ -1492,6 +1497,13 @@ pub enum Command {
     SendMessage {
         draft: Draft,
         replaces: Option<MessageId>,
+    },
+    /// Compare the exact set of replies again under the queue insertion lock.
+    SendReviewedReply {
+        draft: Draft,
+        replaces: Option<MessageId>,
+        timing: crate::ReplyTiming,
+        reviewed: Box<crate::ReplyActivity>,
     },
     /// Queues a send with an undo window of 1 through 86400 seconds.
     /// A capable JMAP server can hold the submission; other accounts hold it locally.
@@ -6126,6 +6138,42 @@ mod tests {
                 role: None,
             }
         );
+    }
+
+    #[test]
+    fn direct_reply_activity_and_reviewed_timing_round_trip() {
+        let original = MessageId::new(2);
+        let evidence = crate::ReplyActivity {
+            original,
+            account: AccountId::new(1),
+            comparable: true,
+            queued: vec![OutboxId::new(5)],
+            sent: vec![crate::SentReply {
+                id: MessageId::new(4),
+                mailbox: MailboxId::new(3),
+                date: 100,
+            }],
+        };
+        round_trip(&Query::ReplyActivity { original });
+        round_trip(&Response::ReplyActivity(evidence.clone()));
+        for timing in [
+            crate::ReplyTiming::Now,
+            crate::ReplyTiming::WithUndo { seconds: 15 },
+            crate::ReplyTiming::Later {
+                at: 210,
+                server_hold: true,
+            },
+        ] {
+            round_trip(&Command::SendReviewedReply {
+                draft: Draft {
+                    reply_of: Some(original),
+                    ..draft()
+                },
+                replaces: None,
+                timing,
+                reviewed: Box::new(evidence.clone()),
+            });
+        }
     }
 
     #[test]

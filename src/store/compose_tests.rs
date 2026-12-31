@@ -407,6 +407,15 @@ impl Backend for Scripted {
                 }]))
                 .unwrap(),
             ),
+            Query::ReplyActivity { original } => {
+                Response::ReplyActivity(fluxmail_proto::ReplyActivity {
+                    original,
+                    account: ACCOUNT,
+                    sent: Vec::new(),
+                    queued: Vec::new(),
+                    comparable: true,
+                })
+            }
             Query::Outbox if self.returning.get() => return Box::pin(ready(unavailable())),
             Query::Outbox => Response::Outbox(self.outbox.borrow().clone()),
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
@@ -425,6 +434,31 @@ impl Backend for Scripted {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if let Command::SendReviewedReply {
+            draft,
+            replaces,
+            timing,
+            reviewed,
+        } = command
+        {
+            assert_eq!(draft.reply_of, Some(reviewed.original));
+            assert_eq!(reviewed.account, ACCOUNT);
+            assert!(reviewed.queued.is_empty() && reviewed.sent.is_empty());
+            return self.send(match timing {
+                fluxmail_proto::ReplyTiming::Now => Command::SendMessage { draft, replaces },
+                fluxmail_proto::ReplyTiming::WithUndo { seconds } => Command::SendWithUndo {
+                    draft,
+                    replaces,
+                    seconds,
+                },
+                fluxmail_proto::ReplyTiming::Later { at, server_hold } => Command::SendLater {
+                    draft,
+                    replaces,
+                    at,
+                    server_hold,
+                },
+            });
+        }
         let result = match command {
             Command::SaveDraft { draft, .. }
                 if self.case.refuses_sealed

@@ -372,6 +372,68 @@ fn failure_of(engine: &Engine, id: OutboxId) -> Failure {
 }
 
 #[test]
+fn reviewed_reply_rechecks_new_direct_copies_and_other_composers_under_the_queue_lock() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.deliver_raw("INBOX", b"From: Bob <bob@example.org>\r\nMessage-ID: <ticket@example.org>\r\nSubject: Help\r\n\r\nquestion", unseen());
+    fixture.server.deliver_raw("Sent",b"Message-ID: <branch@example.org>\r\nSubject: Re: Help\r\nIn-Reply-To: <other@example.org>\r\nReferences: <ticket@example.org> <other@example.org>\r\n\r\nlater",seen());
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let original = latest(&engine, MailboxRole::Inbox);
+    let read = || {
+        let Response::ReplyActivity(found) =
+            engine.query(Query::ReplyActivity { original }).unwrap()
+        else {
+            panic!("missing reply activity")
+        };
+        found
+    };
+    let submit = |reviewed, compose| {
+        engine.execute(Command::SendReviewedReply {
+            draft: Draft {
+                reply_of: Some(original),
+                compose: ComposeId(compose),
+                ..draft(account)
+            },
+            replaces: None,
+            timing: fluxmail_proto::ReplyTiming::Later {
+                at: 1_900_000_000,
+                server_hold: false,
+            },
+            reviewed: Box::new(reviewed),
+        })
+    };
+    let baseline = read();
+    assert!(baseline.comparable && baseline.sent.is_empty() && baseline.queued.is_empty());
+    fixture.server.deliver_raw("Sent",b"Message-ID: <direct@example.org>\r\nSubject: Resolved\r\nIn-Reply-To: <ticket@example.org>\r\n\r\ndone",seen());
+    sync(&engine, &events, account);
+    assert!(matches!(
+        submit(baseline, 101),
+        Err(Error::ReplyActivityChanged)
+    ));
+    assert!(outbox(&engine).is_empty());
+    let direct = read();
+    assert_eq!(direct.sent.len(), 1);
+    assert_eq!(
+        direct.sent.first().unwrap().id,
+        latest(&engine, MailboxRole::Sent)
+    );
+    submit(direct.clone(), 102).unwrap();
+    assert!(matches!(
+        submit(direct, 103),
+        Err(Error::ReplyActivityChanged)
+    ));
+    let held = read();
+    assert_eq!(held.queued.len(), 1);
+    assert_eq!(outbox(&engine).len(), 1);
+    engine
+        .execute(Command::CancelOutgoing {
+            id: *held.queued.first().unwrap(),
+        })
+        .unwrap();
+    assert!(read().queued.is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
 fn smtp_keeps_blind_addresses_out_of_wire_and_sent_copy_and_marks_reply() {
     let (fixture, account, smtp) = setup();
     fixture.server.deliver_raw("INBOX", b"From: Bob <bob@example.org>\r\nMessage-ID: <original@example.org>\r\nReferences: <older@example.org>\r\nSubject: Original\r\n\r\nbody", unseen());

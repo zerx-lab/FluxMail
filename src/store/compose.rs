@@ -276,6 +276,17 @@ impl Store {
         }
     }
 
+    /// Only headers on this device, including direct replies in Sent.
+    pub(crate) async fn reply_activity(
+        self,
+        original: MessageId,
+    ) -> Result<fluxmail_proto::ReplyActivity, Message> {
+        match self.request(Query::ReplyActivity { original }).await? {
+            Response::ReplyActivity(review) if review.original == original => Ok(review),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
     /// Queues a composition in place of the draft its session saved before.
     /// Acceptance means the work is in the outbox.
     pub(crate) async fn queue_composition(
@@ -284,6 +295,7 @@ impl Store {
         submission: Submission,
         sender: &ComposeSender,
         reviewed: Option<&RecipientPolicy>,
+        activity: Option<fluxmail_proto::ReplyActivity>,
     ) -> Result<(), Message> {
         draft.expected_sender = Some(sender.address.to_string());
         // Older engines also check the address on files from the mailbox.
@@ -322,23 +334,43 @@ impl Store {
                 reviewed.ok_or(Message::Label("office.domains.changed"))?,
             )?;
         }
-        self.send(match submission {
-            Submission::SaveDraft => Command::SaveDraft { draft, replaces },
-            Submission::Send => Command::SendMessage { draft, replaces },
-            Submission::SendWithUndo => Command::SendWithUndo {
+        let checked = activity.is_some();
+        let command = if let Some(reviewed) = activity {
+            let timing = match submission {
+                Submission::Send => fluxmail_proto::ReplyTiming::Now,
+                Submission::SendWithUndo => fluxmail_proto::ReplyTiming::WithUndo {
+                    seconds: UNDO_SECONDS,
+                },
+                Submission::Later { at, server_hold } => {
+                    fluxmail_proto::ReplyTiming::Later { at, server_hold }
+                }
+                Submission::SaveDraft => return Err(Message::MailOperation),
+            };
+            Command::SendReviewedReply {
                 draft,
                 replaces,
-                seconds: UNDO_SECONDS,
-            },
-            Submission::Later { at, server_hold } => Command::SendLater {
-                draft,
-                replaces,
-                at,
-                server_hold,
-            },
-        })
-        .await
-        .map_err(|error| match error {
+                timing,
+                reviewed: Box::new(reviewed),
+            }
+        } else {
+            match submission {
+                Submission::SaveDraft => Command::SaveDraft { draft, replaces },
+                Submission::Send => Command::SendMessage { draft, replaces },
+                Submission::SendWithUndo => Command::SendWithUndo {
+                    draft,
+                    replaces,
+                    seconds: UNDO_SECONDS,
+                },
+                Submission::Later { at, server_hold } => Command::SendLater {
+                    draft,
+                    replaces,
+                    at,
+                    server_hold,
+                },
+            }
+        };
+        self.send(command).await.map_err(|error| match error {
+            Message::Conflict if checked => Message::Label("compose.replies.changed"),
             Message::Conflict if replaces.is_some() => Message::Label("compose.edit.busy"),
             other => other,
         })?;
@@ -873,13 +905,23 @@ impl Store {
 
     /// Queues a send held for `seconds` so it can be canceled with
     /// [`Self::cancel_outgoing`].
-    pub(crate) async fn send_with_undo(self, draft: Draft, seconds: u32) -> Result<(), Message> {
-        self.send(Command::SendWithUndo {
+    pub(crate) async fn send_reviewed_reply(
+        self,
+        draft: Draft,
+        seconds: u32,
+        reviewed: fluxmail_proto::ReplyActivity,
+    ) -> Result<(), Message> {
+        self.send(Command::SendReviewedReply {
             draft,
             replaces: None,
-            seconds,
+            timing: fluxmail_proto::ReplyTiming::WithUndo { seconds },
+            reviewed: Box::new(reviewed),
         })
         .await
+        .map_err(|error| match error {
+            Message::Conflict => Message::Label("compose.replies.changed"),
+            other => other,
+        })
     }
 
     /// Sends now what this device still holds for its undo window.

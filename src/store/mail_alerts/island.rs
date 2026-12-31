@@ -464,6 +464,14 @@ impl MailAlerts {
                 if !self.is_active_send(send_token) {
                     return;
                 }
+                let review = self.store.reply_activity(message_id).await;
+                if self.is_undoing(send_token) {
+                    self.restore_reply(&reply_shared);
+                    return;
+                }
+                if !self.is_active_send(send_token) {
+                    return;
+                }
                 let Some(policy) = self.store.recipient_policy(draft.account) else {
                     self.restore_unsent(
                         send_token,
@@ -472,16 +480,32 @@ impl MailAlerts {
                     );
                     return;
                 };
-                if policy.review_draft(&draft).is_some() {
+                let external = policy.review_draft(&draft).is_some();
+                let safe = review.as_ref().is_ok_and(|found| {
+                    found.comparable
+                        && found.sent.is_empty()
+                        && found.queued.is_empty()
+                        && self.store.account_sync(found.account).is_some_and(|sync| {
+                            matches!(
+                                sync.state,
+                                fluxmail_proto::SyncState::Idle
+                                    | fluxmail_proto::SyncState::Syncing
+                            )
+                        })
+                });
+                if external || !safe {
                     self.focus_main_window();
                     self.nav
                         .review_draft(draft, unsigned, reply_text, sender.mailbox);
-                    self.store
-                        .notifications()
-                        .done(nsh_core::t!("office.review.quick"));
+                    self.store.notifications().done(if external {
+                        nsh_core::t!("office.review.quick")
+                    } else {
+                        nsh_core::t!("compose.replies.quick")
+                    });
                     self.dismiss();
                     return;
                 }
+                let Ok(reviewed) = review else { return };
                 draft.html = None;
                 draft.text = Some(match draft.text.take() {
                     Some(quoted) if !quoted.trim().is_empty() => {
@@ -490,7 +514,11 @@ impl MailAlerts {
                     _ => reply_text,
                 });
 
-                if let Err(error) = self.store.send_with_undo(draft, ISLAND_UNDO_SECONDS).await {
+                if let Err(error) = self
+                    .store
+                    .send_reviewed_reply(draft, ISLAND_UNDO_SECONDS, reviewed)
+                    .await
+                {
                     self.restore_unsent(send_token, &reply_shared, error);
                     return;
                 }

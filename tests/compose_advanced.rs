@@ -2,6 +2,8 @@
 
 #[path = "compose_advanced/office.rs"]
 mod office;
+#[path = "compose_advanced/replies.rs"]
+mod replies;
 
 #[path = "compose_advanced/teams.rs"]
 mod teams;
@@ -111,6 +113,7 @@ fn seed_account(path: &Path) {
         db.insert_messages(inbox.mailbox.id, vec![NewMessage {
             uid: 1,
             subject: "Observation request".to_owned(),
+            links: fluxmail_engine::ThreadLinks {message_id:Some("observation@client.test".to_owned()),..Default::default()},
             date: 1_800_000_000,
             from: Some(Correspondent {
                 address: "grace@example.org".to_owned(),

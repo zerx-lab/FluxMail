@@ -325,6 +325,9 @@ impl Engine {
                 .correspondence_stats(people)
                 .map(Response::CorrespondenceStats),
             Query::MessageSummary { id } => self.message_summary(id).map(Response::MessageSummary),
+            Query::ReplyActivity { original } => {
+                self.reply_activity(original).map(Response::ReplyActivity)
+            }
             Query::JunkFilter { account } => self.junk_filter(account).map(Response::JunkFilter),
             Query::SyncStates => {
                 let storage = self.shared.lock()?;
@@ -867,6 +870,12 @@ impl Engine {
             Command::UpdateIdentity { id, fields } => self.update_identity(id, fields),
             Command::RemoveIdentity { id } => self.remove_identity(id),
             Command::SendMessage { draft, replaces } => self.send_message(draft, replaces),
+            Command::SendReviewedReply {
+                draft,
+                replaces,
+                timing,
+                reviewed,
+            } => self.send_reviewed_reply(draft, replaces, timing, &reviewed),
             Command::SendWithUndo {
                 draft,
                 replaces,
