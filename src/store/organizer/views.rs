@@ -127,12 +127,15 @@ impl Book {
 
 impl Store {
     pub(crate) fn task_scope(self, id: AccountId) -> Option<MailboxKey> {
-        self.accounts
+        self.office_accounts
             .with(|accounts| accounts.iter().find(|a| a.id == id).map(MailboxKey::of))
     }
 
     pub(crate) fn task_views(self, scope: &MailboxKey) -> Vec<Preset> {
-        if !self.accounts.with(|accounts| scope.present(accounts)) {
+        if !self
+            .office_accounts
+            .with(|accounts| scope.present(accounts))
+        {
             return Vec::new();
         }
         self.task_views.with(|book| {
@@ -151,7 +154,7 @@ impl Store {
         next: Option<Preset>,
     ) -> Result<(), &'static str> {
         if !self
-            .accounts
+            .office_accounts
             .with_untracked(|accounts| scope.present(accounts))
         {
             return Err(CHANGED);

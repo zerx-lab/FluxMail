@@ -79,15 +79,26 @@ impl Book {
 }
 
 impl Store {
+    fn filter_available(self, scope: &Scope) -> bool {
+        match scope {
+            Scope::All => self.accounts.with(|accounts| scope.present(accounts)),
+            Scope::Account(_) => self
+                .office_accounts
+                .with(|accounts| scope.present(accounts)),
+        }
+    }
+
     pub(crate) fn attachment_filter_scope(self, account: Option<AccountId>) -> Option<Scope> {
-        self.accounts.with(|accounts| match account {
-            Some(id) => accounts.iter().find(|a| a.id == id).map(Scope::mailbox),
-            None => (!accounts.is_empty()).then_some(Scope::All),
-        })
+        match account {
+            Some(id) => self
+                .office_accounts
+                .with(|accounts| accounts.iter().find(|a| a.id == id).map(Scope::mailbox)),
+            None => self.filter_available(&Scope::All).then_some(Scope::All),
+        }
     }
 
     pub(crate) fn attachment_filters(self, scope: &Scope) -> Vec<Preset> {
-        if !self.accounts.with(|accounts| scope.present(accounts)) {
+        if !self.filter_available(scope) {
             return Vec::new();
         }
         self.attachment_filters.with(|book| {
@@ -106,10 +117,7 @@ impl Store {
         expected: Option<&Filters>,
         new: Option<Filters>,
     ) -> Result<(), &'static str> {
-        if !self
-            .accounts
-            .with_untracked(|accounts| scope.present(accounts))
-        {
+        if !nsh_core::prelude::untracked(|| self.filter_available(scope)) {
             return Err("attachment_preset.changed");
         }
         let mut next = self.attachment_filters.get_untracked();

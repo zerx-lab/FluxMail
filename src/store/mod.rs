@@ -272,6 +272,10 @@ pub(crate) struct Store {
     certificate_check: Signal<Option<CertificateCheck>>,
     load: Signal<Load>,
     accounts: Signal<Vec<Account>>,
+    // The resolved JMAP default is held only in memory. Device preferences
+    // use the same mailbox digest as an explicit selection of that target.
+    primary_mailboxes: Signal<HashMap<AccountId, String>>,
+    office_accounts: Memo<Vec<Account>>,
     sender_epochs: Signal<HashMap<AccountId, u64>>,
     mailboxes: Signal<Vec<Mailbox>>,
     /// One older page per account worker, shared by the list and history dialog.
@@ -366,6 +370,8 @@ impl Store {
         let (requests, retries) = async_channel::bounded(1);
         let (gmail_requests, gmail_jobs) = async_channel::unbounded();
         let outbox = signal(Vec::<OutboxItem>::new());
+        let accounts = signal(Vec::<Account>::new());
+        let primary_mailboxes = signal(HashMap::<AccountId, String>::new());
         let store = Self {
             open,
             owner: Owner::current(),
@@ -381,7 +387,13 @@ impl Store {
             network: signal(None),
             certificate_check: signal(None),
             load: signal(Load::Loading),
-            accounts: signal(Vec::new()),
+            accounts,
+            primary_mailboxes,
+            office_accounts: computed(move || {
+                accounts.with(|rows| {
+                    primary_mailboxes.with(|primary| mailbox_scope::resolved(rows, primary))
+                })
+            }),
             sender_epochs: signal(HashMap::new()),
             mailboxes: signal(Vec::new()),
             history_reads: signal(HashMap::new()),
@@ -805,6 +817,16 @@ impl Store {
             self.network.set(None);
         });
         self.backend.replace(Some(backend));
+        // This is a local lookup only. The first sync will retry if a
+        // default could not be identified yet on this device.
+        for account in self
+            .accounts
+            .get_untracked()
+            .iter()
+            .filter(|a| mailbox_scope::needs_default(a))
+        {
+            drop(self.transfer_mailbox(account.id).await);
+        }
         self.push_site_icons();
         self.load.set(Load::Ready);
         while let Ok(event) = events.recv().await {
@@ -835,6 +857,7 @@ impl Store {
             // An update replaces the account like a re-announced add does; an
             // update for an account this store never saw adds it.
             Event::AccountAdded(account) | Event::AccountUpdated(account) => batch(|| {
+                let id = account.id;
                 if account.settings.is_some()
                     && self
                         .first_setup
@@ -873,6 +896,7 @@ impl Store {
                 self.prune_task_views();
                 self.prune_task_templates();
                 self.prune_organization_domains();
+                self.refresh_primary(id);
             }),
             Event::AccountRemoved { id } => batch(|| {
                 self.retire_senders(id);
@@ -913,6 +937,7 @@ impl Store {
                 self.mail_changed();
             }),
             Event::MailboxesChanged { account, mailboxes } => batch(|| {
+                self.refresh_primary(account);
                 self.mailboxes.update(|known| {
                     known.retain(|folder| folder.account != account);
                     known.extend(mailboxes);
@@ -948,6 +973,7 @@ impl Store {
             Event::SyncStateChanged(state) => batch(|| {
                 self.report_sync_failure(&state);
                 if state.state == SyncState::Idle {
+                    self.refresh_primary(state.account);
                     self.synced.update(|synced| {
                         synced.insert(state.account);
                     });

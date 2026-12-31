@@ -169,17 +169,23 @@ impl Store {
     /// guessed from a matching email address or a server login.
     pub(crate) async fn transfer_mailbox(self, id: AccountId) -> Result<TransferMailbox, Message> {
         let epoch = self.sender_epoch(id);
-        let key = self.task_scope(id).ok_or(CHANGED)?;
+        let key = self.configured_key(id).ok_or(CHANGED)?;
         match self.query_raw(Query::TransferMailbox(id)).await {
             Ok(Response::TransferMailbox(value)) => {
                 if self.sender_epoch(id) == epoch
-                    && self.task_scope(id).as_ref() == Some(&key)
+                    && self.configured_key(id).as_ref() == Some(&key)
                     && self.accounts.with_untracked(|items| {
                         items
                             .iter()
                             .any(|a| a.id == id && matches_account(a, &value))
                     })
                 {
+                    if let Some(TransferDelegate::Jmap(opened)) = &value.delegate {
+                        if opened.is_empty() {
+                            return Err(Message::Label("data.records.wait_mailbox"));
+                        }
+                        self.bind_primary(id, opened);
+                    }
                     Ok(value)
                 } else {
                     Err(CHANGED)
@@ -202,7 +208,17 @@ struct Scope {
 impl Scope {
     fn capture(store: Store, id: Option<AccountId>) -> Result<Self, Message> {
         Ok(Self {
-            filters: store.attachment_filter_scope(id).ok_or(MISSING)?,
+            filters: store.attachment_filter_scope(id).ok_or_else(|| {
+                if store
+                    .accounts()
+                    .iter()
+                    .any(|a| Some(a.id) == id && super::mailbox_scope::needs_default(a))
+                {
+                    Message::Label("data.records.wait_mailbox")
+                } else {
+                    MISSING
+                }
+            })?,
             account: id.map(|value| (value, store.sender_epoch(value))),
         })
     }
