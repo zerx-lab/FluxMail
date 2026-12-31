@@ -7325,6 +7325,56 @@ fn an_html_signature_is_kept_replaced_and_cleared() {
 }
 
 #[test]
+fn search_copy_positions_keep_accounts_drafts_and_id_kinds_separate() {
+    let (mut storage, ada, inbox) = with_inbox();
+    let archive = add_mailbox(&mut storage, ada.id, "Archive", MailboxRole::Archive);
+    let drafts = add_mailbox(&mut storage, ada.id, "Drafts", MailboxRole::Drafts);
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.org"))
+        .unwrap();
+    let other = add_mailbox(&mut storage, bob.id, "Archive", MailboxRole::Archive);
+    let rows = |date, draft| {
+        let flags = MessageFlags {
+            draft,
+            ..MessageFlags::default()
+        };
+        vec![
+            NewMessage {
+                flags,
+                email_id: Some("x".into()),
+                ..message(2, date)
+            },
+            NewMessage {
+                flags,
+                ..remote_message("x", date + 1)
+            },
+            NewMessage {
+                flags,
+                ..message(3, date + 2)
+            },
+        ]
+    };
+    let received = ids(&storage
+        .insert_messages(inbox, rows(10, false))
+        .unwrap()
+        .added);
+    let filed = ids(&storage
+        .insert_messages(archive, rows(20, false))
+        .unwrap()
+        .added);
+    storage.insert_messages(other, rows(30, false)).unwrap();
+    storage.insert_messages(drafts, rows(40, true)).unwrap();
+    let &[a, b, c]: &[_; 3] = received.as_slice().try_into().unwrap();
+    let &[d, e, _]: &[_; 3] = filed.as_slice().try_into().unwrap();
+    let hits = [a, b, a, c, d, MessageId::new(9000)];
+    assert_eq!(
+        storage.search_copies(&hits).unwrap(),
+        HashMap::from([(a, vec![(20, d)]), (b, vec![(21, e)]), (d, vec![(10, a)])])
+    );
+    assert!(storage.search_copies(&[]).unwrap().is_empty());
+}
+
+#[test]
 fn object_ids_find_the_accounts_settled_messages_in_any_mailbox() {
     let (mut storage, account, inbox) = with_inbox();
     let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);

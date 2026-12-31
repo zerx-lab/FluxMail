@@ -7731,6 +7731,73 @@ fn a_server_search_does_not_repeat_a_message_by_another_copy_on_the_next_page() 
 }
 
 #[test]
+fn a_server_search_keeps_a_hit_with_a_nonmatching_copy_above_the_cursor() {
+    let criteria = SearchCriteria {
+        text: Some("unindexed".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let rest = SearchCriteria {
+        before: Some(21),
+        ..criteria.clone()
+    };
+    let all = RemoteFolder {
+        role: Some(MailboxRole::All),
+        ..folder("all", "All Mail", None, 2)
+    };
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 0),
+            all,
+            folder("work", "Work", None, 1),
+        ]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::Delta(
+            "all",
+            None,
+            delta(vec![item("new", 20), item("old", 10)], "a", false, false),
+        ),
+        Action::Delta(
+            "work",
+            None,
+            delta(vec![item("old", 30)], "w", false, false),
+        ),
+        Action::Hits("all", criteria.clone(), vec![item("new", 20)], vec![]),
+        Action::Hits("all", rest, vec![item("old", 10)], vec![]),
+    ]);
+    let (fx, engine, _events, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
+    let all = remote_mailbox(&fx, account, "all");
+    let page = |cursor| {
+        let Response::Search(found) = engine
+            .query(Query::Search(fluxmail_proto::Search {
+                scope: fluxmail_proto::SearchScope::Account(account),
+                criteria: criteria.clone(),
+                remote: true,
+                limit: 1,
+                cursor,
+            }))
+            .unwrap()
+        else {
+            panic!("not a search answer")
+        };
+        found
+    };
+    let first = page(None);
+    assert_eq!(
+        first.messages.first().unwrap().id,
+        remote_message(&fx, all, "new").unwrap()
+    );
+    let second = page(Some(first.next.unwrap()));
+    assert_eq!(
+        second.messages.first().unwrap().id,
+        remote_message(&fx, all, "old").unwrap()
+    );
+    script.assert_done();
+}
+
+#[test]
 fn a_store_that_reports_no_quota_says_so_as_unsupported() {
     let rig = Rig::new(Placement::Direct);
     let script = Script::new([]);

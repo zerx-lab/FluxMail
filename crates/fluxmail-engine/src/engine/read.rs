@@ -1,6 +1,6 @@
 //! Queries on mail: lists, threads, message content, search and quotas.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use fluxmail_proto::{
@@ -612,6 +612,7 @@ impl Engine {
         }
         let mut remote = RemoteSearch::Complete;
         let mut snippets = Vec::new();
+        let mut seen: HashSet<_> = hits.iter().map(|hit| hit.id).collect();
         // How far back every server that may hold more has been searched.
         let mut reached: Option<(i64, MessageId)> = None;
         for (account, mailboxes) in servers {
@@ -635,28 +636,19 @@ impl Engine {
                 after,
                 limit,
             };
-            match self.server_hits(account, &mailboxes, &narrowed, &page, target.as_ref()) {
+            match self.server_hits(
+                account,
+                &mailboxes,
+                &narrowed,
+                &page,
+                target.as_ref(),
+                &mut seen,
+            ) {
                 Ok(found) => {
                     snippets.extend(found.snippets);
                     more |= found.reached.is_some();
                     reached = reached.max(found.reached);
-                    let across = lists_one_copy(search.scope);
-                    let storage = self.shared.lock()?;
-                    for summary in found.hits {
-                        if hits.iter().any(|known| known.id == summary.id) {
-                            continue;
-                        }
-                        // A search across folders lists one copy of a message.
-                        if across
-                            && storage
-                                .message_copies(summary.id)?
-                                .iter()
-                                .any(|copy| hits.iter().any(|known| known.id == copy.id))
-                        {
-                            continue;
-                        }
-                        hits.push(summary);
-                    }
+                    hits.extend(found.hits);
                 }
                 Err(Error::SearchTargetChanged | Error::SyncStopped) if target.is_some() => {
                     // A connection may already have searched the approved
@@ -708,6 +700,7 @@ impl Engine {
         narrowed: &SearchCriteria,
         page: &SearchPage<'_>,
         target: Option<&Arc<SearchTarget>>,
+        seen: &mut HashSet<MessageId>,
     ) -> Result<ServerHits, Error> {
         let mut limit = page.limit;
         loop {
@@ -722,7 +715,7 @@ impl Engine {
             let full = hits.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
             let oldest = hits.iter().map(|hit| (hit.date, hit.id)).min();
             hits.retain(|hit| page.after.is_none_or(|after| (hit.date, hit.id) < after));
-            {
+            let copies = {
                 let storage = self.shared.lock()?;
                 if let Some(target) = target
                     && !target.current(&self.shared, &*storage)?
@@ -730,12 +723,30 @@ impl Engine {
                     return Err(Error::SearchTargetChanged);
                 }
                 leave_out_other_dates(&*storage, page.criteria, &mut hits)?;
-                leave_out_shown_copies(&*storage, page, &mut hits)?;
-            }
+                let mut copies = crate::SearchCopies::new();
+                if lists_one_copy(page.scope) {
+                    let ids: Vec<_> = hits
+                        .iter()
+                        .filter(|hit| page.after.is_some() || !seen.contains(&hit.id))
+                        .map(|hit| hit.id)
+                        .collect();
+                    if !ids.is_empty() {
+                        copies = storage.search_copies(&ids)?;
+                        leave_out_shown_copies(&*storage, page, &mut hits, &copies)?;
+                    }
+                }
+                copies
+            };
             if full && hits.is_empty() {
                 limit = limit.saturating_mul(2);
                 continue;
             }
+            hits.retain(|hit| {
+                !copies
+                    .get(&hit.id)
+                    .is_some_and(|others| others.iter().any(|(_, id)| seen.contains(id)))
+                    && seen.insert(hit.id)
+            });
             return Ok(ServerHits {
                 hits,
                 snippets,
@@ -756,11 +767,13 @@ impl Engine {
         criteria: &SearchCriteria,
         mut snippets: Vec<SearchSnippet>,
     ) -> Result<SearchResult, Error> {
-        snippets.retain(|snippet| hits.iter().any(|hit| hit.id == snippet.message));
+        let listed: HashSet<_> = hits.iter().map(|hit| hit.id).collect();
+        snippets.retain(|snippet| listed.contains(&snippet.message));
+        let annotated: HashSet<_> = snippets.iter().map(|snippet| snippet.message).collect();
         let missing: Vec<MessageId> = hits
             .iter()
             .map(|hit| hit.id)
-            .filter(|id| !snippets.iter().any(|snippet| snippet.message == *id))
+            .filter(|id| !annotated.contains(id))
             .collect();
         if !missing.is_empty() {
             let local = self.shared.lock()?.search_snippets(criteria, &missing)?;
@@ -856,13 +869,19 @@ fn leave_out_shown_copies(
     storage: &dyn crate::Storage,
     page: &SearchPage<'_>,
     hits: &mut Vec<MessageSummary>,
+    copies: &crate::SearchCopies,
 ) -> Result<(), Error> {
-    let Some(after) = page.after.filter(|_| lists_one_copy(page.scope)) else {
+    let Some(after) = page.after else {
         return Ok(());
     };
     let mut kept = Vec::with_capacity(hits.len());
     for hit in hits.drain(..) {
-        if !shown_by_a_copy(storage, page, after, hit.id)? {
+        if !shown_by_a_copy(
+            storage,
+            page,
+            after,
+            copies.get(&hit.id).map_or(&[], Vec::as_slice),
+        )? {
             kept.push(hit);
         }
     }
@@ -870,26 +889,26 @@ fn leave_out_shown_copies(
     Ok(())
 }
 
-/// Whether a copy of the message `id` was listed up to the cursor `after`.
+/// Whether one of the copies was listed up to the cursor `after`.
 /// A copy that stands there but that the search does not list, as when only
 /// the server knows that its text matches, was not shown.
 fn shown_by_a_copy(
     storage: &dyn crate::Storage,
     page: &SearchPage<'_>,
     after: (i64, MessageId),
-    id: MessageId,
+    copies: &[(i64, MessageId)],
 ) -> Result<bool, Error> {
-    for copy in storage.message_copies(id)? {
-        let place = (copy.date, copy.id);
+    for &(date, id) in copies {
+        let place = (date, id);
         if place < after {
             continue;
         }
         if place == after {
             return Ok(true);
         }
-        let from = (copy.date, MessageId::new(copy.id.get().saturating_add(1)));
+        let from = (date, MessageId::new(id.get().saturating_add(1)));
         let first = storage.search(page.scope, page.criteria, Some(from), 1)?;
-        if first.first().is_some_and(|found| found.id == copy.id) {
+        if first.first().is_some_and(|found| found.id == id) {
             return Ok(true);
         }
     }

@@ -28,6 +28,10 @@ mod edits;
 
 pub use edits::FlagEdits;
 
+/// Other copies of each search hit in its account, by (date, id).
+/// A hit with no other copies has no entry.
+pub type SearchCopies = HashMap<MessageId, Vec<(i64, MessageId)>>;
+
 /// Where an [`Engine`](crate::Engine) keeps its state.
 ///
 /// Calls block on I/O and run on the caller's thread: hosts call the engine
@@ -1379,6 +1383,22 @@ pub trait Storage: Send {
     /// the rows sharing its `remote_id`, or without one its `email_id`, and
     /// its draft state, in id order. Empty when there is no such message.
     fn message_copies(&self, id: MessageId) -> Result<Vec<MessageSummary>, StorageError>;
+
+    fn search_copies(&self, ids: &[MessageId]) -> Result<SearchCopies, StorageError> {
+        let mut positions = SearchCopies::new();
+        for &id in ids {
+            let copies: Vec<_> = self
+                .message_copies(id)?
+                .into_iter()
+                .filter(|copy| copy.id != id)
+                .map(|copy| (copy.date, copy.id))
+                .collect();
+            if !copies.is_empty() {
+                positions.insert(id, copies);
+            }
+        }
+        Ok(positions)
+    }
 
     // Junk filter
 

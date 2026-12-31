@@ -1563,6 +1563,14 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::copies_of(db, id))
     }
 
+    fn search_copies(
+        &self,
+        ids: &[MessageId],
+    ) -> Result<fluxmail_engine::SearchCopies, StorageError> {
+        let ids: Vec<_> = ids.iter().map(|id| id.get()).collect();
+        self.worker.run(move |db| messages::search_copies(db, &ids))
+    }
+
     // Junk filter
 
     fn junk_filter(
