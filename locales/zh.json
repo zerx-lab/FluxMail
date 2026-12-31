@@ -1131,6 +1131,7 @@
   "finance.month.clear": "取消全选",
   "finance.invoice.index": "第 %{index}/%{count} 张",
   "finance.invoice.count": "%{count} 张票据",
+  "finance.invoice.filtered": "共 %{total} 张发票，符合条件 %{shown} 张",
   "finance.invoice.prev": "上一张票",
   "finance.invoice.next": "下一张票",
   "finance.invoice.add": "增加一张票",

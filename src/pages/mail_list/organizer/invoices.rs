@@ -23,6 +23,34 @@ pub(super) fn matches(view: &OrganizerView, line: &Expense, count: u32) -> bool 
     }
 }
 
+/// Use the same invoice set for a list preview, amount and handoff.
+pub(super) fn matching<'a>(
+    source: &'a OrganizerItem,
+    view: &'a OrganizerView,
+) -> impl Iterator<Item = (&'a Expense, u32)> {
+    source
+        .record
+        .expense
+        .iter()
+        .flat_map(Expense::lines)
+        .zip(
+            std::iter::once(source.expense_matches)
+                .chain(source.additional_matches.iter().copied())
+                .chain(std::iter::repeat(0)),
+        )
+        .filter(move |(line, count)| matches(view, line, *count))
+}
+
+pub(super) fn originals(line: &Expense) -> Option<String> {
+    (!line.originals.is_empty()).then(|| {
+        line.originals
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    })
+}
+
 /// Never clone another invoice, unrelated task or a conflict copy into
 /// each line. The untouched originals remain the source of truth for CAS.
 pub(super) fn rows<'a>(
@@ -38,21 +66,8 @@ pub(super) fn rows<'a>(
             invoices.push(source.clone());
             continue;
         };
-        for (line, others) in bundle.lines().zip(
-            std::iter::once(source.expense_matches)
-                .chain(source.additional_matches.iter().copied())
-                .chain(std::iter::repeat(0)),
-        ) {
-            if !matches(view, line, others) {
-                continue;
-            }
-            let linked = (!line.originals.is_empty()).then(|| {
-                line.originals
-                    .iter()
-                    .map(|f| f.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            });
+        for (line, others) in matching(source, view) {
+            let linked = originals(line);
             invoices.push(OrganizerItem {
                 message: source.message.clone(),
                 record: fluxmail_proto::MessageRecord {

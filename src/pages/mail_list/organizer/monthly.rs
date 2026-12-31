@@ -441,7 +441,7 @@ fn review(state: Center, report: Rc<Report>) -> impl IntoElement {
             let detail = move || {
                 row.with(|row| {
                     row.as_ref()
-                        .map(|r| model::detail(Section::Expenses, r, false))
+                        .map(|r| model::detail(Section::Expenses, r, false, None))
                         .unwrap_or_default()
                 })
             };
