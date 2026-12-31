@@ -2,7 +2,7 @@
 //! to one recipient, including when a later attempt queues only some rows.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -246,9 +246,17 @@ fn attach<'a>(
         let Some(claim) = review.claims.get(&name) else {
             continue;
         };
-        let copies = if mobile { paths.len() } else { 1 };
+        // Case folding keeps ambiguous files off the mail. To clear a
+        // previous failed check, count only distinct, exact-name picks.
+        let mut exact = HashMap::<_, HashSet<_>>::new();
         for path in paths {
-            drop(inspect(claim.first, path, copies));
+            exact.entry(path.file_name()).or_default().insert(path);
+        }
+        for files in exact.into_values() {
+            let copies = if mobile { files.len() } else { 1 };
+            for path in files {
+                drop(inspect(claim.first, path, copies));
+            }
         }
     }
     private.unchecked.extend(failed);
@@ -535,6 +543,20 @@ mod tests {
         assert_eq!(verify(vec![&a, &again]), Err(PairingError::Unchecked(3)));
         std::fs::write(&again, "Ben").unwrap();
         assert_eq!(verify(vec![&a, &again]), Err(PairingError::Unchecked(3)));
+        // Fold case to detect ambiguous recipients, but never count a
+        // differently named file or a repeated picker path as a second
+        // verified copy of the exact name we could not read.
+        let extra = tempfile::tempdir().unwrap();
+        let uppercase = extra.path().join("B.pdf");
+        std::fs::write(&uppercase, "Another employee").unwrap();
+        assert_eq!(
+            verify(vec![&a, &again, &uppercase]),
+            Err(PairingError::Unchecked(3))
+        );
+        assert_eq!(
+            verify(vec![&a, &again, &again]),
+            Err(PairingError::Unchecked(3))
+        );
         std::fs::write(&hidden, "Private").unwrap();
         assert_eq!(
             verify(vec![&a, &again, &hidden]),
