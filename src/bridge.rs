@@ -137,7 +137,8 @@ pub(crate) fn bind_active_app(store: Store, nav: Nav, prefs: Preferences, extens
         let callbacks: Vec<Callback<JsonValue>> =
             listeners.iter().map(|(_, cb)| cb.clone()).collect();
         drop(listeners);
-        forward_event(event, |payload| {
+        let snapshot = store.extension_outbox(event);
+        forward_event(snapshot.as_ref().unwrap_or(event), |payload| {
             for cb in &callbacks {
                 cb.post(payload.clone());
             }
@@ -1010,6 +1011,7 @@ impl FluxMailStore {
     }
 
     /// Subscribes to live `fluxmail_proto::Event` broadcasts as JSON objects.
+    /// Outbox updates arrive as complete `OutboxChanged` snapshots.
     /// Returns a disposer function (`() => void`) that unsubscribes on call or
     /// automatically when the owning TSX scope cleans up.
     pub fn on_event(#[args(event)] listener: Callback<JsonValue>) -> Result<Stop, String> {

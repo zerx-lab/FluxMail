@@ -17,8 +17,8 @@ use fluxmail_proto::{
     Account, AccountId, AccountSync, AttachmentContent, Bytes, Command, ComposeId, Correspondent,
     Draft, EmailAddress, Event, Failure, FailureKind, Identity, Mailbox, MailboxId, MailboxRole,
     MessageId, MessageScope, MessageSecurity, MessageSummary, NewAttachment, OutboxId, OutboxItem,
-    OutboxState, PartId, Query, RemoteSearch, Response, Search, SearchCriteria, SearchCursor,
-    SearchScope, SignatureStatus, SyncState, ThreadId,
+    OutboxKind, OutboxState, PartId, Query, RemoteSearch, Response, Search, SearchCriteria,
+    SearchCursor, SearchScope, SignatureStatus, SyncState, ThreadId,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rmcp::{
@@ -901,25 +901,22 @@ impl MailServer {
         let mut entry: Option<OutboxItem> = None;
         let settled = tokio::time::timeout(PATIENCE, async {
             while let Some(event) = events.next().await {
-                match event {
-                    Event::OutboxChanged(items) => {
-                        if let Some(item) = items.into_iter().find(|item| item.compose == compose) {
-                            let stopped = matches!(
-                                item.state,
-                                OutboxState::Failed(_) | OutboxState::Returned
-                            );
-                            entry = Some(item);
-                            if stopped {
-                                return false;
-                            }
-                        }
+                if let Some(item) = event.outbox_items().iter().find(|item| {
+                    item.compose == compose
+                        && item.account == identity.account
+                        && item.kind == OutboxKind::Send
+                }) {
+                    let stopped =
+                        matches!(item.state, OutboxState::Failed(_) | OutboxState::Returned);
+                    entry = Some(item.clone());
+                    if stopped {
+                        return false;
                     }
-                    Event::MessageSent { id, .. }
-                        if entry.as_ref().is_some_and(|entry| entry.id == id) =>
-                    {
-                        return true;
-                    }
-                    _ => {}
+                } else if let Event::MessageSent { id, account } = event
+                    && account == identity.account
+                    && entry.as_ref().is_some_and(|entry| entry.id == id)
+                {
+                    return true;
                 }
             }
             false

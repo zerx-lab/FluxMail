@@ -65,7 +65,7 @@ impl Store {
 
     /// The current outgoing queue (tracked where read).
     pub(crate) fn outbox(self) -> Vec<OutboxItem> {
-        self.outbox.get()
+        self.outbox.get().into()
     }
 
     /// Changes when the engine invalidates a mail query (tracked where read).
