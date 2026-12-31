@@ -3,7 +3,7 @@
 //! individually and never treat missing events as deletions.
 mod instances;
 
-use super::super::{Planner, editor, model};
+use super::super::{Planner, model};
 use crate::{
     i18n::tr,
     store::Message,
@@ -248,22 +248,33 @@ fn stamp(time: &EventTime) -> Option<String> {
             TimeZone::UTC,
         )?));
     }
-    let zone = match &time.zone {
-        EventZone::Named(name) => TimeZone::get(name).ok()?,
-        EventZone::Utc => TimeZone::UTC,
-        EventZone::Floating => ui::local_zone(),
+    // A named zone and UTC can share today's offset but change later
+    // occurrences by an hour. A floating value follows the viewer's clock,
+    // so show the written time without assigning a fixed offset to it.
+    let (zone, label) = match &time.zone {
+        EventZone::Named(name) => (TimeZone::get(name).ok()?, name.clone()),
+        EventZone::Utc => (TimeZone::UTC, "UTC".to_owned()),
+        EventZone::Floating => (TimeZone::UTC, nsh_core::t!("calendar.schedule.floating")),
     };
-    let at = Timestamp::from_second(editor::instant(time)?)
+    let at = Timestamp::from_second(time.seconds)
         .ok()?
         .to_zoned_datetime(zone);
-    Some(nsh_core::t!(
-        "calendar.zone.date",
-        date = model::day_title(at.date()),
-        time = nsh_core::t!(
+    let mut clock = ui::wall_time(at.time());
+    if time.zone != EventZone::Floating {
+        clock = nsh_core::t!(
             "calendar.zone.offset",
-            time = ui::wall_time(at.time()),
+            time = clock,
             offset = at.strftime("%:z").to_string()
-        )
+        );
+    }
+    Some(nsh_core::t!(
+        "calendar.schedule.clock",
+        time = nsh_core::t!(
+            "calendar.zone.date",
+            date = model::day_title(at.date()),
+            time = clock
+        ),
+        zone = label
     ))
 }
 

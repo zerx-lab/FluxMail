@@ -627,6 +627,8 @@
   "calendar.schedule.before": "On this device",
   "calendar.schedule.after": "In the file",
   "calendar.schedule.uid": "ID · %{uid}",
+  "calendar.schedule.clock": "%{time} · %{zone}",
+  "calendar.schedule.floating": "Local time wherever you are",
   "calendar.schedule.people": "Participants · %{addresses}",
   "calendar.schedule.instances": "%{exceptions} exceptions · %{skipped} excluded dates",
   "calendar.schedule.cancelled": "Cancelled",

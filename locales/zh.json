@@ -627,6 +627,8 @@
   "calendar.schedule.before": "本机原日程",
   "calendar.schedule.after": "文件中的日程",
   "calendar.schedule.uid": "标识 · %{uid}",
+  "calendar.schedule.clock": "%{time} · %{zone}",
+  "calendar.schedule.floating": "随所在地变化的本地时间",
   "calendar.schedule.people": "参与人 · %{addresses}",
   "calendar.schedule.instances": "%{exceptions} 个例外 · 排除 %{skipped} 个日期",
   "calendar.schedule.cancelled": "已取消",

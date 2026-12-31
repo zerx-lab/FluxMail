@@ -7473,6 +7473,75 @@ fn the_agenda_names_the_actual_end_after_a_short_spring_day() {
     assert!(!has(&app, "text:Until 12:15 AM"));
 }
 
+fn review_reissued_schedule(dir: &Path, original: &str, revised: &str) -> Headless {
+    let path = dir.join("weekly.ics");
+    let mut app = open(dir);
+    let import = |app: &mut Headless, raw: &str| {
+        std::fs::write(&path, raw).unwrap();
+        app.on_open_dialog(vec![path.to_owned()]).unwrap();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+    };
+    app.answer_dialogs_myself();
+    import(&mut app, original);
+    app.wait_until("schedule review", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".to_owned()))
+        .unwrap();
+    app.wait_for("Imported 1 event").unwrap();
+    import(&mut app, revised);
+    app.wait_for("role:switch[Apply this change]").unwrap();
+    app
+}
+
+#[test]
+fn reissued_weekly_shifts_distinguish_the_time_zone_even_when_the_first_offsets_match() {
+    let file = |zone: &str, suffix: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:shifts@office\r\n\
+         SUMMARY:Reception\r\nDTSTART{zone}:20300102T090000{suffix}\r\nDTEND{zone}:20300102T100000{suffix}\r\n\
+         RRULE:FREQ=WEEKLY;COUNT=32\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    for (suffix, label, zone) in [
+        ("Z", "9:00 AM (UTC+00:00) · UTC", EventZone::Utc),
+        (
+            "",
+            "9:00 AM · Local time wherever you are",
+            EventZone::Floating,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut app = review_reissued_schedule(
+            dir.path(),
+            &file(";TZID=Europe/London", ""),
+            &file("", suffix),
+        );
+        let shown = app.screen().texts().join(" ");
+        assert!(
+            shown.contains("9:00 AM (UTC+00:00) · Europe/London"),
+            "{shown}"
+        );
+        assert!(shown.contains(label), "{shown}");
+        let before = stored(dir.path()).pop().unwrap();
+        assert_eq!(
+            before.start.zone,
+            EventZone::Named("Europe/London".to_owned())
+        );
+        press_option(&mut app, "role:switch[Apply this change]");
+        press_option(&mut app, "role:button[Apply (1)]");
+        app.wait_for("Schedule updated · 1 applied").unwrap();
+        drop(app);
+        let after = stored(dir.path()).pop().unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.start.seconds, before.start.seconds);
+        assert_eq!(after.start.zone, zone);
+        assert_eq!(after.end.zone, zone);
+    }
+}
+
 #[test]
 fn review_probe_schedule_change_identifies_the_excluded_shift() {
     let dir = tempdir().unwrap();
