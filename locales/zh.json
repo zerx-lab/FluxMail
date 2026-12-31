@@ -1012,6 +1012,7 @@
   "organizer.team.views_delete": "删除视图",
   "organizer.team.views_changed": "账户或常用视图已变化，请重新打开常用待办视图。",
   "organizer.team.views_invalid": "视图名称请使用单行文字，最多 120 个字符。",
+  "organizer.team.views_invalid_search": "请使用不含空字符、最多 512 个字符的搜索词，重新搜索并保存视图。"
   "organizer.team.views_failed": "未能在此设备上保存视图，请重试。",
   "organizer.team.views_duplicate": "已有同名视图，请换一个名称。",
   "organizer.team.views_limit": "此账户已有 20 个视图，请先替换或删除一个。",
@@ -3047,6 +3048,7 @@
   "data.views.requested": "已请求复制。请在另一台设备上粘贴并核对视图。",
   "data.views.copy_failed": "复制视图失败，请重试。",
   "data.views.invalid": "请选择 240 KB 以内的有效 FluxMail 视图文件。不支持的筛选条件无法导入。",
+  "data.views.invalid_search": "待办搜索词无效。请移除空字符，将每个搜索词缩短到 512 个字符以内再导入。"
   "data.views.missing": "未找到唯一匹配的邮箱。请核对本机邮箱地址和委派目标。",
   "data.views.changed": "邮箱或常用视图已发生变化。请关闭后重新核对。",
   "data.views.none": "当前邮箱或范围内没有常用视图。",

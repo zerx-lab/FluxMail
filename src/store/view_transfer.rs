@@ -101,6 +101,7 @@ impl Archive {
         let mut file_names = HashSet::new();
         self.tasks.iter().all(|preset| {
             preset.valid()
+                && preset.searchable()
                 && line(&preset.filters.text)
                 && task_names.insert(preset.name.to_lowercase())
         }) && self.attachments.iter().all(|preset| {
@@ -123,6 +124,9 @@ impl Archive {
             return Err(INVALID);
         }
         let parsed: Self = serde_json::from_slice(data).map_err(|_| INVALID)?;
+        if parsed.tasks.iter().any(|preset| !preset.searchable()) {
+            return Err(Message::Label("data.views.invalid_search"));
+        }
         // Device-only types tolerate extra fields from future versions.
         // Refuse a portable filter if we would silently drop a condition.
         if !parsed.valid()
@@ -533,4 +537,21 @@ impl Review {
         });
         Ok(())
     }
+}
+
+#[test]
+fn review_probe_unexecutable_task_filter() {
+    let accepts = |text: String| {
+        let value = serde_json::json!({
+            "fluxmail_views":1, "target":{"mailbox":{"address":"ada@example.org","delegate":null}},
+            "tasks":[{"name":"Ship","filters":{"period":"open_steps","project":"Private","person":"Robin","owner":"Ada","text":text}}],
+            "attachments":[]
+        });
+        Archive::read(value.to_string().as_bytes()).is_ok()
+    };
+    for character in ["x", "合"] {
+        assert!(accepts(format!(" {} ", character.repeat(512))));
+        assert!(!accepts(character.repeat(513)));
+    }
+    assert!(!accepts("a\0b".into()));
 }

@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use super::{Center, Filter, Section, team};
 use crate::{
     i18n::tr,
-    store::task_views::{CHANGED, Filters, MailboxKey, Period, Preset},
+    store::task_views::{CHANGED, Filters, INVALID_SEARCH, MailboxKey, Period, Preset},
     ui::{self, ButtonSize, Icon, Variant},
 };
 
@@ -130,6 +130,10 @@ impl Editor {
         if self.busy.get_untracked() || state.busy.get_untracked() {
             return;
         }
+        if !preset.searchable() {
+            self.error.set(Some(INVALID_SEARCH));
+            return;
+        }
         batch(|| {
             state.switch_account(Some(self.id));
             state.view_source.set(Some(self.key.get()));
@@ -174,6 +178,10 @@ impl Editor {
         }
         let state = self.state;
         let saving = self.mode.get_untracked() == Mode::Save;
+        if next.as_ref().is_some_and(|view| !view.searchable()) {
+            self.error.set(Some(INVALID_SEARCH));
+            return;
+        }
         self.busy.set(true);
         self.error.set(None);
         state.store.run_operation(async move {

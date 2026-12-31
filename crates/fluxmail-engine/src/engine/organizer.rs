@@ -59,8 +59,7 @@ impl Engine {
                 }
             }
         }
-        if query.text.chars().count() > 512
-            || query.text.contains('\0')
+        if !OrganizerQuery::valid_text(&query.text)
             || query.dated.is_some_and(|(start, end)| start >= end)
         {
             return Err(Error::InvalidSearch("invalid organizer filter".to_owned()));
