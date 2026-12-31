@@ -283,6 +283,12 @@ impl Engine {
             Query::SenderLogo { message } => self.sender_logo(message).map(Response::SenderLogo),
             Query::SenderLogos => self.sender_logos().map(Response::SenderLogos),
             Query::SiteIcons => self.site_icons().map(Response::SiteIcons),
+            Query::DomainPictures { mut domains } => {
+                domains.truncate(fluxmail_proto::DomainPictures::BATCH);
+                Ok(Response::DomainPictures(
+                    self.shared.lock()?.domain_pictures(&domains)?,
+                ))
+            }
             Query::DkimKey { identity } => self.dkim_key(identity).map(Response::DkimKey),
             Query::DkimPublication { identity } => self
                 .dkim_publication(identity)

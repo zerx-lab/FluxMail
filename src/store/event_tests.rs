@@ -56,6 +56,7 @@ struct Scripted {
     /// The site icons asked for.
     icons: Signal<u32>,
     reads: Signal<Vec<(i64, bool)>>,
+    picture_queries: Signal<Vec<String>>,
 }
 
 impl Scripted {
@@ -123,6 +124,9 @@ impl Backend for Scripted {
                 });
             }
             // The app asks more than once as it starts.
+            Query::ContactsByEmail { address } if address != GRACE => {
+                Response::ContactsByEmail(Vec::new())
+            }
             Query::ContactsByEmail { .. } => {
                 let changed = self.changed.get();
                 if changed {
@@ -158,8 +162,38 @@ impl Backend for Scripted {
             Query::Outbox => Response::Outbox(Vec::new()),
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
             Query::SyncStates => Response::SyncStates(Vec::new()),
-            Query::SenderLogos => Response::SenderLogos(Vec::new()),
-            Query::SiteIcons => Response::SiteIcons(Vec::new()),
+            Query::DomainPictures { domains } => {
+                self.picture_queries
+                    .update(|asked| asked.extend(domains.iter().cloned()));
+                if domains.iter().any(|name| name == "broken.example") {
+                    return Box::pin(ready(unavailable()));
+                }
+                return Box::pin(async move {
+                    if domains.iter().any(|name| name == "late.example") {
+                        held.recv().await.ok();
+                    }
+                    Ok(Response::DomainPictures(
+                        domains
+                            .into_iter()
+                            .map(|domain| {
+                                let logo = (domain == "late.example" || domain == "known.example")
+                                    .then(|| fluxmail_proto::SenderLogo {
+                                        domain: domain.clone(),
+                                        selector: "default".into(),
+                                        svg: Bytes(b"<svg/>".to_vec()),
+                                        verified: false,
+                                        certificate: None,
+                                    });
+                                fluxmail_proto::DomainPictures {
+                                    domain,
+                                    logo,
+                                    icon: None,
+                                }
+                            })
+                            .collect(),
+                    ))
+                });
+            }
             Query::Tags => Response::Tags(Vec::new()),
             Query::SavedSearches => Response::SavedSearches(Vec::new()),
             Query::PendingOperations => Response::PendingOperations(Vec::new()),
@@ -215,6 +249,7 @@ fn Probe() -> impl IntoElement {
     let returned = signal(Vec::new());
     let icons = signal(0);
     let reads = signal(Vec::new());
+    let picture_queries = signal(Vec::new());
     let engine = Rc::new(Scripted {
         sender,
         events,
@@ -226,6 +261,7 @@ fn Probe() -> impl IntoElement {
         returned,
         icons,
         reads,
+        picture_queries,
     });
     ENGINE.set(Some(Rc::clone(&engine)));
     let store = Store::start(|| {
@@ -240,6 +276,10 @@ fn Probe() -> impl IntoElement {
     ui::appearance::apply(prefs);
 
     let body = signal("unread");
+    let pictures = signal(false);
+    let broken = signal(false);
+    on_host_event("pictures", move |_| pictures.set(true));
+    on_host_event("broken", move |_| broken.set(true));
     on_host_event("prefetch", move |_| {
         store.prefetch_bodies(vec![(LARGE, 9 * 1024 * 1024), (SECOND, 1024)]);
     });
@@ -281,6 +321,10 @@ fn Probe() -> impl IntoElement {
         store.toggle_favorite(ContactId::new(1));
     });
     on_host_event("engine", move |what| match what.as_str().unwrap() {
+        "withdraws logo" => engine.emit(Event::SenderLogoChanged {
+            domain: "late.example".to_owned(),
+            logo: None,
+        }),
         "removes the other account" => engine.emit(Event::AccountRemoved { id: OTHER }),
         "removes the message" => engine.emit(Event::MessagesRemoved { ids: vec![MESSAGE] }),
         "changes the contacts" => {
@@ -307,6 +351,34 @@ fn Probe() -> impl IntoElement {
         }))
         .child(text(move || format!("Body: {}", body.get())))
         .child(text(move || format!("Reads: {:?}", reads.get())))
+        .child(text(move || {
+            if broken.get() {
+                return format!(
+                    "Failed picture: {}",
+                    store.avatar("a@broken.example", true, true).is_some()
+                );
+            }
+            if !pictures.get() {
+                return String::new();
+            }
+            let late = store.avatar("a@late.example", true, false).is_some();
+            let known = store.avatar("a@known.example", true, false).is_some();
+            let also = store.avatar("b@known.example", true, false).is_some();
+            format!("Pictures: {late} {known} {also}")
+        }))
+        .child(text(move || {
+            picture_queries.with(|asked| {
+                format!(
+                    "Domains: {} {} {}",
+                    asked.iter().filter(|name| *name == "late.example").count(),
+                    asked.iter().filter(|name| *name == "known.example").count(),
+                    asked
+                        .iter()
+                        .filter(|name| *name == "broken.example")
+                        .count()
+                )
+            })
+        }))
         .child(text(move || {
             let shown = store.avatar(GRACE, true, true).is_some();
             format!("Photo: {}", if shown { "shown" } else { "none" })
@@ -347,6 +419,35 @@ fn tell(app: &mut Headless, name: &str) {
 fn engine(app: &mut Headless, what: &str) {
     app.send_host_event("engine", serde_json::json!(what))
         .unwrap();
+}
+
+#[test]
+fn a_late_local_logo_lookup_cannot_undo_an_event_or_hold_up_the_inbox() {
+    let mut app = start(None);
+    app.wait_for("Domains: 0 0 0").unwrap();
+    tell(&mut app, "pictures");
+    app.wait_for("Domains: 1 1 0").unwrap();
+    engine(&mut app, "withdraws logo");
+    engine(&mut app, "removes the other account");
+    app.wait_for("Reminders: 1").unwrap();
+    engine(&mut app, "answers");
+    app.wait_for("Pictures: false true true").unwrap();
+    app.settle();
+    assert!(app.shows("Pictures: false true true"));
+    assert!(app.shows("Domains: 1 1 0"));
+    assert!(app.shows("Icons: 0"));
+}
+
+#[test]
+fn a_failed_picture_lookup_keeps_mail_available_without_contacting_the_site() {
+    let mut app = start(None);
+    tell(&mut app, "broken");
+    app.wait_for("Domains: 0 0 1").unwrap();
+    app.settle();
+    assert!(app.shows("Failed picture: false"));
+    assert!(app.shows("Icons: 0"));
+    engine(&mut app, "removes the other account");
+    app.wait_for("Reminders: 1").unwrap();
 }
 
 #[test]

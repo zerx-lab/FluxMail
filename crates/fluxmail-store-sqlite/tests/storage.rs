@@ -10681,6 +10681,32 @@ fn sender_logos_are_kept_by_domain_and_replaced() {
     );
     assert_eq!(storage.sender_logo("example.com").unwrap(), None);
 
+    let icon = fluxmail_proto::SiteIcon {
+        media_type: "image/png".to_owned(),
+        data: b"sample".to_vec().into(),
+    };
+    storage
+        .put_site_icon(&engine::SiteIconRecord {
+            domain: shown.domain.clone(),
+            icon: Some(icon.clone()),
+            checked_at: 10,
+        })
+        .unwrap();
+    let domains = vec![
+        shown.domain.clone(),
+        "absent.org".into(),
+        none.domain.clone(),
+    ];
+    let cached = storage.domain_pictures(&domains).unwrap();
+    let [known, absent, missing]: &[_; 3] = cached.as_slice().try_into().unwrap();
+    assert_eq!(known.logo, shown.logo);
+    assert_eq!(known.icon, Some(icon));
+    assert_eq!(absent.domain, "absent.org");
+    assert_eq!(missing.domain, none.domain);
+    assert!(absent.logo.is_none() && absent.icon.is_none());
+    assert!(missing.logo.is_none() && missing.icon.is_none());
+    assert!(storage.domain_pictures(&[]).unwrap().is_empty());
+
     let gone = engine::SenderLogoRecord {
         logo: None,
         checked_at: 30,

@@ -317,6 +317,18 @@ pub struct DomainIcon {
     pub icon: SiteIcon,
 }
 
+/// Local pictures for a sender domain, including known misses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainPictures {
+    pub domain: String,
+    pub logo: Option<SenderLogo>,
+    pub icon: Option<SiteIcon>,
+}
+
+impl DomainPictures {
+    pub const BATCH: usize = 64;
+}
+
 /// The domain of a `From` address that keys its [`DomainLogo`]: what
 /// follows the last `@`, ASCII-lowercased; `None` when there is nothing
 /// there.

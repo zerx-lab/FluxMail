@@ -315,9 +315,9 @@ pub(crate) struct Store {
     /// Whether the last save of `contact_prefs` failed.
     contact_prefs_unsaved: Stored<bool>,
     /// The brand logos sender domains earned, by domain.
-    sender_logos: Signal<HashMap<String, nsh_core::element::ImageSrc>>,
+    sender_logos: Signal<HashMap<String, Option<nsh_core::element::ImageSrc>>>,
     /// The website icons of sender domains, by domain.
-    site_icons: Signal<HashMap<String, nsh_core::element::ImageSrc>>,
+    site_icons: Signal<HashMap<String, Option<nsh_core::element::ImageSrc>>>,
     icon_requests: Stored<avatars::IconRequests>,
     /// The contact photo of each address looked at, lowercase; `None`:
     /// its contacts have none.
@@ -763,17 +763,8 @@ impl Store {
             Response::PendingOperations(operations) => operations,
             _ => return unexpected_snapshot("pending operations"),
         };
-        let logos = match backend.request(Query::SenderLogos).await? {
-            Response::SenderLogos(logos) => logos,
-            _ => return unexpected_snapshot("sender logos"),
-        };
-        let icons = match backend.request(Query::SiteIcons).await? {
-            Response::SiteIcons(icons) => icons,
-            _ => return unexpected_snapshot("site icons"),
-        };
         batch(|| {
-            self.sender_logos.set(avatars::logo_map(&logos));
-            self.reset_icons(&icons);
+            self.reset_pictures();
             self.refresh_photos();
             self.mailboxes.set(mailboxes);
             // A send that already failed is older than the first background

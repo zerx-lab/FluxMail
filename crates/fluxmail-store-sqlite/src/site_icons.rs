@@ -2,11 +2,12 @@
 //! icons of the [`Storage`](fluxmail_engine::Storage) impl).
 
 use fluxmail_engine::{SiteIconRecord, StorageError};
-use fluxmail_proto::{Bytes, SiteIcon};
+use fluxmail_proto::{Bytes, DomainPictures, SiteIcon};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, QueryOrder, Set};
 
-use crate::db::backend;
+use crate::convert::{decode, encode};
+use crate::db::{backend, column, query};
 use crate::entity::site_icon;
 
 fn record(row: site_icon::Model) -> SiteIconRecord {
@@ -32,6 +33,36 @@ pub(crate) fn list(db: &impl ConnectionTrait) -> Result<Vec<SiteIconRecord>, Sto
         .into_iter()
         .map(record)
         .collect())
+}
+
+pub(crate) fn pictures(
+    db: &impl ConnectionTrait,
+    domains: &[String],
+) -> Result<Vec<DomainPictures>, StorageError> {
+    let rows = query(
+        db,
+        "SELECT d.value AS domain, l.logo, i.media_type, i.data
+         FROM json_each(?) d
+         LEFT JOIN sender_logos l ON l.domain = d.value
+         LEFT JOIN site_icons i ON i.domain = d.value
+         ORDER BY d.key",
+        vec![encode(&domains)?.into()],
+    )?;
+    rows.iter()
+        .map(|row| {
+            let logo: Option<String> = column(row, "logo")?;
+            let media_type: Option<String> = column(row, "media_type")?;
+            let data: Option<Vec<u8>> = column(row, "data")?;
+            Ok(DomainPictures {
+                domain: column(row, "domain")?,
+                logo: logo.as_deref().map(decode).transpose()?,
+                icon: media_type.zip(data).map(|(media_type, data)| SiteIcon {
+                    media_type,
+                    data: Bytes(data),
+                }),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn get(

@@ -276,6 +276,11 @@ pub enum Query {
     /// ([`Command::FetchSiteIcon`]), by domain. Changes come as
     /// [`Event::SiteIconChanged`].
     SiteIcons,
+    /// Cached pictures only, for the first [`crate::DomainPictures::BATCH`]
+    /// sender domains. No network requests.
+    DomainPictures {
+        domains: Vec<String>,
+    },
     /// The identity's DKIM signing setup, with the DNS record that
     /// publishes its key; `None` when the identity does not sign.
     DkimKey {
@@ -925,6 +930,7 @@ pub enum Response {
     SenderLogo(Option<SenderLogo>),
     SenderLogos(Vec<DomainLogo>),
     SiteIcons(Vec<DomainIcon>),
+    DomainPictures(Vec<crate::DomainPictures>),
     DkimKey(Option<DkimKeyConfig>),
     Attachment(Bytes),
     IndexedAttachment(Bytes),
@@ -3507,6 +3513,14 @@ mod tests {
         round_trip(&Query::SenderLogo { message: id });
         round_trip(&Query::SenderLogos);
         round_trip(&Query::SiteIcons);
+        round_trip(&Query::DomainPictures {
+            domains: vec!["example.org".to_owned()],
+        });
+        round_trip(&Response::DomainPictures(vec![crate::DomainPictures {
+            domain: "example.org".to_owned(),
+            logo: None,
+            icon: None,
+        }]));
         round_trip(&Query::DkimKey {
             identity: IdentityId::new(2),
         });

@@ -2,22 +2,23 @@
 //! (BIMI) their domain earned on genuine mail, else their domain's website
 //! icon.
 //!
-//! Logos and icons come with the engine's snapshot and its
+//! Logos and icons come from the local cache on first display and from
 //! `SenderLogoChanged` and `SiteIconChanged` events. Photos are asked for
 //! the first time an address shows, and asked again after the contacts
 //! change. The engine fetches the icons of arriving mail's domains while
 //! the preference is on; a domain of older mail is asked for the first time
 //! it shows in a session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fluxmail_proto::{
-    Command, DomainIcon, DomainLogo, MailboxId, MailboxRole, MessageId, SiteIcon, author_domain,
+    Command, DomainPictures, MailboxId, MailboxRole, MessageId, Query, Response, SiteIcon,
+    author_domain,
 };
 use nsh_core::element::ImageSrc;
-use nsh_core::prelude::effect;
+use nsh_core::prelude::{batch, effect};
 
-use super::Store;
+use super::{Load, Store};
 
 /// The addresses whose photo was asked for since the contacts last
 /// changed. A changed address book starts a new generation: an answer of
@@ -32,6 +33,9 @@ pub(super) struct PhotoRequests {
 #[derive(Default)]
 pub(super) struct IconRequests {
     asked: HashSet<String>,
+    pending: BTreeSet<String>,
+    loading: bool,
+    generation: u64,
     /// Whether the person has site icons on; `None` until the preferences
     /// are followed.
     enabled: Option<bool>,
@@ -45,25 +49,11 @@ fn icon_src(icon: &SiteIcon) -> Option<ImageSrc> {
     })
 }
 
-pub(super) fn icon_map(icons: &[DomainIcon]) -> HashMap<String, ImageSrc> {
-    icons
-        .iter()
-        .filter_map(|known| Some((known.domain.clone(), icon_src(&known.icon)?)))
-        .collect()
-}
-
 /// The logo as an image; `None` when its SVG is not text.
 pub(super) fn logo_src(logo: &fluxmail_proto::SenderLogo) -> Option<ImageSrc> {
     std::str::from_utf8(&logo.svg.0)
         .ok()
         .map(ImageSrc::svg_markup)
-}
-
-pub(super) fn logo_map(logos: &[DomainLogo]) -> HashMap<String, ImageSrc> {
-    logos
-        .iter()
-        .filter_map(|known| Some((known.domain.clone(), logo_src(&known.logo)?)))
-        .collect()
 }
 
 impl Store {
@@ -93,13 +83,19 @@ impl Store {
             return None;
         }
         let domain = author_domain(&key)?;
-        if let Some(logo) = self.sender_logos.with(|logos| logos.get(&domain).cloned()) {
+        let logo = self.sender_logos.with(|logos| logos.get(&domain).cloned());
+        if let Some(Some(logo)) = logo {
             return Some(logo);
+        }
+        let icon = self.site_icons.with(|icons| icons.get(&domain).cloned());
+        if logo.is_none() || (site_icons && icon.is_none()) {
+            self.ask_pictures(domain);
+            return None;
         }
         if !site_icons {
             return None;
         }
-        let icon = self.site_icons.with(|icons| icons.get(&domain).cloned());
+        let icon = icon.flatten();
         if icon.is_none() && self.contact_photos.with(|photos| photos.contains_key(&key)) {
             self.ask_icon(domain);
         }
@@ -128,33 +124,109 @@ impl Store {
 
     pub(super) fn set_logo(self, domain: String, logo: Option<&fluxmail_proto::SenderLogo>) {
         let src = logo.and_then(logo_src);
-        self.sender_logos.update(|logos| match src {
-            Some(src) => {
-                logos.insert(domain, src);
-            }
-            None => {
-                logos.remove(&domain);
-            }
+        self.sender_logos.update(|logos| {
+            logos.insert(domain, src);
         });
     }
 
     pub(super) fn set_icon(self, domain: String, icon: Option<&SiteIcon>) {
         let src = icon.and_then(icon_src);
-        self.site_icons.update(|icons| match src {
-            Some(src) => {
-                icons.insert(domain, src);
-            }
-            None => {
-                icons.remove(&domain);
-            }
+        self.site_icons.update(|icons| {
+            icons.insert(domain, src);
         });
     }
 
-    /// Takes the icons of a new session's snapshot; domains without one are
-    /// asked again as they show.
-    pub(super) fn reset_icons(self, icons: &[DomainIcon]) {
-        self.icon_requests.with(|requests| requests.asked.clear());
-        self.site_icons.set(icon_map(icons));
+    pub(super) fn reset_pictures(self) {
+        self.icon_requests.with(|requests| {
+            requests.generation = requests.generation.wrapping_add(1);
+            requests.pending.clear();
+            requests.asked.clear();
+            requests.loading = false;
+        });
+        self.sender_logos.set(HashMap::new());
+        self.site_icons.set(HashMap::new());
+    }
+
+    fn ask_pictures(self, domain: String) {
+        if self.load() != Load::Ready {
+            return;
+        }
+        let start = self.icon_requests.with(|requests| {
+            requests.pending.insert(domain);
+            if requests.loading {
+                return None;
+            }
+            requests.loading = true;
+            Some(requests.generation)
+        });
+        if let Some(generation) = start {
+            self.run_operation(self.load_pictures(generation));
+        }
+    }
+
+    async fn load_pictures(self, generation: u64) {
+        loop {
+            let domains = self.icon_requests.with(|requests| {
+                if requests.generation != generation {
+                    return Vec::new();
+                }
+                requests.loading = !requests.pending.is_empty();
+                requests
+                    .pending
+                    .iter()
+                    .take(DomainPictures::BATCH)
+                    .cloned()
+                    .collect()
+            });
+            if domains.is_empty() {
+                return;
+            }
+            let reply = self
+                .request(Query::DomainPictures {
+                    domains: domains.clone(),
+                })
+                .await;
+            let pictures: HashMap<_, _> = match reply {
+                Ok(Response::DomainPictures(rows)) => rows
+                    .into_iter()
+                    .map(|row| (row.domain, (row.logo, row.icon)))
+                    .collect(),
+                _ => HashMap::new(),
+            };
+            let current = self.icon_requests.with(|requests| {
+                if requests.generation != generation {
+                    return false;
+                }
+                for domain in &domains {
+                    requests.pending.remove(domain);
+                    if !pictures.contains_key(domain) {
+                        // A failed local read is no reason to contact the site.
+                        requests.asked.insert(domain.clone());
+                    }
+                }
+                true
+            });
+            if !current {
+                return;
+            }
+            // An event can add or remove either picture while this batch is pending.
+            batch(|| {
+                self.sender_logos.update(|logos| {
+                    for domain in &domains {
+                        logos
+                            .entry(domain.clone())
+                            .or_insert_with(|| pictures.get(domain)?.0.as_ref().and_then(logo_src));
+                    }
+                });
+                self.site_icons.update(|icons| {
+                    for domain in domains {
+                        icons.entry(domain.clone()).or_insert_with(|| {
+                            pictures.get(&domain)?.1.as_ref().and_then(icon_src)
+                        });
+                    }
+                });
+            });
+        }
     }
 
     /// Keeps the engine's fetching of arriving mail's site icons as the

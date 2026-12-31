@@ -2267,6 +2267,23 @@ pub trait Storage: Send {
     /// What was last found of the domain's website icon.
     fn site_icon(&self, domain: &str) -> Result<Option<SiteIconRecord>, StorageError>;
 
+    /// One cached answer per requested domain, in the order given.
+    fn domain_pictures(
+        &self,
+        domains: &[String],
+    ) -> Result<Vec<fluxmail_proto::DomainPictures>, StorageError> {
+        domains
+            .iter()
+            .map(|domain| {
+                Ok(fluxmail_proto::DomainPictures {
+                    domain: domain.clone(),
+                    logo: self.sender_logo(domain)?.and_then(|row| row.logo),
+                    icon: self.site_icon(domain)?.and_then(|row| row.icon),
+                })
+            })
+            .collect()
+    }
+
     /// Keeps what was found of the record's domain, replacing the earlier
     /// record.
     fn put_site_icon(&mut self, record: &SiteIconRecord) -> Result<(), StorageError>;

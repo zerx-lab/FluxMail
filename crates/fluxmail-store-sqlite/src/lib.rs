@@ -2525,6 +2525,15 @@ impl Storage for SqliteStorage {
         self.worker.run(site_icons::list)
     }
 
+    fn domain_pictures(
+        &self,
+        domains: &[String],
+    ) -> Result<Vec<fluxmail_proto::DomainPictures>, StorageError> {
+        let domains = domains.to_vec();
+        self.worker
+            .run(move |db| site_icons::pictures(db, &domains))
+    }
+
     fn site_icon(&self, domain: &str) -> Result<Option<SiteIconRecord>, StorageError> {
         let domain = domain.to_owned();
         self.worker.run(move |db| site_icons::get(db, &domain))
