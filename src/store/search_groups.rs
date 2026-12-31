@@ -6,7 +6,7 @@ use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
 
 use super::Store;
-pub(crate) use super::mailbox_scope::MailboxKey;
+pub(crate) use super::mailbox_scope::{MailboxKey, needs_default};
 
 const KEY: &str = "fluxmail.search_groups";
 const LIMIT: usize = 30;
@@ -16,10 +16,6 @@ const LIMIT: usize = 30;
 /// person had selected that exact JMAP mailbox by name.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Defaults(Vec<(MailboxKey, u64, String)>);
-
-pub(crate) fn needs_default(account: &Account) -> bool {
-    matches!(&account.settings, Some(ServerSettings::Jmap(s)) if s.account_id.is_none())
-}
 
 impl Defaults {
     pub(crate) async fn read(store: Store) -> Self {

@@ -123,6 +123,9 @@ pub(crate) struct ComposeSender {
 
 impl Store {
     pub(super) fn retire_senders(self, account: AccountId) {
+        self.primary_mailboxes.update(|known| {
+            known.remove(&account);
+        });
         self.sender_epochs.update(|epochs| {
             let epoch = epochs.entry(account).or_default();
             *epoch = epoch.wrapping_add(1);

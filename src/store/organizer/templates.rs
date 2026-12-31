@@ -208,7 +208,10 @@ impl Book {
 
 impl Store {
     pub(crate) fn task_templates(self, scope: &MailboxKey) -> Vec<Template> {
-        if !self.accounts.with(|accounts| scope.present(accounts)) {
+        if !self
+            .office_accounts
+            .with(|accounts| scope.present(accounts))
+        {
             return Vec::new();
         }
         self.task_templates.with(|book| {
@@ -221,7 +224,7 @@ impl Store {
     }
 
     pub(crate) fn template_unchanged(self, scope: &MailboxKey, item: &Template) -> bool {
-        self.accounts
+        self.office_accounts
             .with_untracked(|accounts| scope.present(accounts))
             && Book::read().is_ok_and(|book| {
                 book.0
@@ -237,7 +240,7 @@ impl Store {
         next: Option<Template>,
     ) -> Result<(), &'static str> {
         if !self
-            .accounts
+            .office_accounts
             .with_untracked(|accounts| scope.present(accounts))
         {
             return Err(CHANGED);

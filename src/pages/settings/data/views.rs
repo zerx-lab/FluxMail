@@ -50,6 +50,15 @@ impl Page {
         })
     }
 
+    fn recover(self, id: AccountId, epoch: u64) {
+        self.open(async move {
+            if self.store.sender_epoch(id) != epoch {
+                return Err(Message::Label("data.views.changed"));
+            }
+            Review::recover(self.store, id).await.map(Some)
+        });
+    }
+
     fn import(self) {
         self.open(async move {
             let path = file_dialog()
@@ -131,6 +140,30 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                 ),
         )
     });
+    let recover = dynamic(move || {
+        let candidates: Vec<_> = store
+            .accounts()
+            .into_iter()
+            .filter(|account| store.has_unbound_views(account))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let key = "data.views.previous";
+        let trigger = ui::menu_button(ButtonSize::Md, tr(key), tr(key));
+        Some(
+            ui::menu(trigger, true).children(candidates.into_iter().map(move |account| {
+                let epoch = store.sender_epoch(account.id);
+                let label = account.address.to_string();
+                ui::menu_item(
+                    None,
+                    move || label.clone(),
+                    move || page.recover(account.id, epoch),
+                )
+                .disabled(unavailable)
+            })),
+        )
+    });
     ui::section(
         tr("data.views.title"),
         view()
@@ -155,9 +188,13 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                         ui::button(Variant::Outline, tr("data.views.paste"))
                             .disabled(unavailable)
                             .on_press(move || page.paste()),
-                    ),
+                    )
+                    .child(recover),
             )
-            .child(picker.feedback())
+            .child(when(
+                move || page.review.with(Option::is_none),
+                move || picker.feedback(),
+            ))
             .child(dynamic(move || {
                 let review = page.review.get()?;
                 if !current.get() {
@@ -169,6 +206,7 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                             ui::ModalPlacement::Adaptive,
                             close,
                             view()
+                                .test_id("views-dialog")
                                 .child(ui::dialog_header(tr("data.views.title"), close))
                                 .child(
                                     ui::dialog_body()
@@ -257,7 +295,10 @@ async fn finish(
 fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
     page.store.notifications().defer_sync();
     let importing = review.importing;
-    let title = if importing {
+    let recovering = review.recovering();
+    let title = if recovering {
+        "data.views.previous_review"
+    } else if importing {
         "data.views.review_import"
     } else {
         "data.views.review_export"
@@ -268,7 +309,7 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
             .choices
             .iter()
             .enumerate()
-            .filter_map(|(i, row)| row.previous.is_none().then_some(i))
+            .filter_map(|(i, row)| (!recovering && row.previous.is_none()).then_some(i))
             .collect::<HashSet<_>>(),
     );
     let held = stored(review);
@@ -402,7 +443,9 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
                 ui::dialog_body()
                     .gap_1()
                     .child(ui::caption(label))
-                    .child(ui::note(tr(if importing {
+                    .child(ui::note(tr(if recovering {
+                        "data.views.previous_hint"
+                    } else if importing {
                         "data.views.keep"
                     } else {
                         "data.views.export_hint"

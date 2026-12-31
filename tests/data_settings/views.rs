@@ -273,3 +273,97 @@ fn all_account_filters_are_a_separate_choice_and_long_lists_keep_their_identity(
         .unwrap();
     assert!(!app.screen().matches(last).unwrap());
 }
+
+fn seed_legacy_default(path: &Path) -> AccountId {
+    seed(path);
+    let mut db = storage(path);
+    let id = db.accounts().unwrap().first().unwrap().id;
+    let settings = ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+        session_url: "https://127.0.0.1:1/jmap".to_owned(),
+        username: "office".to_owned(),
+        auth: Auth::Password,
+        account_id: None,
+    });
+    db.set_account_settings(id, &settings).unwrap();
+    db.set_opened_mailbox(id, "https://127.0.0.1:1/jmap\noffice\noperations")
+        .unwrap();
+    let key = json!([id, db.account(id).unwrap().unwrap().mailbox_fingerprint()]);
+    let views = archive("Private project");
+    let previous = json!({
+        "fluxmail.task_views": json!([[key, views["tasks"][0]]]).to_string(),
+        "fluxmail.attachment_filters": json!([[{"Account":key}, views["attachments"][0]]]).to_string()
+    });
+    fs::write(path.join("storage.json"), previous.to_string()).unwrap();
+    id
+}
+
+const EARLIER: &str = "role:button[Review earlier views…]";
+
+fn earlier(app: &mut Headless) {
+    app.wait_for(EARLIER).unwrap();
+    app.scroll(EARLIER, px(5000.0)).unwrap();
+    app.press(EARLIER).unwrap();
+    app.press(ACCOUNT).unwrap();
+    app.wait_for(REVIEW).unwrap();
+    app.wait_for("text:/ada@example.org · operations/").unwrap();
+}
+
+#[test]
+fn views_from_an_unidentified_previous_default_are_recovered_only_by_explicit_selection() {
+    let dir = tempdir().unwrap();
+    seed_legacy_default(dir.path());
+    let mut app = on_desktop(dir.path());
+    app.wait_for(EARLIER).unwrap();
+    app.scroll(EARLIER, px(5000.0)).unwrap();
+    app.press(EXPORT_VIEWS).unwrap();
+    app.press(ACCOUNT).unwrap();
+    app.wait_for("text:/No saved views in this mailbox/")
+        .unwrap();
+    earlier(&mut app);
+    app.wait_for("Selected 0 of 2").unwrap();
+    assert!(!app.screen().enabled(APPLY).unwrap());
+    app.press(VIEW).unwrap();
+    app.wait_for("Selected 1 of 2").unwrap();
+    apply(&mut app);
+    drop(app);
+    let mut app = on_desktop(dir.path());
+    earlier(&mut app);
+    app.wait_for(FILTER).unwrap();
+    app.wait_for("Selected 0 of 1").unwrap();
+    assert!(!app.screen().matches(VIEW).unwrap());
+    app.press("id:views-dialog >> role:button[Cancel]").unwrap();
+    app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
+    choose_export(&mut app, false);
+    app.wait_for(VIEW).unwrap();
+    app.wait_for("Selected 1 of 1").unwrap();
+    assert!(!app.screen().matches(FILTER).unwrap());
+    assert!(app.screen().file_requests().is_empty());
+}
+
+#[test]
+fn moving_earlier_filters_rechecks_the_actual_default_after_confirmation() {
+    let dir = tempdir().unwrap();
+    let id = seed_legacy_default(dir.path());
+    let mut app = on_desktop(dir.path());
+    earlier(&mut app);
+    app.press(FILTER).unwrap();
+    app.wait_for("Selected 1 of 2").unwrap();
+    app.answer_dialogs_myself();
+    app.press(APPLY).unwrap();
+    app.wait_until("review earlier views", TIMEOUT, |s| !s.dialogs().is_empty())
+        .unwrap();
+    storage(dir.path())
+        .set_opened_mailbox(id, "https://127.0.0.1:1/jmap\noffice\nchanged")
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import views".into()))
+        .unwrap();
+    app.wait_for("id:views-dialog >> text:/The mailbox or its saved views changed/")
+        .unwrap();
+    drop(app);
+    storage(dir.path())
+        .set_opened_mailbox(id, "https://127.0.0.1:1/jmap\noffice\noperations")
+        .unwrap();
+    let mut app = on_desktop(dir.path());
+    earlier(&mut app);
+    app.wait_for("Selected 0 of 2").unwrap();
+}
