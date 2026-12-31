@@ -1301,8 +1301,9 @@ fn selected_mbox_can_leave_out_a_missing_original_after_confirmation() {
     choose(&mut app, "Export selected messages");
     app.press("role:menuitem[Download missing originals and export…]")
         .unwrap();
+    // `dialogs` keeps the answered export preview too.
     app.wait_until("download preview", GONE, |screen| {
-        !screen.dialogs().is_empty()
+        screen.dialogs().len() == 2
     })
     .unwrap();
     let review = app.pending_dialog().unwrap();
