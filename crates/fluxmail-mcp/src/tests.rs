@@ -291,6 +291,30 @@ impl Rig {
         Client::attached(self.data.path().to_owned())
     }
 
+    fn legacy_events(&self) -> std::io::BufReader<TcpStream> {
+        // Before individual events the greeting carried just a version and token.
+        let path = self.data.path().join("endpoint.json");
+        let endpoint: ipc::Endpoint = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let mut stream =
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
+        stream
+            .set_read_timeout(Some(ipc::GREETING_TIMEOUT))
+            .unwrap();
+        let hello = json!({"version": ipc::VERSION, "token": endpoint.token});
+        ipc::write_line(&mut stream, &hello).unwrap();
+        let mut old = std::io::BufReader::new(stream);
+        assert!(matches!(
+            ipc::read_line(&mut old).unwrap(),
+            ipc::Greeting::Ready
+        ));
+        ipc::write_line(old.get_mut(), &ipc::Call::Events).unwrap();
+        assert!(matches!(
+            ipc::read_line(&mut old).unwrap(),
+            ipc::Reply::Done
+        ));
+        old
+    }
+
     /// Adds an account over the socket, as the command line does.
     fn with_account(self, address: &str) -> Self {
         let client = self.client();
@@ -1162,26 +1186,7 @@ fn old_and_new_callers_follow_the_same_outbox_through_cancellation_and_delivery(
             panic!("expected both refused messages");
         };
 
-        // Before individual events the greeting carried just a version and token.
-        let path = rig.data.path().join("endpoint.json");
-        let endpoint: ipc::Endpoint = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        let mut stream =
-            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
-        stream
-            .set_read_timeout(Some(ipc::GREETING_TIMEOUT))
-            .unwrap();
-        let hello = json!({"version": ipc::VERSION, "token": endpoint.token});
-        ipc::write_line(&mut stream, &hello).unwrap();
-        let mut old = std::io::BufReader::new(stream);
-        assert!(matches!(
-            ipc::read_line(&mut old).unwrap(),
-            ipc::Greeting::Ready
-        ));
-        ipc::write_line(old.get_mut(), &ipc::Call::Events).unwrap();
-        assert!(matches!(
-            ipc::read_line(&mut old).unwrap(),
-            ipc::Reply::Done
-        ));
+        let mut old = rig.legacy_events();
         let mut new = rig.client().events().unwrap();
 
         // The very first event is a removal. The older reader still needs
@@ -1237,6 +1242,86 @@ fn old_and_new_callers_follow_the_same_outbox_through_cancellation_and_delivery(
         assert!(working);
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.front(), Some(keep));
+    });
+}
+
+#[test]
+fn a_legacy_subscriber_sees_complete_snapshots_when_a_saved_draft_is_replaced() {
+    use fluxmail_proto::{ComposeId, DraftSource, Event, OutboxKind, OutboxState};
+
+    run(async {
+        let rig = Rig::start().with_account("ada@example.org");
+        let session = rig.session(false, false).await;
+        let mail = json!({"to": ["nobody@example.org"], "subject": "keep", "text": "Hi"});
+        session.call("send_message", mail).await.unwrap_err();
+        let client = rig.client();
+        let Response::Outbox(queued) = client.query(Query::Outbox).unwrap() else {
+            panic!("no outbox");
+        };
+        let [keep] = queued.as_slice() else {
+            panic!("expected one refused message");
+        };
+        let compose = ComposeId(81);
+        let Response::EditableDraft(edit) = client
+            .query(Query::EditableDraft {
+                source: DraftSource::Outbox(keep.id),
+                compose,
+            })
+            .unwrap()
+        else {
+            panic!("expected an editable message");
+        };
+        let mut draft = edit.draft;
+        draft.text = Some(edit.text);
+        let mut old = rig.legacy_events();
+        let mut replaces = None;
+        for subject in ["First draft", "Replacement"] {
+            draft.subject = subject.to_owned();
+            client
+                .execute(Command::SaveDraft {
+                    draft: draft.clone(),
+                    replaces,
+                })
+                .unwrap();
+            let mut changes = Vec::new();
+            let (saved, message) = loop {
+                match ipc::read_line(&mut old).unwrap() {
+                    Event::OutboxChanged(items) => changes.push(items),
+                    Event::OutboxUpserted(_) | Event::OutboxRemoved { .. } => {
+                        panic!("a legacy reader received a delta")
+                    }
+                    Event::DraftSaved {
+                        id,
+                        compose: editor,
+                        message,
+                    } => {
+                        assert_eq!(editor, compose);
+                        break (id, message);
+                    }
+                    _ => {}
+                }
+            };
+            let [initial, active, finished] = changes.as_slice() else {
+                panic!("expected enqueue, claim and removal");
+            };
+            for (items, state) in [
+                (initial, OutboxState::Queued),
+                (active, OutboxState::Working),
+            ] {
+                let [other, save] = items.as_slice() else {
+                    panic!("expected the earlier entry and this save");
+                };
+                assert_eq!(other, keep);
+                assert_eq!(save.id, saved);
+                assert_eq!(save.kind, OutboxKind::SaveDraft);
+                assert_eq!(save.compose, compose);
+                assert_eq!(save.subject, subject);
+                assert_eq!(save.state, state);
+            }
+            assert_eq!(finished, &queued);
+            assert_ne!(replaces, Some(message));
+            replaces = Some(message);
+        }
     });
 }
 
