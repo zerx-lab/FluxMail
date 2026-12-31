@@ -295,8 +295,9 @@ fn verify_row_files(request: &MergeRequest, directory: bool) -> Result<(), Error
     let mut names: HashSet<_> = request
         .checked_attachments
         .iter()
-        .map(|f| f.name.to_lowercase())
+        .map(|f| f.name.trim().to_lowercase())
         .collect();
+    let shared = fluxmail_proto::MergeFile::shared_contents(&request.checked_attachments);
     let mut addresses = HashSet::new();
     let mut total = 0_usize;
     for row in &request.rows {
@@ -312,6 +313,7 @@ fn verify_row_files(request: &MergeRequest, directory: bool) -> Result<(), Error
             || file.data.0.len() > MergeFile::MAX_BYTES
             || total > MergeFile::MAX_BATCH_BYTES
             || !names.insert(file.name.to_lowercase())
+            || shared.contains(file.data.0.as_slice())
             || !addresses.insert(address)
         {
             return Err(invalid("invalid or ambiguous individual attachment"));

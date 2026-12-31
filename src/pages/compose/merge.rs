@@ -263,7 +263,15 @@ impl Merge {
         };
         batch(|| {
             self.directory.reset();
-            self.mapping.set(Mapping::guess(&table, self.names()));
+            if self
+                .table
+                .with_untracked(|previous| previous.as_deref() == Some(&table))
+            {
+                let names = self.names();
+                self.mapping.update(|mapping| mapping.fit(&table, names));
+            } else {
+                self.mapping.set(Mapping::guess(&table, self.names()));
+            }
             self.table.set(Some(Rc::new(table)));
             // The file takes the place of what was pasted.
             if source.is_some() {
@@ -346,6 +354,13 @@ impl Merge {
             self.issue.set(Some(
                 nsh_core::t!("compose.merge.columns.no_address").into(),
             ));
+            return;
+        }
+        if let Some(line) = self.template.with_untracked(|template| {
+            plan.files
+                .shared_conflict(&template.as_ref()?.draft.attachments)
+        }) {
+            self.shared_attachment_warning(line);
             return;
         }
         if !plan.files.targets.is_empty() {
@@ -500,12 +515,13 @@ impl Merge {
     /// checked them when they were attached or saved.
     fn check_files(self, run: Run) {
         let checked = self.stored_template();
-        if self.step.get_untracked() == Step::RetryPeople
-            && (checked.is_none() || checked != self.template.get_untracked())
-        {
-            self.issue.set(Some(
-                nsh_core::t!("contacts.team.merge_retry_template").into(),
-            ));
+        if checked.is_none() || checked != self.template.get_untracked() {
+            let message = if self.step.get_untracked() == Step::RetryPeople {
+                nsh_core::t!("contacts.team.merge_retry_template")
+            } else {
+                nsh_core::t!("office.review.merge_changed")
+            };
+            self.issue.set(Some(message.into()));
             return;
         }
         let mut files = checked

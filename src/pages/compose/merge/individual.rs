@@ -2,14 +2,15 @@
 //! to one recipient, including when a later attempt queues only some rows.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
-use fluxmail_proto::{Bytes, MergeFile, Template};
+use fluxmail_proto::{Bytes, MergeFile, NewAttachment, Template};
 use nsh_core::{element::blocking, platform::Os, prelude::*};
 
 use super::{Merge, PickedFile, Plan, RecipientPolicy, Run, Step};
@@ -21,10 +22,36 @@ pub(super) struct Review {
     pub missing: Vec<usize>,
     pub ambiguous: Vec<usize>,
     pub unreadable: Vec<usize>,
+    claims: HashMap<String, Claim>,
     desktop: HashMap<String, PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Claim {
+    first: usize,
+    repeated: bool,
+}
+
 impl Review {
+    pub fn claim(&mut self, line: usize, name: &str) {
+        if !MergeFile::valid_name(name) {
+            return;
+        }
+        let entry = self.claims.entry(name.to_lowercase()).or_insert(Claim {
+            first: line,
+            repeated: false,
+        });
+        entry.repeated |= entry.first != line;
+    }
+
+    pub fn shared_conflict(&self, shared: &[NewAttachment]) -> Option<usize> {
+        shared.iter().find_map(|file| {
+            self.claims
+                .get(&file.name.trim().to_lowercase())
+                .map(|claim| claim.first)
+        })
+    }
+
     pub fn skipped(&self) -> bool {
         !self.missing.is_empty() || !self.ambiguous.is_empty() || !self.unreadable.is_empty()
     }
@@ -50,26 +77,34 @@ fn snapshot(path: &Path, remaining: usize) -> Option<Vec<u8>> {
     (data.len() == size).then_some(data)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PairingError {
+    Shared(usize),
+    Incomplete,
+}
+
 fn attach<'a>(
     mut plan: Plan,
     picked: impl IntoIterator<Item = &'a Path>,
-    existing: BTreeSet<String>,
+    shared: &[NewAttachment],
     mobile: bool,
-) -> Result<Plan, ()> {
+) -> Result<Plan, PairingError> {
+    if let Some(line) = plan.files.shared_conflict(shared) {
+        return Err(PairingError::Shared(line));
+    }
+    let contents = MergeFile::shared_contents(shared);
     let mut choices: HashMap<String, Vec<&Path>> = HashMap::new();
     for file in picked {
         if let Some(name) = file.file_name().and_then(|part| part.to_str()) {
             choices.entry(name.to_lowercase()).or_default().push(file);
         }
     }
-    let mut names = HashMap::new();
     let mut recipients = HashMap::new();
     let review = &mut plan.files;
     if review.targets.len() != plan.rows.len() {
-        return Err(());
+        return Err(PairingError::Incomplete);
     }
-    for ((_, name), row) in review.targets.iter().zip(&plan.rows) {
-        *names.entry(name.to_lowercase()).or_insert(0_usize) += 1;
+    for row in &plan.rows {
         if let Some(key) = mailbox_key(&row.to.address) {
             *recipients.entry(key).or_insert(0_usize) += 1;
         }
@@ -84,8 +119,10 @@ fn attach<'a>(
             review.missing.push(line);
             continue;
         }
-        if names.get(&key) != Some(&1)
-            || existing.contains(&key)
+        if review
+            .claims
+            .get(&key)
+            .is_none_or(|claim| claim.repeated || claim.first != line)
             || mailbox_key(&row.to.address).and_then(|key| recipients.get(&key)) != Some(&1)
             || choices.get(&key).is_some_and(|matches| matches.len() > 1)
         {
@@ -104,6 +141,9 @@ fn attach<'a>(
             review.unreadable.push(line);
             continue;
         };
+        if contents.contains(data.as_slice()) {
+            return Err(PairingError::Shared(line));
+        }
         remaining -= data.len();
         if !mobile {
             review.desktop.insert(name.clone(), file.to_path_buf());
@@ -121,16 +161,17 @@ fn attach<'a>(
 }
 
 impl Merge {
+    pub(super) fn shared_attachment_warning(self, line: usize) {
+        self.issue.set(Some(
+            nsh_core::t!("compose.merge.individual.shared", line = line).into(),
+        ));
+    }
+
     pub(super) fn choose_individual(self, plan: Plan) {
         let Some(template) = self.template.get_untracked() else {
             return;
         };
-        let shared = template
-            .draft
-            .attachments
-            .iter()
-            .map(|file| file.name.to_lowercase())
-            .collect();
+        let template = Arc::new(template);
         let mapping = self.mapping.get_untracked();
         let table = self.table.get_untracked();
         let mobile = matches!(os(), Os::Ios | Os::Android);
@@ -152,20 +193,28 @@ impl Merge {
                     return;
                 }
             };
-            let result =
-                blocking(move || attach(plan, files.iter().map(PickedFile::path), shared, mobile))
-                    .await;
+            let checked = Arc::clone(&template);
+            let result = blocking(move || {
+                attach(
+                    plan,
+                    files.iter().map(PickedFile::path),
+                    &checked.draft.attachments,
+                    mobile,
+                )
+            })
+            .await;
             self.busy.set(false);
             if self.step.get_untracked() != Step::Columns
                 || self.mapping.get_untracked() != mapping
                 || self.table.get_untracked() != table
-                || self.stored_template().as_ref() != Some(&template)
+                || self.stored_template().as_ref() != Some(template.as_ref())
             {
                 self.issue
                     .set(Some(nsh_core::t!("office.review.merge_changed").into()));
                 return;
             }
             match result {
+                Ok(Err(PairingError::Shared(line))) => self.shared_attachment_warning(line),
                 Ok(Ok(plan)) if !plan.rows.is_empty() => self.preview_plan(plan),
                 Ok(Ok(plan)) => self.issue.set(Some(
                     nsh_core::t!(
@@ -245,6 +294,38 @@ mod tests {
     use super::super::plan::Mapping;
     use super::*;
     use crate::csv;
+    use std::collections::BTreeSet;
+
+    fn common(name: &str, content: &str) -> NewAttachment {
+        NewAttachment {
+            name: name.into(),
+            mime_type: "text/plain".into(),
+            content_id: None,
+            content: fluxmail_proto::AttachmentContent::Bytes(Bytes(content.as_bytes().to_vec())),
+        }
+    }
+
+    #[test]
+    fn private_columns_stay_private_when_remapped_or_disabled() {
+        let table = csv::parse(
+            "Email,Attachment filename,逐人附件,Letter\na@example.org,a.pdf,a.txt,a.docx\ninvalid,b.pdf,b.txt,b.docx",
+        ).unwrap();
+        let mut mapping = Mapping::guess(&table, BTreeSet::new());
+        mapping.choose_attachment(Some(3));
+        mapping.choose_attachment(None);
+        let plan = Plan::new(&table, &mapping);
+        assert!(plan.files.targets.is_empty());
+        for name in ["b.PDF", "b.txt", "b.docx"] {
+            assert_eq!(
+                plan.files.shared_conflict(&[common(name, "public")]),
+                Some(3)
+            );
+        }
+        assert_eq!(
+            plan.files.shared_conflict(&[common("safe.txt", "public")]),
+            None
+        );
+    }
 
     #[test]
     fn paths_and_ambiguous_rows_are_not_read_or_assigned_by_position() {
@@ -257,7 +338,8 @@ mod tests {
         let table = csv::parse(concat!(
             "Email,Attachment filename\na@example.org,b.txt\nb@example.org,../a.txt\n",
             "c@example.org,a.txt\nd@example.org,C.txt\ne@example.org,c.txt\n",
-            "f@example.org,shared.txt\ng@example.org,bad.txt\nG@example.org,other.txt",
+            "f@example.org,shared.txt\ng@example.org,bad.txt\nG@example.org,other.txt\n",
+            "bad-address,SHARED.txt",
         ))
         .unwrap();
         let mapping = Mapping::guess(&table, BTreeSet::new());
@@ -268,13 +350,24 @@ mod tests {
             pick("shared.txt"),
             pick("c.txt"),
         ];
-        let plan = attach(
-            plan,
-            picked.iter().map(PathBuf::as_path),
-            BTreeSet::from(["shared.txt".to_string()]),
-            false,
-        )
-        .unwrap();
+        let pair = |files: &[NewAttachment]| {
+            attach(
+                plan.clone(),
+                picked.iter().map(PathBuf::as_path),
+                files,
+                false,
+            )
+        };
+        assert_eq!(
+            pair(&[common("shared.txt", "private")]),
+            Err(PairingError::Shared(7))
+        );
+        assert_eq!(
+            pair(&[common("renamed.txt", "b.txt")]),
+            Err(PairingError::Shared(2))
+        );
+        let plan = pair(&[common("policy.txt", "public")]).unwrap();
+        assert_eq!(plan.unusable, [10]);
         assert_eq!(plan.files.missing, [3]);
         assert_eq!(plan.files.ambiguous, [5, 6, 7, 8, 9]);
         assert_eq!(plan.rows.len(), 2);

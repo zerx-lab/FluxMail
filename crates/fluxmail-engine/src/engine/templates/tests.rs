@@ -777,6 +777,48 @@ fn a_merge_refuses_unreviewed_bodies_even_with_the_same_personal_files_and_place
 }
 
 #[test]
+fn a_merge_rejects_a_private_file_renamed_and_attached_to_every_message() {
+    let (rig, sent) = Rig::sending(rig::server());
+    let mut draft = greeting();
+    draft.attachments.push(NewAttachment {
+        name: "guide.pdf".to_owned(),
+        mime_type: "application/pdf".to_owned(),
+        content_id: None,
+        content: AttachmentContent::Bytes(Bytes(vec![2; 17])),
+    });
+    add(&rig, "Statements", &draft).unwrap();
+    let rows = [("ada", 1), ("ben", 2)]
+        .into_iter()
+        .map(|(name, byte)| {
+            let mut item = row(&format!("{name}@example.org"), &[]);
+            item.personal_file = Some(fluxmail_proto::MergeFile {
+                address: item.to.address.clone(),
+                name: format!("{name}.pdf"),
+                data: Bytes(vec![byte; 17]),
+            });
+            item
+        })
+        .collect();
+    let result = rig.engine.execute(Command::SendMerge {
+        receipt: None,
+        request: MergeRequest {
+            template: templates(&rig).first().unwrap().id,
+            expected_template: Some(draft.merge_text_fingerprint()),
+            checked_attachments: draft.attachments,
+            account: rig.account,
+            identity: None,
+            expected_sender: None,
+            expected_mailbox: None,
+            compose: ComposeId(510),
+            rows,
+        },
+    });
+    assert!(matches!(result, Err(Error::InvalidTemplate(_))));
+    assert!(outbox(&rig).is_empty());
+    assert!(sent.all().is_empty());
+}
+
+#[test]
 fn mail_merge_binds_personal_files_before_queuing_and_never_crosses_recipients() {
     let (rig, sent) = Rig::sending(rig::server());
     add(&rig, "Statements", &greeting()).unwrap();

@@ -329,7 +329,7 @@ impl Merge {
                             nsh_core::t!("compose.merge.individual.field").into(),
                             true,
                             |mapping| mapping.attachment,
-                            |mapping, column| mapping.attachment = column,
+                            Mapping::choose_attachment,
                         )
                     })),
             )

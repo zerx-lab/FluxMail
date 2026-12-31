@@ -106,6 +106,18 @@ impl MergeFile {
     pub const MAX_BYTES: usize = 16 * 1024 * 1024;
     pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
+    /// Also reject a private file copied into the template under another
+    /// name. Borrow the existing bytes so a large batch needs no extra copies.
+    pub fn shared_contents(files: &[NewAttachment]) -> std::collections::HashSet<&[u8]> {
+        files
+            .iter()
+            .filter_map(|file| match &file.content {
+                crate::AttachmentContent::Bytes(data) => Some(data.0.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn valid_name(name: &str) -> bool {
         !matches!(name, "" | "." | "..")
             && name.trim() == name
