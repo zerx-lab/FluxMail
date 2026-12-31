@@ -649,6 +649,7 @@ fn default_jmap_evidence_keeps_batch_history_and_confirmation_in_the_actual_mail
         receipt: None,
         request: MergeRequest {
             template,
+            expected_template: Some(greeting().merge_text_fingerprint()),
             checked_attachments: Vec::new(),
             account: id,
             identity: None,
@@ -714,6 +715,7 @@ fn default_jmap_evidence_cannot_split_one_batch_across_two_default_mailboxes() {
         let mut draft = engine
             .template_draft(&TemplateRequest {
                 template,
+                expected_template: Some(greeting().merge_text_fingerprint()),
                 account,
                 compose: ComposeId(number),
                 identity: None,
