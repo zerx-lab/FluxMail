@@ -58,11 +58,17 @@ pub(super) fn status(choice: &Choice, importing: bool) -> String {
 }
 
 pub(super) fn describe(view: &View) -> String {
-    let terms = match view {
-        View::Task(p) => task(&p.filters),
-        View::Attachment(p) => attachment(&p.filters),
-    };
-    terms.join(" · ")
+    match view {
+        View::Task(p) => task(&p.filters).join(" · "),
+        View::Attachment(p) => attachment(&p.filters, false),
+    }
+}
+
+pub(super) fn detail(view: &View) -> String {
+    match view {
+        View::Task(p) => task(&p.filters).join("\n"),
+        View::Attachment(p) => attachment(&p.filters, true),
+    }
 }
 
 fn task(filters: &task_views::Filters) -> Vec<String> {
@@ -113,11 +119,8 @@ fn task(filters: &task_views::Filters) -> Vec<String> {
     labels
 }
 
-fn attachment(filters: &crate::attachment_search::Filters) -> Vec<String> {
+fn attachment(filters: &crate::attachment_search::Filters, detailed: bool) -> String {
     let mut labels = Vec::new();
-    if !filters.query.is_empty() {
-        labels.push(review_text(&filters.query));
-    }
     if filters.recent {
         labels.push(t!("attachment_filter.recent"));
     }
@@ -149,5 +152,18 @@ fn attachment(filters: &crate::attachment_search::Filters) -> Vec<String> {
     ] {
         labels.push(t!(key));
     }
-    labels
+    let options = labels.join(" · ");
+    if filters.query.is_empty() {
+        return options;
+    }
+    // “Recent” and even “invoice · Recent” can be literal search terms.
+    // Keep the list compact, but separate free text from the switches
+    // whenever someone inspects or confirms a filter.
+    let query = review_text(&filters.query);
+    if detailed {
+        let search = t!("organizer.team.views_search", text = query);
+        format!("{search}\n{options}")
+    } else {
+        format!("{query} · {options}")
+    }
 }

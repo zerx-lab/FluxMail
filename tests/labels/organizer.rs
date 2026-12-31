@@ -964,6 +964,57 @@ fn save_daily_view(app: &mut Headless) {
 }
 
 #[test]
+fn replacing_a_follow_up_view_keeps_literal_project_text_separate_from_a_contact() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.wait_for(APPLY_FILTER).unwrap();
+    app.type_text("label:Project", "Orbit · Owner or contact · Robin")
+        .unwrap();
+    app.press(APPLY_FILTER).unwrap();
+    app.wait_for_gone(APPLY_FILTER, GONE).unwrap();
+    save_daily_view(&mut app);
+    app.press(VIEW_DAILY).unwrap();
+    app.wait_for_gone(VIEW_DAILY, GONE).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.wait_for(APPLY_FILTER).unwrap();
+    app.clear("label:Project").unwrap();
+    app.type_text("label:Project", "Orbit").unwrap();
+    app.type_text("label:Owner or contact", "Robin").unwrap();
+    app.press(APPLY_FILTER).unwrap();
+    app.wait_for_gone(APPLY_FILTER, GONE).unwrap();
+    app.press(VIEWS).unwrap();
+    app.wait_for(VIEW_SAVE_CURRENT).unwrap();
+    app.press(VIEW_SAVE_CURRENT).unwrap();
+    app.wait_for(VIEW_NAME).unwrap();
+    app.type_text(VIEW_NAME, "Daily").unwrap();
+    app.on_dialog(|prompt| {
+        let (before, after) = prompt
+            .message
+            .as_deref()
+            .unwrap()
+            .strip_prefix("Saved · ")
+            .unwrap()
+            .split_once("\nNew · ")
+            .unwrap();
+        assert_ne!(before.trim_end(), after);
+        assert!(before.contains("\nProject · Orbit · Owner or contact · Robin"));
+        assert!(after.contains("\nProject · Orbit\nOwner or contact · Robin"));
+        DialogAnswer::Press("Cancel".into())
+    });
+    app.submit(VIEW_NAME).unwrap();
+    app.wait_until("keep the original view", GONE, |s| {
+        s.enabled(VIEW_NAME) == Ok(true)
+    })
+    .unwrap();
+    assert_eq!(app.screen().input_text(VIEW_NAME).unwrap(), Some("Daily"));
+}
+
+#[test]
 fn saved_follow_up_views_distinguish_the_exact_name_and_restore_unescaped_search_terms() {
     let dir = tempdir().unwrap();
     seed_project(dir.path());
@@ -1209,8 +1260,10 @@ fn phone_saved_views_review_same_name_replacement_rename_and_confirm_deletion() 
     app.wait_until("replace?", GONE, |s| s.dialogs().len() == 1)
         .unwrap();
     let detail = app.pending_dialog().unwrap().message.clone().unwrap();
-    assert!(detail.contains("Saved · Open and waiting"));
-    assert!(detail.contains("New · Open and waiting · Search · Train"));
+    assert_eq!(
+        detail,
+        "Saved · Open and waiting\n\nNew · Open and waiting\nSearch · Train"
+    );
     app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
         .unwrap();
     app.wait_for(VIEW_SAVE).unwrap();

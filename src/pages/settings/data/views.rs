@@ -398,12 +398,12 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
                         ui::confirm_text(title, detail, "common.close").await?;
                         return Ok(());
                     }
-                    let detail = summary::describe(&row.view);
+                    let detail = summary::detail(&row.view);
                     let old = row.previous.as_ref().filter(|_| !row.unchanged());
                     let detail = if let Some(existing) = old {
                         nsh_core::t!(
                             "data.views.compare",
-                            before = summary::describe(existing),
+                            before = summary::detail(existing),
                             after = detail
                         )
                     } else {
