@@ -319,6 +319,178 @@ fn tags_and_marks_from_a_batch_of_labels_reach_the_survivor_once() {
     assert_eq!(db.held_messages().unwrap(), [kept]);
 }
 
+/// Plain IMAP names a message by nothing but its headers.
+fn plain(uid: Uid) -> NewMessage {
+    letter(uid, None, None)
+}
+
+fn record(note: &str, at: i64) -> MessageRecord {
+    MessageRecord {
+        task: Some(follow(note, at)),
+        ..Default::default()
+    }
+}
+
+fn held_record(db: &impl Storage, id: MessageId) -> MessageRecord {
+    db.message_record(id).unwrap().unwrap()
+}
+
+#[test]
+fn a_record_waits_for_the_copy_that_has_yet_to_arrive() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let source = insert(&mut db, inbox, plain(1));
+    let saved = MessageRecord {
+        expense: Some(receipt("R1")),
+        ..record("Call vendor", 5000)
+    };
+    db.set_message_record(source, &saved).unwrap();
+    db.record_unsubscribe(source, 3400).unwrap();
+    assert!(db.remove_synced_copies(&[source]).unwrap().is_empty());
+    assert_eq!(db.next_task_reminder().unwrap(), None);
+    let (impact, _) = db
+        .account_removal_data(&db.account(who).unwrap().unwrap())
+        .unwrap();
+    assert_eq!((impact.tasks, impact.expenses), (1, 1));
+    assert!(impact.has_annotations);
+
+    let mut other_id = plain(2);
+    other_id.links.message_id = Some("other@x".to_owned());
+    let mut other_sender = plain(3);
+    other_sender.from = None;
+    let mut other_date = plain(4);
+    other_date.date += 1;
+    for message in [other_id, other_sender, other_date] {
+        let id = insert(&mut db, all, message);
+        assert_eq!(held_record(&db, id), MessageRecord::default());
+    }
+    // A copy the person makes leaves the record to the message itself.
+    let copy = db
+        .insert_arrivals(all, vec![plain(5)], &HashSet::from([5]))
+        .unwrap()
+        .added[0]
+        .id;
+    assert_eq!(held_record(&db, copy), MessageRecord::default());
+    db.delete_messages(&[copy]).unwrap();
+    assert!(!db.take_restored_alarm());
+
+    let back = insert(&mut db, all, plain(6));
+    assert_eq!(held_record(&db, back), saved);
+    assert_eq!(db.next_task_reminder().unwrap(), Some((back, 5000)));
+    assert!(db.take_restored_alarm() && !db.take_restored_alarm());
+    let subscriptions = db
+        .organizer(&OrganizerQuery {
+            view: OrganizerView::Subscriptions,
+            account: Some(who),
+            text: String::new(),
+            dated: None,
+            after: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert!(
+        subscriptions
+            .items
+            .iter()
+            .any(|item| item.unsubscribe_requested_at == Some(3400))
+    );
+    let again = insert(&mut db, inbox, plain(7));
+    assert_eq!(held_record(&db, again), MessageRecord::default());
+}
+
+#[test]
+fn a_record_moves_to_the_copy_stored_before_its_removal() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let source = insert(&mut db, inbox, plain(1));
+    let held = insert(&mut db, all, plain(1));
+    db.set_message_record(source, &record("Old", 3000)).unwrap();
+    db.set_message_record(held, &record("New", 7000)).unwrap();
+    let changed = db.remove_synced_copies(&[source]).unwrap();
+    assert_eq!(ids(&changed), [held]);
+    let mut merged = record("New", 7000);
+    merged.other_tasks = vec![follow("Old", 3000)];
+    assert_eq!(held_record(&db, held), merged);
+}
+
+#[test]
+fn a_renumbered_renamed_or_removed_folder_keeps_the_records() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let source = insert(&mut db, inbox, plain(1));
+    let saved = record("Keep", 5000);
+    db.set_message_record(source, &saved).unwrap();
+
+    db.reset_mailbox(inbox, 2).unwrap();
+    let back = insert(&mut db, inbox, plain(9));
+    assert_eq!(held_record(&db, back), saved);
+
+    let renamed = MailboxRecord {
+        remote: "Renamed".to_owned(),
+        path: vec!["Renamed".to_owned()],
+        role: MailboxRole::Other,
+        subscribed: true,
+        selectable: true,
+        parent_remote: None,
+    };
+    let listed = db.replace_mailboxes(who, &[renamed]).unwrap();
+    let back = insert(&mut db, listed.stored[0].mailbox.id, plain(1));
+    assert_eq!(held_record(&db, back), saved);
+
+    // A label deleted elsewhere: the message is stored under another.
+    let all = folder(&mut db, who, MailboxRole::All);
+    let labelled = folder(&mut db, who, MailboxRole::Archive);
+    let mail = letter(1, Some("server"), None);
+    let source = insert(&mut db, labelled, mail.clone());
+    let held = insert(&mut db, all, mail);
+    db.set_message_record(source, &record("Label", 6000))
+        .unwrap();
+    db.take_restored_alarm();
+    let kept_folder = MailboxRecord {
+        remote: "All".to_owned(),
+        path: vec!["All".to_owned()],
+        role: MailboxRole::All,
+        subscribed: true,
+        selectable: true,
+        parent_remote: None,
+    };
+    db.replace_mailboxes(who, &[kept_folder]).unwrap();
+    assert!(db.take_restored_alarm());
+    assert_eq!(held_record(&db, held).task, Some(follow("Label", 6000)));
+}
+
+#[test]
+fn a_deletion_by_the_person_keeps_no_record() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let source = insert(&mut db, inbox, plain(1));
+    db.set_message_record(source, &record("Gone", 5000))
+        .unwrap();
+    db.delete_messages(&[source]).unwrap();
+    let again = insert(&mut db, inbox, plain(2));
+    assert_eq!(held_record(&db, again), MessageRecord::default());
+    db.set_message_record(again, &record("Emptied", 5000))
+        .unwrap();
+    db.clear_mailbox(inbox).unwrap();
+    let again = insert(&mut db, inbox, plain(3));
+    assert_eq!(held_record(&db, again), MessageRecord::default());
+
+    db.set_message_record(again, &record("Removed", 5000))
+        .unwrap();
+    db.remove_synced_copies(&[again]).unwrap();
+    assert!(db.delete_account(who).unwrap());
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let new = insert(&mut db, inbox, plain(1));
+    assert_eq!(held_record(&db, new), MessageRecord::default());
+}
+
 #[test]
 fn shared_headers_without_a_server_identity_never_transfer_a_snooze_or_tag() {
     for (remote, object) in [(None, None), (Some(""), None), (None, Some(""))] {

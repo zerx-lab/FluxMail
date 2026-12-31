@@ -2,7 +2,7 @@
 //! Neither identical headers nor a reused server ID make their marks shared.
 
 use super::*;
-use fluxmail_proto::{Auth, JmapSettings, ServerSettings};
+use fluxmail_proto::{Auth, JmapSettings, MailTask, MessageRecord, ServerSettings};
 
 fn switch(db: &mut impl Storage, who: AccountId, opened: &str) -> MailboxId {
     let settings = ServerSettings::Jmap(JmapSettings {
@@ -139,6 +139,40 @@ fn a_server_id_alone_can_bring_back_an_aside_without_a_note_or_message_id() {
     let account = db.account(who).unwrap().unwrap();
     let (impact, _) = db.account_removal_data(&account).unwrap();
     assert!(!impact.has_annotations);
+}
+
+#[test]
+fn a_dropped_record_stays_with_the_delegated_mailbox_that_lost_the_message() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "A").unwrap();
+    let a = folder(&mut db, who, MailboxRole::Inbox);
+    let first = insert(&mut db, a, announcement("m1"));
+    let record = MessageRecord {
+        task: Some(MailTask {
+            note: "Ours".to_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    db.set_message_record(first, &record).unwrap();
+    db.remove_synced_copies(&[first]).unwrap();
+    let b = switch(&mut db, who, "B");
+    let other = insert(&mut db, b, announcement("m1"));
+    assert_eq!(db.message_record(other).unwrap(), Some(Default::default()));
+    let a = switch(&mut db, who, "A");
+    let back = insert(&mut db, a, announcement("m1"));
+    assert_eq!(db.message_record(back).unwrap(), Some(record.clone()));
+
+    // A switch parks the record: the folders it drops keep no second one,
+    // which a resend with the same headers could take.
+    switch(&mut db, who, "B");
+    let a = switch(&mut db, who, "A");
+    let resend = insert(&mut db, a, announcement("m2"));
+    assert_eq!(db.message_record(resend).unwrap(), Some(Default::default()));
+    let back = insert(&mut db, a, announcement("m1"));
+    db.restore_parked(who).unwrap();
+    assert_eq!(db.message_record(back).unwrap(), Some(record));
 }
 
 #[test]

@@ -75,9 +75,20 @@ pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), 
         vec![account.get().into()],
     )?;
     // A switch cascades through the folders after opened_mailbox is
-    // cleared. Do not let the normal deletion trigger keep a second,
-    // unscoped copy of the marks just parked. Local folders stay open.
+    // cleared. Do not let the deletion keep a second, unscoped copy of the
+    // marks and records just parked. Local folders stay open.
     if previous.is_some() {
+        for table in ["message_records", "unsubscribe_requests"] {
+            exec(
+                db,
+                &format!(
+                    "DELETE FROM {table} WHERE message_id IN (
+                         SELECT m.id FROM mailboxes AS b JOIN messages AS m ON m.mailbox_id = b.id
+                         WHERE b.account_id = ? AND b.local = 0)"
+                ),
+                vec![account.get().into()],
+            )?;
+        }
         exec(
             db,
             "UPDATE messages SET pinned = 0, set_aside = 0, muted = 0, screening = 0

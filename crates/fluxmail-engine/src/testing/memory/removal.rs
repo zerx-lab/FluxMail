@@ -56,6 +56,10 @@ pub(super) fn data(
             || row.unsubscribe_requested_at.is_some();
     }
     data.has_annotations |= db.kept_marks.iter().any(|mark| mark.name.account == id);
+    for kept in db.kept_records.iter().filter(|kept| kept.account() == id) {
+        add_record(&mut data, &kept.record)?;
+        data.has_annotations |= kept.unsubscribe_requested_at.is_some();
+    }
     data.has_annotations |= db
         .subscription_requests
         .keys()

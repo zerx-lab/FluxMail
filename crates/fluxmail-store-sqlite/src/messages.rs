@@ -715,18 +715,19 @@ struct Numbered {
 /// threads, and the threads it links are merged into that one.
 ///
 /// `finish` runs last in the same transaction when a message was stored: an
-/// error it returns takes the messages back.
+/// error it returns takes the messages back. Also returns whether a kept
+/// task reminder came back.
 pub(crate) fn insert(
     db: &DatabaseConnection,
     mailbox: MailboxId,
     messages: Vec<NewMessage>,
     copied: &HashSet<Uid>,
     finish: impl FnOnce(&DatabaseTransaction, &mut Inserted) -> Result<(), StorageError>,
-) -> Result<Inserted, StorageError> {
+) -> Result<(Inserted, bool), StorageError> {
     use message::Column;
 
     if messages.is_empty() {
-        return Ok(Inserted::default());
+        return Ok((Inserted::default(), false));
     }
     write(db, |txn| {
         let (account, local) = mailbox::Entity::find_by_id(mailbox.get())
@@ -865,13 +866,14 @@ pub(crate) fn insert(
             }
         }
         if stored.is_empty() {
-            return Ok(Inserted::default());
+            return Ok((Inserted::default(), false));
         }
 
         index_text(txn, &stored)?;
         store_bodies(txn, &mut stored)?;
         store_links(txn, account, &stored)?;
         let back = crate::marks::inherit(txn, account, &stored, copied)?;
+        let alarm = crate::kept_records::claim_new(txn, account, &stored, copied)?;
         let batch: HashSet<i64> = stored.iter().map(|(id, _)| *id).collect();
         let mut rethreaded = BTreeSet::new();
         for (id, new) in &stored {
@@ -895,7 +897,7 @@ pub(crate) fn insert(
         let rethreaded = summaries_in_order(txn, &rethreaded)?;
         let mut inserted = Inserted { added, rethreaded };
         finish(txn, &mut inserted)?;
-        Ok(inserted)
+        Ok((inserted, alarm))
     })
 }
 

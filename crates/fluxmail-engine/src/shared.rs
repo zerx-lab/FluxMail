@@ -1216,6 +1216,11 @@ impl DerefMut for Locked<'_> {
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
+        // A reminder can come back with whatever was just stored; the timer
+        // may have nothing else to wake it.
+        if self.mutated && self.storage.store.take_restored_alarm() {
+            self.shared.wake_snooze_timer();
+        }
         // Compare while still holding the storage lock. Index fills change
         // only the results revision, so they cannot trigger another scan.
         if self.mutated

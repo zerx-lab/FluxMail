@@ -6,7 +6,7 @@
 //! since its place on the server is not known. [`relocate`] puts it where
 //! the server says, or back where it was.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use fluxmail_engine::{Relocated, Relocation, StorageError, Uid};
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary};
@@ -15,6 +15,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 use crate::attachment_usage;
 use crate::db::{backend, column, exec, query, write};
 use crate::entity::message;
+use crate::kept_records;
 use crate::marks;
 use crate::messages::{delete_in, same_server_message_sql, summaries_in_order};
 use crate::uids;
@@ -160,7 +161,6 @@ fn hand_over_local(
     Ok(())
 }
 
-/// Remote clients can remove one label while the same server message is
 /// Points the events of local calendars and of the account's invitation
 /// calendar, the series or one occurrence, at the copy that stays.
 fn relink_events(
@@ -191,13 +191,15 @@ fn relink_events(
     Ok(())
 }
 
+/// Remote clients can remove one label while the same server message is
 /// still stored under others. A manual deletion never enters this path.
+/// Also returns whether a kept task reminder came back.
 pub(crate) fn remove_synced_copies(
     db: &DatabaseConnection,
     ids: &[MessageId],
-) -> Result<Vec<MessageSummary>, StorageError> {
+) -> Result<(Vec<MessageSummary>, bool), StorageError> {
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let same = same_server_message_sql("c", "m");
     // Look up siblings only for messages carrying local work. The whole
@@ -235,19 +237,25 @@ pub(crate) fn remove_synced_copies(
     let gone: Vec<i64> = ids.iter().map(|id| id.get()).collect();
     write(db, |txn| {
         let mut changed = BTreeSet::new();
+        let mut handed = HashSet::new();
         for row in query(txn, &sql, vec![crate::convert::encode(&gone)?.into()])? {
             if let Some(holder) = column::<Option<i64>>(&row, "holder")? {
-                hand_over_local(
-                    txn,
-                    MessageId::new(column(&row, "id")?),
-                    holder,
-                    &mut changed,
-                )?;
+                let id = MessageId::new(column(&row, "id")?);
+                hand_over_local(txn, id, holder, &mut changed)?;
                 changed.insert(holder);
+                handed.insert(id);
             }
         }
+        // No copy is known to be the same on the server: keep what there is.
+        let orphans: Vec<MessageId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !handed.contains(id))
+            .collect();
+        let kept = kept_records::keep(txn, &orphans)?;
         delete_in(txn, ids)?;
-        marked_summaries(txn, changed)
+        let alarm = kept_records::claim_stored(txn, &kept, &mut changed)?;
+        Ok((marked_summaries(txn, changed)?, alarm))
     })
 }
 

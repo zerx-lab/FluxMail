@@ -4,6 +4,7 @@
 mod attachments;
 mod calendar_sources;
 mod calendars;
+mod kept_records;
 mod organizer;
 mod removal;
 
@@ -132,6 +133,10 @@ struct StorageData {
     sender_screening: Option<(i64, i64)>,
     /// The marks of dropped messages, as the SQLite implementation keeps them.
     kept_marks: Vec<KeptMarks>,
+    /// The records of dropped messages, likewise.
+    kept_records: Vec<kept_records::KeptRecord>,
+    /// See [`Storage::take_restored_alarm`].
+    restored_alarm: bool,
     /// The mailbox each account has open, as `set_opened_mailbox` named it.
     opened: HashMap<AccountId, String>,
     subscription_requests: HashMap<(fluxmail_proto::SubscriptionKey, String), i64>,
@@ -314,8 +319,11 @@ impl StorageData {
                     record: message.record.clone(),
                     unsubscribe_requested_at: message.unsubscribe_requested_at,
                 });
-                // The folder drop must not also produce unscoped marks.
+                // The folder drop must not also keep unscoped marks or a
+                // second copy of the record.
                 message.set_marks(Marks::default());
+                message.record = Default::default();
+                message.unsubscribe_requested_at = None;
             }
         }
     }
@@ -1743,6 +1751,7 @@ impl Storage for MemoryStorage {
             .collect();
         data.delete_mailboxes(&gone);
         data.kept_marks.retain(|kept| kept.name.account != id);
+        data.kept_records.retain(|kept| kept.account() != id);
         data.opened.remove(&id);
         data.subscription_requests
             .retain(|(key, _), _| key.account != id);
@@ -1893,7 +1902,15 @@ impl Storage for MemoryStorage {
             })
             .map(|mailbox| mailbox.mailbox.id)
             .collect();
+        let held: Vec<MessageId> = data
+            .messages
+            .iter()
+            .filter(|message| gone.contains(&message.summary.mailbox))
+            .map(|message| message.summary.id)
+            .collect();
+        let kept = data.keep_records(&held);
         let removed = data.delete_mailboxes(&gone);
+        data.claim_stored(&kept, &mut BTreeSet::new());
         changed |= !gone.is_empty();
         if changed {
             data.writes += 1;
@@ -2120,6 +2137,7 @@ impl Storage for MemoryStorage {
             .filter(|message| message.summary.mailbox == id)
             .map(|message| message.summary.id)
             .collect();
+        data.keep_records(&removed);
         data.drop_messages(&removed);
         if let Some(mailbox) = data.mailbox_mut(id) {
             mailbox.uid_validity = Some(uid_validity);
@@ -2760,6 +2778,7 @@ impl Storage for MemoryStorage {
                     marks = marks.or(kept.marks);
                     back.push((kept.thread, id));
                 }
+                data.claim_records(&name, id);
             }
             data.add_marks(id, marks);
         }
@@ -3591,7 +3610,9 @@ impl Storage for MemoryStorage {
         let mut data = locked(&self.0);
         let mut changed = BTreeSet::new();
         let gone: BTreeSet<_> = ids.iter().copied().collect();
+        let mut orphans = Vec::new();
         for &id in &gone {
+            orphans.push(id);
             let Some((source, home)) = data.location(id) else {
                 continue;
             };
@@ -3607,6 +3628,11 @@ impl Storage for MemoryStorage {
                     && source.summary.returned_at.is_none()
                     && source.summary.tags.is_empty()
                     && !organizer::linked(&data, source)
+                    && !data
+                        .calendar_events
+                        .iter()
+                        .flat_map(|event| &event.overrides)
+                        .any(|change| change.message == Some(id))
                     && source.unsubscribe_requested_at.is_none()
                     && !data.reminders.iter().any(|r| r.message == id))
             {
@@ -3621,32 +3647,27 @@ impl Storage for MemoryStorage {
                         && copy.summary.flags.draft == source.summary.flags.draft
                         && same_server_message(copy, source)
                 })
-                .filter_map(|copy| {
-                    let folder = data.mailbox(copy.summary.mailbox)?;
-                    let role = folder.mailbox.role;
-                    let hidden = matches!(
-                    && !data
-                        .calendar_events
-                        .iter()
-                        .flat_map(|event| &event.overrides)
-                        .any(|change| change.message == Some(id))
-                        role,
-                        MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts
-                    );
-                    (!folder.local).then_some((hidden, role == MailboxRole::All, copy.summary.id))
-                })
+                .filter_map(|copy| data.preference(copy))
                 .min();
             if let Some((_, _, holder)) = holder {
                 data.hand_over_local(id, holder, &mut changed);
                 changed.insert(holder);
+                orphans.pop();
             }
         }
+        // No copy is known to be the same on the server: keep what there is.
+        let kept = data.keep_records(&orphans);
         let before = data.messages.len();
         data.drop_messages(ids);
+        data.claim_stored(&kept, &mut changed);
         if data.messages.len() != before {
             data.writes += 1;
         }
         Ok(data.stored_summaries(changed))
+    }
+
+    fn take_restored_alarm(&mut self) -> bool {
+        std::mem::take(&mut locked(&self.0).restored_alarm)
     }
 
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError> {
@@ -5407,7 +5428,7 @@ impl Storage for MemoryStorage {
     fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError> {
         let mut data = locked(&self.0);
         let data = &mut *data;
-        let Some(opened) = data.opened.get(&account) else {
+        let Some(opened) = data.opened.get(&account).cloned() else {
             return Ok(Vec::new());
         };
         let folders: HashMap<MailboxId, String> = data
@@ -5418,7 +5439,7 @@ impl Storage for MemoryStorage {
             .collect();
         let mut matches = crate::ParkedMatches::default();
         for (index, parked) in data.parked.iter().enumerate() {
-            if parked.account != account || parked.opened != *opened {
+            if parked.account != account || parked.opened != opened {
                 continue;
             }
             for message in &data.messages {
@@ -5446,27 +5467,21 @@ impl Storage for MemoryStorage {
         let targets = matches.resolve();
         let mut changed = BTreeSet::new();
         let mut left = Vec::new();
-        for (index, parked) in std::mem::take(&mut data.parked).into_iter().enumerate() {
-            let found = targets
-                .get(&index)
-                .and_then(|id| data.messages.iter_mut().find(|m| m.summary.id == *id));
-            let Some(message) = found else {
+        // Latest first, as the SQLite implementation applies them.
+        for (index, parked) in std::mem::take(&mut data.parked)
+            .into_iter()
+            .enumerate()
+            .rev()
+        {
+            let Some(&id) = targets.get(&index) else {
                 left.push(parked);
                 continue;
             };
-            message.record.merge_copies(&parked.record);
-            message.unsubscribe_requested_at = message
-                .unsubscribe_requested_at
-                .max(parked.unsubscribe_requested_at);
-            if let Some(at) = parked.unsubscribe_requested_at {
-                let key = fluxmail_proto::SubscriptionKey::of(&message.summary);
-                if !key.sender.is_empty() {
-                    data.subscription_requests
-                        .entry((key, opened.clone()))
-                        .and_modify(|time| *time = (*time).max(at))
-                        .or_insert(at);
-                }
-            }
+            data.give_back(id, &parked.record, parked.unsubscribe_requested_at);
+            let Some(message) = data.messages.iter_mut().find(|m| m.summary.id == id) else {
+                left.push(parked);
+                continue;
+            };
             message.set_marks(message.marks().or(parked.marks));
             let summary = &mut message.summary;
             changed.insert(summary.id);
@@ -5493,6 +5508,7 @@ impl Storage for MemoryStorage {
                 });
             }
         }
+        left.reverse();
         data.parked = left;
         if !changed.is_empty() {
             data.show_screening();

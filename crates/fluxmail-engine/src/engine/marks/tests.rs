@@ -259,6 +259,32 @@ fn archiving_into_all_mail_that_has_the_message_keeps_its_marks_and_so_does_undo
 }
 
 #[test]
+fn a_move_the_server_does_not_number_keeps_the_record() {
+    let (rig, id) = gmail(false);
+    let all = rig.mailbox("All").id;
+    let record = fluxmail_proto::MessageRecord {
+        task: Some(fluxmail_proto::MailTask {
+            note: "Call".to_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    rig.engine
+        .set_message_record(id, &Default::default(), &record)
+        .unwrap();
+    rig.engine
+        .execute(Command::MoveMessages {
+            messages: vec![id],
+            to: all,
+        })
+        .unwrap();
+    rig.sync();
+    rig.sync();
+    let archived = only(&rig, "All");
+    assert_eq!(rig.engine.message_record(archived.id).unwrap(), record);
+}
+
+#[test]
 fn undoing_an_archive_the_server_has_not_heard_of_keeps_the_marks() {
     let (rig, id) = gmail(true);
     let (inbox, all) = (rig.mailbox("INBOX").id, rig.mailbox("All").id);

@@ -23,6 +23,7 @@ pub mod entity;
 mod identities;
 mod invitations;
 mod junk;
+mod kept_records;
 mod key_publications;
 mod keys;
 mod local_rules;
@@ -95,6 +96,8 @@ const ENTITY_PREFIX: &str = concat!(module_path!(), "::entity::*");
 #[derive(Debug)]
 pub struct SqliteStorage {
     worker: Worker,
+    /// See [`Storage::take_restored_alarm`].
+    restored_alarm: bool,
 }
 
 /// Why a database could not be opened.
@@ -183,6 +186,7 @@ impl SqliteStorage {
         migrate::prepare(&mut connection, steps, backup_base)?;
         Ok(Self {
             worker: Worker::start(connection, mode)?,
+            restored_alarm: false,
         })
     }
 }
@@ -348,8 +352,11 @@ impl Storage for SqliteStorage {
         listing: &[MailboxRecord],
     ) -> Result<MailboxesReplaced, StorageError> {
         let listing = listing.to_vec();
-        self.worker
-            .run(move |db| mailboxes::replace(db, account, &listing))
+        let (replaced, alarm) = self
+            .worker
+            .run(move |db| mailboxes::replace(db, account, &listing))?;
+        self.restored_alarm |= alarm;
+        Ok(replaced)
     }
 
     fn insert_mailbox(
@@ -736,8 +743,11 @@ impl Storage for SqliteStorage {
         copied: &HashSet<Uid>,
     ) -> Result<Inserted, StorageError> {
         let copied = copied.clone();
-        self.worker
-            .run(move |db| messages::insert(db, mailbox, messages, &copied, |_, _| Ok(())))
+        let (inserted, alarm) = self
+            .worker
+            .run(move |db| messages::insert(db, mailbox, messages, &copied, |_, _| Ok(())))?;
+        self.restored_alarm |= alarm;
+        Ok(inserted)
     }
 
     fn import_messages(
@@ -747,7 +757,7 @@ impl Storage for SqliteStorage {
         texts: Vec<MessageText>,
         queue: Option<QueueImport>,
     ) -> Result<Inserted, StorageError> {
-        self.worker.run(move |db| {
+        let (inserted, alarm) = self.worker.run(move |db| {
             messages::insert(db, mailbox, messages, &HashSet::new(), |txn, inserted| {
                 for (summary, text) in inserted.added.iter_mut().zip(&texts) {
                     if let Some(updated) = bodies::set_text_within(txn, summary.id, text)? {
@@ -761,7 +771,9 @@ impl Storage for SqliteStorage {
                 }
                 Ok(())
             })
-        })
+        })?;
+        self.restored_alarm |= alarm;
+        Ok(inserted)
     }
 
     fn set_flags(
@@ -1057,8 +1069,15 @@ impl Storage for SqliteStorage {
         ids: &[MessageId],
     ) -> Result<Vec<MessageSummary>, StorageError> {
         let ids = ids.to_vec();
-        self.worker
-            .run(move |db| relocate::remove_synced_copies(db, &ids))
+        let (changed, alarm) = self
+            .worker
+            .run(move |db| relocate::remove_synced_copies(db, &ids))?;
+        self.restored_alarm |= alarm;
+        Ok(changed)
+    }
+
+    fn take_restored_alarm(&mut self) -> bool {
+        std::mem::take(&mut self.restored_alarm)
     }
 
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError> {

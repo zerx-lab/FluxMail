@@ -1,6 +1,6 @@
 //! Mailbox operations of the [`Storage`](fluxmail_engine::Storage) impl.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fluxmail_engine::{
     MailboxAccess, MailboxRecord, MailboxStatus, MailboxSwitched, MailboxUpdate, MailboxesReplaced,
@@ -16,7 +16,7 @@ use sea_orm::{
 use crate::convert::{Refused, decoded_mailbox, encode, mod_seq_to_db, role_text, stored_mailbox};
 use crate::db::{CHUNK, backend, duplicate_or_backend, write};
 use crate::entity::{account, mailbox, message, outbox, queued_op};
-use crate::{accounts, parked};
+use crate::{accounts, kept_records, parked};
 
 pub(crate) fn list(
     db: &impl ConnectionTrait,
@@ -93,11 +93,12 @@ fn differs(row: &mailbox::Model, record: &MailboxRecord, path: &str) -> bool {
 
 /// Makes the account's server mailboxes those of `listing` with the fewest
 /// writes: a known mailbox is touched only when something it shows changed.
+/// Also returns whether a kept task reminder came back.
 pub(crate) fn replace(
     db: &DatabaseConnection,
     account: AccountId,
     listing: &[MailboxRecord],
-) -> Result<MailboxesReplaced, StorageError> {
+) -> Result<(MailboxesReplaced, bool), StorageError> {
     write(db, |txn| replace_in(txn, account, listing))
 }
 
@@ -125,7 +126,8 @@ pub(crate) fn switch(
                 .map_err(backend)?;
         }
         parked::park(txn, id)?;
-        let removed = replace_in(txn, id, &[])?.removed;
+        // No mailbox is left for a kept record to move to.
+        let removed = replace_in(txn, id, &[])?.0.removed;
         Ok(Some(MailboxSwitched {
             account,
             identity,
@@ -139,7 +141,7 @@ fn replace_in(
     txn: &DatabaseTransaction,
     account: AccountId,
     listing: &[MailboxRecord],
-) -> Result<MailboxesReplaced, StorageError> {
+) -> Result<(MailboxesReplaced, bool), StorageError> {
     let mut known: HashMap<String, mailbox::Model> = mailbox::Entity::find()
         .filter(mailbox::Column::AccountId.eq(account.get()))
         .filter(mailbox::Column::Local.eq(false))
@@ -193,6 +195,8 @@ fn replace_in(
 
     let gone: Vec<i64> = known.values().map(|row| row.id).collect();
     let removed = messages_of(txn, &gone, false)?;
+    // A folder renamed or deleted elsewhere: its messages can come back.
+    let kept = kept_records::keep(txn, &removed)?;
     for chunk in gone.chunks(CHUNK) {
         mailbox::Entity::delete_many()
             .filter(mailbox::Column::Id.is_in(chunk.iter().copied()))
@@ -200,12 +204,15 @@ fn replace_in(
             .map_err(backend)?;
         changed = true;
     }
+    // A deleted label leaves the message where else it is.
+    let alarm = kept_records::claim_stored(txn, &kept, &mut BTreeSet::new())?;
 
-    Ok(MailboxesReplaced {
+    let replaced = MailboxesReplaced {
         stored,
         removed,
         changed,
-    })
+    };
+    Ok((replaced, alarm))
 }
 
 fn new_row(account: AccountId, record: &MailboxRecord, path: &str) -> mailbox::ActiveModel {
@@ -470,6 +477,8 @@ pub(crate) fn reset(
     use mailbox::Column;
 
     write(db, |txn| {
+        // The server renumbered the folder: its messages come back.
+        kept_records::keep(txn, &messages_of(txn, &[id.get()], false)?)?;
         let deleted = messages_of(txn, &[id.get()], true)?;
         mailbox::Entity::update_many()
             .set(mailbox::ActiveModel {

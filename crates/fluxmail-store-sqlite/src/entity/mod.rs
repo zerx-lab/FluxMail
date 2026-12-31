@@ -46,6 +46,7 @@ pub mod junk_filter;
 pub mod junk_token;
 pub mod junk_training;
 pub mod kept_mark;
+pub mod kept_record;
 pub mod key;
 pub mod key_publication;
 pub mod key_setting;

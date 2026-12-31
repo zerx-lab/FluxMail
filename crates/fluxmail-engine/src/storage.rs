@@ -310,8 +310,9 @@ pub trait Storage: Send {
     ) -> Result<Vec<MessageId>, StorageError>;
 
     /// Deletes every message of the mailbox and forgets its sync state,
-    /// keeping everything else: a JMAP or Graph delta that the server
-    /// refuses, or an emptied folder. Returns the ids deleted.
+    /// keeping everything else: an emptied folder. As with
+    /// [`delete_messages`](Self::delete_messages), nothing is kept of the
+    /// messages. Returns the ids deleted.
     fn clear_mailbox(&mut self, id: MailboxId) -> Result<Vec<MessageId>, StorageError>;
 
     /// Keeps (or, with `None`, forgets) the mailbox's delta state string
@@ -555,7 +556,9 @@ pub trait Storage: Send {
     ///
     /// A message that is stored already elsewhere in the account, or was
     /// dropped before, gets the marks of this device that the other one has
-    /// or had (see [`set_pinned`](Self::set_pinned)).
+    /// or had (see [`set_pinned`](Self::set_pinned)). One dropped by sync
+    /// also gets back its record and unsubscribe request (see
+    /// [`remove_synced_copies`](Self::remove_synced_copies)).
     fn insert_messages(
         &mut self,
         mailbox: MailboxId,
@@ -870,17 +873,30 @@ pub trait Storage: Send {
     /// changed again meanwhile stays dirty with what changed since.
     fn clear_dirty(&mut self, sent: &[DirtyMessage]) -> Result<(), StorageError>;
 
-    /// Deletes the messages; ids that do not exist are ignored.
+    /// Deletes the messages, with the records and unsubscribe requests kept
+    /// of them: for a deletion the person asked for. Ids that do not exist
+    /// are ignored.
     fn delete_messages(&mut self, ids: &[MessageId]) -> Result<(), StorageError>;
 
     /// Drops copies removed by a server delta. In the same transaction,
     /// hand local work to a surviving server label of the same account,
     /// identified by remote ID or IMAP EMAILID. No member of `ids` can
     /// receive it. Returns the changed survivors in ID order.
+    ///
+    /// Without such a label, the record and the unsubscribe request are kept
+    /// by opened mailbox, Message-ID, sender and date: a stored copy of the
+    /// message with all of these takes them at once, or else the first one
+    /// [inserted](Self::insert_messages). So do those of
+    /// [`reset_mailbox`](Self::reset_mailbox) and of folders
+    /// [`replace_mailboxes`](Self::replace_mailboxes) drops.
     fn remove_synced_copies(
         &mut self,
         ids: &[MessageId],
     ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Whether a task reminder came back with a kept record since this was
+    /// last asked: the reminder timer then has to look again.
+    fn take_restored_alarm(&mut self) -> bool;
 
     /// The account's messages whose flags or keywords have to reach the
     /// server, by mailbox then uid. Pending messages are left out.

@@ -148,6 +148,7 @@ fn catalog_pages() {
         migrate::prepare(&mut db, migrate::MIGRATIONS, None).unwrap();
         seed(&db, rows);
         let store = SqliteStorage {
+            restored_alarm: false,
             worker: Worker::start(db, SchemaMode::Migrate).unwrap(),
         };
         let filtered = AttachmentFilter {

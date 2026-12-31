@@ -36,6 +36,9 @@ pub(crate) fn data(
                  (pinned OR set_aside OR muted OR tags <> '[]'
                   OR returned_at IS NOT NULL OR unsubscribe_requested_at IS NOT NULL)
              FROM parked_messages WHERE account_id = ?1
+             UNION ALL
+             SELECT NULL, 0, 0, 0, 0, record, 0, unsubscribe_requested_at IS NOT NULL
+             FROM kept_records WHERE account_id = ?1
          ), owned AS MATERIALIZED (
              SELECT id FROM calendars WHERE account_id = ?1
          )

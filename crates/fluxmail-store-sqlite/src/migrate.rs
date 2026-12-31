@@ -727,7 +727,22 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CALENDAR_PARKING_STEP,
     DELEGATED_MARKS_STEP,
     CALENDAR_SOURCE_LINKS_STEP,
+    KEPT_RECORDS_STEP,
 ];
+
+/// What is kept of the messages sync drops before their new copy is stored
+/// (see `kept_records`).
+const KEPT_RECORDS_STEP: &str = "CREATE TABLE kept_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        opened TEXT,
+        link TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        date INTEGER NOT NULL,
+        record TEXT CHECK (record IS NULL OR json_valid(record)),
+        unsubscribe_requested_at INTEGER
+    ) STRICT;
+    CREATE INDEX kept_records_by_link ON kept_records (account_id, link);";
 
 /// No historical mail can be inferred from a meeting UID. Only a switch
 /// with the original server message still present can populate this table.

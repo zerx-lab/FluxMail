@@ -677,6 +677,59 @@ mod tests {
     }
 
     #[test]
+    fn a_reminder_that_comes_back_with_a_dropped_message_wakes_the_timer() {
+        use crate::{NewMessage, Storage, ThreadLinks};
+
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let who = fx.account("ada@example.org").id;
+        let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let sentinel = fx.storage.seed_message(inbox, 1, "Sentinel", 1).id;
+        let due = MessageRecord {
+            task: Some(MailTask {
+                remind_at: Some(900),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mail = NewMessage {
+            uid: 2,
+            date: 5,
+            links: ThreadLinks {
+                message_id: Some("back@example.org".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        fx.storage
+            .clone()
+            .set_message_record(sentinel, &due)
+            .unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let rings = |id| {
+            while !matches!(
+                events.recv_blocking().unwrap(),
+                Event::TaskReminder { message, .. } if message == id
+            ) {}
+        };
+        // The timer's only wake is spent once this rings.
+        rings(sentinel);
+        let back = {
+            let mut storage = engine.shared.lock().unwrap();
+            let first = storage
+                .insert_messages(inbox, vec![mail.clone()])
+                .unwrap()
+                .added[0]
+                .id;
+            storage.set_message_record(first, &due).unwrap();
+            storage.reset_mailbox(inbox, 2).unwrap();
+            storage.insert_messages(inbox, vec![mail]).unwrap().added[0].id
+        };
+        rings(back);
+    }
+
+    #[test]
     fn a_missed_alarm_fires_once_after_subscription_and_never_for_trash_or_a_completed_task() {
         let fx = Fixture::new();
         fx.clock.set(1000);
