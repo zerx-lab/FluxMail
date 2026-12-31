@@ -94,6 +94,28 @@ pub(crate) fn search(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let ids = matching_ids(db, scope, criteria, after, i64::from(limit))?;
+    summaries_in_order(db, &ids)
+}
+
+/// The ids of every message [`search`] would page through, newest first.
+pub(crate) fn search_ids(
+    db: &impl ConnectionTrait,
+    scope: SearchScope,
+    criteria: &SearchCriteria,
+) -> Result<Vec<MessageId>, StorageError> {
+    // To SQLite a negative limit is none.
+    let ids = matching_ids(db, scope, criteria, None, -1)?;
+    Ok(ids.into_iter().map(MessageId::new).collect())
+}
+
+fn matching_ids(
+    db: &impl ConnectionTrait,
+    scope: SearchScope,
+    criteria: &SearchCriteria,
+    after: Option<(i64, MessageId)>,
+    limit: i64,
+) -> Result<Vec<i64>, StorageError> {
     let text = text_of(criteria, true);
 
     let mut joins = String::new();
@@ -179,7 +201,7 @@ pub(crate) fn search(
     } else {
         format!(" WHERE {}", conditions.join(" AND "))
     };
-    values.push(i64::from(limit).into());
+    values.push(limit.into());
 
     let rows = query(
         db,
@@ -193,7 +215,7 @@ pub(crate) fn search(
     for row in &rows {
         ids.push(column::<i64>(row, "id")?);
     }
-    summaries_in_order(db, &ids)
+    Ok(ids)
 }
 
 /// Adds the criteria on the columns of the message aliased `alias`, with

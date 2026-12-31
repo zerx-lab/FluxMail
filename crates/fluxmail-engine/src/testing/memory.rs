@@ -4429,6 +4429,15 @@ impl Storage for MemoryStorage {
             .collect())
     }
 
+    fn search_ids(
+        &self,
+        scope: SearchScope,
+        criteria: &SearchCriteria,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        let found = self.search(scope, criteria, None, u32::MAX)?;
+        Ok(found.into_iter().map(|summary| summary.id).collect())
+    }
+
     fn search(
         &self,
         scope: SearchScope,

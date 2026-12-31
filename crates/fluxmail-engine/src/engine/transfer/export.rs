@@ -39,9 +39,6 @@ use crate::{Abandon, Error, RemoteErrorKind, Storage, StoredMailbox, Uid, ops, p
 /// How many stored messages are looked up at a time.
 const PAGE: usize = 100;
 
-/// How many messages one page holds while the ids of a folder are listed.
-const LISTING_PAGE: u32 = 1000;
-
 /// How many messages a server describes in one request.
 const HEADS: usize = 50;
 
@@ -431,7 +428,7 @@ impl Export<'_> {
             from: self.filter.from.clone(),
             ..SearchCriteria::default()
         };
-        let held = message_ids(storage, mailbox, &criteria)?;
+        let held = storage.search_ids(SearchScope::Mailbox(mailbox), &criteria)?;
         if !ids.is_empty() {
             let known: HashSet<String> = storage
                 .refs_in(mailbox, 1..=Uid::MAX)?
@@ -976,25 +973,6 @@ fn selectable_folders(
 
 fn sender(from: Option<&Correspondent>) -> Option<String> {
     from.map(|from| from.address.as_str().to_owned())
-}
-
-/// The ids of the folder's messages that match, newest first. They are
-/// listed under one lock, so nothing changes between two pages.
-fn message_ids(
-    storage: &dyn Storage,
-    mailbox: MailboxId,
-    criteria: &SearchCriteria,
-) -> Result<Vec<MessageId>, Error> {
-    let mut ids = Vec::new();
-    let mut after = None;
-    loop {
-        let page = storage.search(SearchScope::Mailbox(mailbox), criteria, after, LISTING_PAGE)?;
-        let Some(last) = page.last() else {
-            return Ok(ids);
-        };
-        after = Some((last.date, last.id));
-        ids.extend(page.iter().map(|summary| summary.id));
-    }
 }
 
 /// Whether `error`, which asking for one message or folder gave, says

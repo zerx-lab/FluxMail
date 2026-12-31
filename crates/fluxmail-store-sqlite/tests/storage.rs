@@ -9793,6 +9793,7 @@ fn a_search_across_folders_lists_one_copy_of_a_message_on_every_page() {
 
     for scope in [SearchScope::All, SearchScope::Account(ada.id)] {
         assert_eq!(find(&storage, scope, wanted.clone()), received);
+        assert_eq!(storage.search_ids(scope, &wanted).unwrap(), received);
         for size in 1..=4 {
             assert_eq!(paged(&storage, scope, &wanted, size).concat(), received);
         }
@@ -9864,6 +9865,10 @@ fn search_pages_follow_each_other_without_repeating_or_skipping_among_equal_date
     let invoices = text("invoice");
     let whole = find(&storage, SearchScope::All, invoices.clone());
     assert_eq!(whole.len(), 10);
+    assert_eq!(
+        storage.search_ids(SearchScope::All, &invoices).unwrap(),
+        whole
+    );
     // Newest first, and the greater id first among messages of one date.
     let dated: Vec<i64> = storage
         .search(SearchScope::All, &invoices, None, 100)

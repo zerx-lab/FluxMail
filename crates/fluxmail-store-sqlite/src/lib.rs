@@ -1304,6 +1304,16 @@ impl Storage for SqliteStorage {
             .run(move |db| search::search(db, scope, &criteria, after, limit))
     }
 
+    fn search_ids(
+        &self,
+        scope: SearchScope,
+        criteria: &SearchCriteria,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        let criteria = criteria.clone();
+        self.worker
+            .run(move |db| search::search_ids(db, scope, &criteria))
+    }
+
     fn correspondence(
         &self,
         request: &fluxmail_proto::Correspondence,

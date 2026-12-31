@@ -1147,6 +1147,16 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// The ids of every message that pages of [`search`](Storage::search) with
+    /// the same `scope` and `criteria` would list, in their order. The
+    /// messages themselves are not read, so listing a whole folder holds the
+    /// storage only briefly.
+    fn search_ids(
+        &self,
+        scope: SearchScope,
+        criteria: &SearchCriteria,
+    ) -> Result<Vec<MessageId>, StorageError>;
+
     /// Local, non-draft messages matching the request's exact stored header
     /// addresses, in descending (date, id) order. `limit` includes lookahead.
     /// One copy stands for each server message of an account: of the
