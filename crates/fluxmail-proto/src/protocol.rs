@@ -1902,13 +1902,15 @@ pub enum Command {
         expected: Bytes,
         replace_existing: bool,
     },
-    /// Commit the exact preview in one local transaction. Existing cards and
-    /// mail history stay untouched unless the person opted into filling gaps.
+    /// Commit the exact preview in one local transaction. Replacing work
+    /// details requires per-row approval independent of filling empty fields.
     ImportContactRoster {
         #[debug(skip)]
         rows: Vec<crate::ContactRosterRow>,
         expected: Bytes,
         fill_empty: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replace_rows: Vec<usize>,
     },
     /// Keeps the account's CardDAV server, or forgets it with `None` (the
     /// contacts synced from it go too). `password` is kept in the secret
@@ -5434,12 +5436,14 @@ mod tests {
         assert!(!format!("{review:?}").contains("private@example.org"));
         round_trip(&Response::ContactRosterReview(crate::ContactRosterReview {
             outcomes: vec![crate::ContactRosterAction::Add],
+            work_changes: Default::default(),
             version: Bytes(vec![1]),
         }));
         let commit = Command::ImportContactRoster {
             rows,
             expected: Bytes(vec![1]),
             fill_empty: false,
+            replace_rows: vec![],
         };
         round_trip(&commit);
         assert!(!format!("{commit:?}").contains("private@example.org"));

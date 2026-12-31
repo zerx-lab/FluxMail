@@ -8707,6 +8707,7 @@ fn contact_roster_rolls_back_an_insert_on_late_failure_then_retries_without_losi
             rows: rows.to_vec(),
             expected: first.version.clone(),
             fill_empty: true,
+            replace_rows: Vec::new(),
         })
     };
     let failure = Connection::open(&path).unwrap();

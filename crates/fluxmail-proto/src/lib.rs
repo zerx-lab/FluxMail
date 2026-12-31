@@ -113,7 +113,7 @@ pub use contacts::{
     ContactMergeField, ContactMergeReview, ContactMergeSelection, ContactMergeSource, ContactPage,
     ContactPageRequest, ContactPhone, ContactPhoto, ContactRosterAction, ContactRosterReview,
     ContactRosterRow, ContactScope, ContactSort, ContactSource, ContactSummary, ContactTeam,
-    ContactUrl,
+    ContactUrl, ContactWorkChange,
 };
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, DiscoveredCertificate,

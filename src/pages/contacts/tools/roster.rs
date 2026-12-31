@@ -32,6 +32,7 @@ struct Import {
     mapping: Signal<Mapping>,
     preview: Signal<Option<Rc<Preview>>>,
     fill: Signal<bool>,
+    approved: preview::Approved,
     issue: Signal<Option<Issue>>,
 }
 
@@ -44,6 +45,7 @@ pub(super) fn dialog(store: Store, close: impl Fn() + Copy + 'static) -> impl In
         mapping: signal(Mapping::default()),
         preview: signal(None),
         fill: signal(false),
+        approved: signal(Default::default()),
         issue: signal(None),
     };
     let busy = form.operation.busy;
@@ -101,9 +103,13 @@ pub(super) fn dialog(store: Store, close: impl Fn() + Copy + 'static) -> impl In
                     Step::Start => form.start().into_element(),
                     Step::Columns => form.columns().into_element(),
                     Step::Choose(field) => form.choose(field).into_element(),
-                    Step::Review => {
-                        preview::body(form.preview.get_untracked()?, form.fill, busy).into_element()
-                    }
+                    Step::Review => preview::body(
+                        form.preview.get_untracked()?,
+                        form.fill,
+                        form.approved,
+                        busy,
+                    )
+                    .into_element(),
                 })
             }))
             .child(dynamic(move || {
@@ -146,9 +152,12 @@ pub(super) fn dialog(store: Store, close: impl Fn() + Copy + 'static) -> impl In
                         Step::Review => {
                             let count = move || {
                                 form.preview.with(|report| {
-                                    report
-                                        .as_ref()
-                                        .map_or(0, |preview| preview.count(form.fill.get()))
+                                    report.as_ref().map_or(0, |preview| {
+                                        preview.count(
+                                            form.fill.get(),
+                                            form.approved.with(|rows| rows.len()),
+                                        )
+                                    })
                                 })
                             };
                             Some(
@@ -368,6 +377,7 @@ impl Import {
                     self.preview
                         .set(Some(Rc::new(Preview::new(&sheet, rows, review))));
                     self.fill.set(false);
+                    self.approved.set(Default::default());
                     self.step.set(Step::Review);
                 })
             },
@@ -379,7 +389,10 @@ impl Import {
             return;
         };
         let fill = self.fill.get_untracked();
-        if preview.count(fill) == 0 {
+        let approved = self
+            .approved
+            .with_untracked(|rows| rows.iter().copied().collect::<Vec<_>>());
+        if preview.count(fill, approved.len()) == 0 {
             return;
         }
         self.operation.run(
@@ -392,6 +405,7 @@ impl Import {
                         preview.rows.clone(),
                         preview.review.version.clone(),
                         fill,
+                        approved,
                     )
                     .await
                 {

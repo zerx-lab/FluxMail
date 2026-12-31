@@ -716,7 +716,8 @@ impl Engine {
                 rows,
                 expected,
                 fill_empty,
-            } => self.import_contact_roster(rows, expected, fill_empty),
+                replace_rows,
+            } => self.import_contact_roster(rows, expected, fill_empty, replace_rows),
             Command::AddContactGroup {
                 name,
                 members,

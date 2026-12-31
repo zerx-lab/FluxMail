@@ -36,6 +36,7 @@ fn commit(
         rows: rows.to_vec(),
         expected: review.version,
         fill_empty,
+        replace_rows: Vec::new(),
     })
 }
 
@@ -96,6 +97,70 @@ fn roster_is_idempotent_and_only_saves_history_and_fills_local_gaps_by_choice() 
         export(&rig, vec![ada.id])
             .unwrap()
             .contains("ORG:Acme;Research")
+    );
+}
+
+#[test]
+fn staff_moves_require_individual_approval_and_a_current_local_group_preview() {
+    let rig = rig();
+    let mut rows = [row("Ada", "ada@example.org"), row("Bo", "bo@example.org")];
+    commit(&rig, &rows, review(&rig, &rows), false).unwrap();
+    let id = contacts(&rig)
+        .iter()
+        .find(|card| card.fields.name == "Ada")
+        .unwrap()
+        .id;
+    let ada = rows.first_mut().unwrap();
+    ada.department = "Procurement".into();
+    ada.title.clear();
+    rows.last_mut().unwrap().name = "Another person".into();
+    let first = review(&rig, &rows);
+    assert_eq!(first.outcomes, [Action::Mismatch; 2]);
+    assert_eq!(first.work_changes.len(), 1);
+    assert_eq!(
+        first.work_changes.get(&0).unwrap().current.department,
+        "Research"
+    );
+    let approve = |plan: &ContactRosterReview, replace_rows| {
+        rig.engine.execute(Command::ImportContactRoster {
+            rows: rows.to_vec(),
+            expected: plan.version.clone(),
+            fill_empty: true,
+            replace_rows,
+        })
+    };
+    approve(&first, vec![]).unwrap();
+    for invalid in [vec![1], vec![0, 0], vec![0, 99]] {
+        assert!(matches!(
+            approve(&first, invalid),
+            Err(Error::ContactImportConflict)
+        ));
+    }
+    rig.engine
+        .execute(Command::AddContactGroup {
+            name: "Old team".to_owned(),
+            members: vec![id],
+            account: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        approve(&first, vec![0]),
+        Err(Error::ContactImportConflict)
+    ));
+    let updated = review(&rig, &rows);
+    assert_eq!(updated.work_changes.get(&0).unwrap().groups, ["Old team"]);
+    let mut current = state_of(&rig, id).unwrap();
+    current.contact.fields.notes = "private".into();
+    rig.fx.storage.clone().update_contact(&current).unwrap();
+    approve(&updated, vec![0]).unwrap();
+    let fields = state_of(&rig, id).unwrap().contact.fields;
+    assert_eq!(fields.department.as_deref(), Some("Procurement"));
+    assert_eq!(fields.title, "Lead");
+    assert_eq!(fields.notes, "private");
+    assert_eq!(groups(&rig).first().unwrap().members, [id]);
+    assert_eq!(
+        review(&rig, &rows).outcomes,
+        [Action::Unchanged, Action::Mismatch]
     );
 }
 

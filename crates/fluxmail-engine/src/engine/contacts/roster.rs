@@ -1,16 +1,19 @@
 //! Import only the mapped columns of a local staff roster. The address, not
 //! the display name, identifies a candidate. No remote book is modified.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fluxmail_proto::{
     Bytes, Contact, ContactEmail, ContactFields, ContactId, ContactImport,
     ContactRosterAction as Action, ContactRosterReview, ContactRosterRow as Row, ContactSummary,
-    Event,
+    ContactWorkChange, Event,
 };
 use sha2::{Digest, Sha256};
 
-use super::{ContactState, Engine, Error, Storage, StoredContact, VCard, new_uid, normalize};
+use super::{
+    ContactState, Engine, Error, GroupBook, MemberIndex, Storage, StoredContact, VCard, new_uid,
+    normalize,
+};
 use crate::{ContactRosterWrite, StorageError, engine::outgoing::validate_address};
 
 pub(super) fn key(address: &str) -> Option<String> {
@@ -169,7 +172,9 @@ impl File {
         let mut candidates = Vec::with_capacity(self.rows.len());
         let mut outcomes = Vec::with_capacity(self.rows.len());
         let mut version = self.version.clone();
-        for row in &self.rows {
+        let mut work_changes = BTreeMap::new();
+        let mut by_contact = HashMap::new();
+        for (index, row) in self.rows.iter().enumerate() {
             let mut original = None;
             let outcome = match (&row.key, &row.fields) {
                 (Some(address), Some(fields)) => {
@@ -190,6 +195,30 @@ impl File {
                                 let action = disposition(card, fields);
                                 if matches!(action, Action::Fill | Action::SaveHistory) {
                                     original = Some(card.clone());
+                                } else if action == Action::Mismatch
+                                    && !card.collected
+                                    && !card.name.trim().is_empty()
+                                    && (fields.name.trim().is_empty()
+                                        || card.name.trim().to_lowercase()
+                                            == fields.name.trim().to_lowercase())
+                                {
+                                    // A reused address with a different name can be a different
+                                    // person. It must never become an approved transfer.
+                                    original = Some(card.clone());
+                                    by_contact.insert(card.id, index);
+                                    work_changes.insert(
+                                        index,
+                                        ContactWorkChange {
+                                            current: Row {
+                                                name: card.name.clone(),
+                                                address: address.clone(),
+                                                organization: card.organization.clone(),
+                                                department: card.department.clone(),
+                                                title: card.title.clone(),
+                                            },
+                                            groups: Vec::new(),
+                                        },
+                                    );
                                 }
                                 action
                             }
@@ -203,9 +232,32 @@ impl File {
             candidates.push(original);
             outcomes.push(outcome);
         }
+        if !work_changes.is_empty() {
+            let people = MemberIndex::new(&cards);
+            let local = GroupBook::new(storage, None, None)?;
+            for group in storage.contact_groups()? {
+                if group.contact.source.is_some() || group.link.is_some() {
+                    continue;
+                }
+                for key in group.members.iter().flatten() {
+                    if let Some(id) = people.resolve(&local, key, false)
+                        && let Some(change) =
+                            by_contact.get(&id).and_then(|i| work_changes.get_mut(i))
+                    {
+                        change.groups.push(group.contact.fields.name.clone());
+                    }
+                }
+            }
+            for change in work_changes.values_mut() {
+                change.groups.sort_unstable();
+                change.groups.dedup();
+            }
+            version.update(Sha256::digest(encode(&work_changes)?));
+        }
         Ok(Plan {
             review: ContactRosterReview {
                 outcomes,
+                work_changes,
                 version: Bytes(version.finalize().to_vec()),
             },
             candidates,
@@ -231,22 +283,31 @@ impl Engine {
         rows: Vec<Row>,
         expected: Bytes,
         fill_empty: bool,
+        replace_rows: Vec<usize>,
     ) -> Result<(), Error> {
         let file = File::read(rows)?;
         let at = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
         let plan = file.plan(&*storage)?;
-        if plan.review.version != expected {
+        let selected: HashSet<_> = replace_rows.iter().copied().collect();
+        if plan.review.version != expected
+            || selected.len() != replace_rows.len()
+            || !selected
+                .iter()
+                .all(|index| plan.review.work_changes.contains_key(index))
+        {
             return Err(Error::ContactImportConflict);
         }
         let mut writes = Vec::new();
         let mut report = ContactImport::default();
-        for ((row, outcome), original) in file
+        for (index, ((row, outcome), original)) in file
             .rows
             .into_iter()
             .zip(plan.review.outcomes)
             .zip(plan.candidates)
+            .enumerate()
         {
+            let replace_work = selected.contains(&index);
             let uid = match (outcome, &original) {
                 (Action::Add, None) => {
                     report.added += 1;
@@ -256,10 +317,15 @@ impl Engine {
                     report.updated += 1;
                     previous.uid.clone()
                 }
+                (Action::Mismatch, Some(previous)) if replace_work => {
+                    report.updated += 1;
+                    previous.uid.clone()
+                }
                 _ => continue,
             };
             writes.push(ContactRosterWrite {
                 original,
+                replace_work,
                 incoming: row.fields.ok_or(Error::ContactImportConflict)?,
                 uid,
                 at,
@@ -291,6 +357,7 @@ impl ContactRosterWrite {
     ) -> Result<StoredContact, StorageError> {
         let Self {
             original,
+            replace_work,
             incoming,
             uid,
             at,
@@ -336,18 +403,21 @@ impl ContactRosterWrite {
             fields.family_name = incoming.family_name;
         }
         contact.collected = false;
-        if fields.organization.trim().is_empty() {
+        if fields.organization.trim().is_empty()
+            || replace_work && !incoming.organization.is_empty()
+        {
             fields.organization = incoming.organization;
         }
-        if fields
-            .department
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
+        if (replace_work
+            || fields
+                .department
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty()))
             && incoming.department.is_some()
         {
             fields.department = incoming.department;
         }
-        if fields.title.trim().is_empty() {
+        if fields.title.trim().is_empty() || replace_work && !incoming.title.is_empty() {
             fields.title = incoming.title;
         }
         if let Some(text) = held.vcard.as_mut() {

@@ -520,11 +520,24 @@ pub enum ContactRosterAction {
     Forgotten,
 }
 
+/// Existing work details for one explicitly selectable change. Group names
+/// are informational: editing the card never changes any membership.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Debug)]
+pub struct ContactWorkChange {
+    pub current: ContactRosterRow,
+    #[debug(skip)]
+    pub groups: Vec<String>,
+}
+
 /// A local roster review. Outcomes are in input order. The opaque version
 /// covers the mapped rows and the local matches they could change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactRosterReview {
     pub outcomes: Vec<ContactRosterAction>,
+    /// Only unambiguous local cards with matching names qualify. Indexed by
+    /// zero-based input position, independent of the displayed row ordering.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub work_changes: std::collections::BTreeMap<usize, ContactWorkChange>,
     pub version: Bytes,
 }
 

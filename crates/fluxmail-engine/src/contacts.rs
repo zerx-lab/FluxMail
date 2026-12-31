@@ -124,6 +124,7 @@ pub struct StoredContact {
 pub struct ContactRosterWrite {
     pub(crate) original: Option<ContactSummary>,
     pub(crate) incoming: ContactFields,
+    pub(crate) replace_work: bool,
     pub(crate) uid: String,
     pub(crate) at: i64,
 }

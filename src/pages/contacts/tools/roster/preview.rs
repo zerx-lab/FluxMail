@@ -1,12 +1,18 @@
 //! Resolve row numbers against the immutable table, including when a filter
 //! leaves nonconsecutive rows visible.
 
-use fluxmail_proto::{ContactRosterAction as Action, ContactRosterReview, ContactRosterRow};
+use std::collections::BTreeSet;
+
+use fluxmail_proto::{
+    ContactRosterAction as Action, ContactRosterReview, ContactRosterRow, ContactWorkChange,
+};
 use nsh_core::prelude::*;
 
 use crate::{i18n::tr, ui};
 
-use super::table::Sheet;
+use super::table::{Field, Sheet};
+
+pub(super) type Approved = Signal<BTreeSet<usize>>;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Preview {
@@ -47,6 +53,7 @@ enum Filter {
     All,
     Save,
     Skip,
+    Changed,
 }
 
 impl Preview {
@@ -70,20 +77,20 @@ impl Preview {
         }
     }
 
-    pub fn count(&self, fill: bool) -> usize {
-        self.additions + if fill { self.updates } else { 0 }
+    pub fn count(&self, fill: bool, approved: usize) -> usize {
+        self.additions + approved + if fill { self.updates } else { 0 }
     }
 
-    fn summary(&self, fill: bool) -> String {
+    fn summary(&self, fill: bool, approved: usize) -> String {
         nsh_core::t!(
             "contacts.team.roster_summary",
             added = self.additions,
-            updated = if fill { self.updates } else { 0 },
-            skipped = self.rows.len().saturating_sub(self.count(fill))
+            updated = approved + if fill { self.updates } else { 0 },
+            skipped = self.rows.len().saturating_sub(self.count(fill, approved))
         )
     }
 
-    fn indexes(&self, filter: Filter, fill: bool) -> Vec<usize> {
+    fn indexes(&self, filter: Filter, fill: bool, approved: &BTreeSet<usize>) -> Vec<usize> {
         self.review
             .outcomes
             .iter()
@@ -91,18 +98,28 @@ impl Preview {
             .filter_map(|(index, action)| {
                 let show = match filter {
                     Filter::All => true,
-                    Filter::Save => saving(*action, fill),
-                    Filter::Skip => !saving(*action, fill),
+                    Filter::Save => saving(*action, fill) || approved.contains(&index),
+                    Filter::Skip => !saving(*action, fill) && !approved.contains(&index),
+                    Filter::Changed => self.review.work_changes.contains_key(&index),
                 };
                 show.then_some(index)
             })
             .collect()
     }
 
-    fn row(&self, index: usize, fill: bool) -> Option<AnyElement> {
+    fn row(
+        &self,
+        index: usize,
+        fill: bool,
+        approved: Approved,
+        busy: Signal<bool>,
+    ) -> Option<AnyElement> {
         let row = self.rows.get(index)?;
         let action = *self.review.outcomes.get(index)?;
         let line = *self.lines.get(index)?;
+        if let Some(change) = self.review.work_changes.get(&index) {
+            return Some(changed_row(row, change, index, line, approved, busy));
+        }
         let label = nsh_core::t!(
             "contacts.team.roster_line",
             line = line,
@@ -120,6 +137,83 @@ impl Preview {
                 .into_element(),
         )
     }
+}
+
+fn changed_row(
+    row: &ContactRosterRow,
+    change: &ContactWorkChange,
+    index: usize,
+    line: usize,
+    approved: Approved,
+    busy: Signal<bool>,
+) -> AnyElement {
+    let held = &change.current;
+    let chosen = move || approved.with(|rows| rows.contains(&index));
+    let mut details = view()
+        .gap_1()
+        .py_2()
+        .child(ui::caption(move || {
+            nsh_core::t!(
+                "contacts.team.roster_line",
+                line = line,
+                action = tr(if chosen() {
+                    "contacts.team.roster_updating"
+                } else {
+                    "contacts.team.roster_held"
+                })()
+            )
+        }))
+        .child(ui::group_heading(display([&held.name, &row.address])));
+    for (field, before, after) in [
+        (Field::Organization, &held.organization, &row.organization),
+        (Field::Department, &held.department, &row.department),
+        (Field::Title, &held.title, &row.title),
+    ] {
+        if !after.trim().is_empty() && before.trim() != after.trim() {
+            let old = if before.trim().is_empty() {
+                tr("contacts.team.roster_empty")().to_string()
+            } else {
+                display([before])
+            };
+            details = details.child(ui::note(nsh_core::t!(
+                "contacts.team.roster_delta",
+                field = tr(field.label())(),
+                before = old,
+                after = display([after])
+            )));
+        }
+    }
+    if !change.groups.is_empty() {
+        let groups = change
+            .groups
+            .iter()
+            .map(|name| display([name]))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        details = details.child(ui::note(nsh_core::t!(
+            "contacts.team.roster_groups",
+            groups = groups
+        )));
+    }
+    details
+        .child(
+            ui::sized_button(ui::Variant::Outline, ui::ButtonSize::Sm, move || {
+                if chosen() {
+                    nsh_core::t!("contacts.team.roster_keep_line", line = line)
+                } else {
+                    nsh_core::t!("contacts.team.roster_use_line", line = line)
+                }
+            })
+            .disabled(busy)
+            .on_press(move || {
+                approved.update(|rows| {
+                    if !rows.remove(&index) {
+                        rows.insert(index);
+                    }
+                });
+            }),
+        )
+        .into_element()
 }
 
 // Keep malformed spreadsheet cells from filling an entire screen or
@@ -150,12 +244,23 @@ fn display<const N: usize>(values: [&String; N]) -> String {
 pub(super) fn body(
     review: std::rc::Rc<Preview>,
     fill: Signal<bool>,
+    approved: Approved,
     busy: Signal<bool>,
 ) -> impl IntoElement {
     let updates = review.updates;
+    let mut filters = vec![
+        ui::option(Filter::All, "contacts.team.roster_all"),
+        ui::option(Filter::Save, "contacts.team.roster_saving"),
+        ui::option(Filter::Skip, "contacts.team.roster_skipping"),
+    ];
+    if !review.review.work_changes.is_empty() {
+        filters.push(ui::option(Filter::Changed, "contacts.team.roster_changes"));
+    }
     let review = stored(review);
     let filter = signal(Filter::All);
-    let shown = computed(move || review.with(|review| review.indexes(filter.get(), fill.get())));
+    let shown = computed(move || {
+        review.with(|review| approved.with(|rows| review.indexes(filter.get(), fill.get(), rows)))
+    });
     let list_ref = element_ref();
     effect(move || {
         if !shown.with(Vec::is_empty) {
@@ -167,7 +272,7 @@ pub(super) fn body(
         .min_h(px(0.0))
         .gap_2()
         .child(ui::group_heading(move || {
-            review.with(|preview| preview.summary(fill.get()))
+            review.with(|preview| preview.summary(fill.get(), approved.with(|rows| rows.len())))
         }))
         .child((updates > 0).then(|| {
             ui::switch_row(
@@ -181,11 +286,7 @@ pub(super) fn body(
         .child(
             ui::choice(
                 "contacts.team.roster_filter",
-                vec![
-                    ui::option(Filter::All, "contacts.team.roster_all"),
-                    ui::option(Filter::Save, "contacts.team.roster_saving"),
-                    ui::option(Filter::Skip, "contacts.team.roster_skipping"),
-                ],
+                filters,
                 move || filter.get(),
                 move |value| filter.set(value),
             )
@@ -201,11 +302,12 @@ pub(super) fn body(
                 move |at| {
                     dynamic(move || {
                         let index = shown.with(|shown| shown.get(at.index()).copied())?;
-                        review.with(|preview| preview.row(index, fill.get()))
+                        review.with(|preview| preview.row(index, fill.get(), approved, busy))
                     })
                 },
             )
             .keys(move || shown.get())
+            .keyboard_taps(KeyboardTaps::Handled)
             .element_ref(&list_ref)
             .estimated_item_size(px(88.0))
             .flex_1()
