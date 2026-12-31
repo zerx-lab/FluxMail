@@ -113,6 +113,27 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn save_task_versions(
+        self,
+        message: MessageId,
+        expected: MessageRecord,
+        record: MessageRecord,
+        origins: Vec<usize>,
+    ) -> Result<(), Message> {
+        let origins = origins
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Message::Conflict)?;
+        self.send(Command::SaveTaskVersions {
+            message,
+            expected: Box::new(expected),
+            record: Box::new(record),
+            origins,
+        })
+        .await
+    }
+
     pub(crate) async fn set_selected_task(
         self,
         expected: OrganizerItem,

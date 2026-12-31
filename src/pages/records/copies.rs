@@ -1,7 +1,7 @@
 //! Review the versions saved under other labels of a server message.
 //! All changes stay in the editor until the person saves the whole record.
 
-use fluxmail_proto::MessageRecord;
+use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
 use nsh_core::prelude::*;
 
 use super::{Fields, Kind, amount_text, expense_label, task_label};
@@ -40,12 +40,34 @@ fn expired(at: i64) -> bool {
     ui::now_seconds().is_some_and(|now| at <= now)
 }
 
+pub(super) fn activity(task: &MailTask) -> Option<String> {
+    if let Some(event) = task.activity.last() {
+        let times = ui::message_date(event.at)?;
+        let key = if event.done {
+            "office.week.completed"
+        } else {
+            "office.week.reopened"
+        };
+        Some(nsh_core::t!(key, times = times))
+    } else {
+        (task.status == TaskStatus::Done).then(|| nsh_core::t!("office.week.unknown_day"))
+    }
+}
+
 fn details(kind: Kind, record: &MessageRecord, index: usize) -> Option<String> {
     let mut lines = Vec::new();
     match kind {
         Kind::Task => {
             let task = record.other_tasks.get(index)?;
             lines.push(nsh_core::t!(task_label(task.status)));
+            lines.extend(activity(task));
+            if let Some(latest) = task.reviews.last() {
+                lines.push(nsh_core::t!(
+                    "office.decision.copy_count",
+                    count = task.reviews.len(),
+                    name = &latest.name
+                ));
+            }
             lines.extend(super::team::project(task));
             lines.extend(super::team::person(task));
             lines.extend(super::team::progress(task));
@@ -151,8 +173,18 @@ pub(super) fn review(
                 return;
             }
         };
-        if promote(kind, &mut updated, index.get_untracked()) {
+        let position = index.get_untracked();
+        if kind == Kind::Task
+            && fields.origins.with_untracked(|items| items.len()) != 1 + updated.other_tasks.len()
+        {
+            error.set(Some(Message::Conflict));
+            return;
+        }
+        if promote(kind, &mut updated, position) {
             batch(|| {
+                if kind == Kind::Task {
+                    fields.origins.update(|items| items.swap(0, position + 1));
+                }
                 fields.load(kind, &updated);
                 draft.set(updated);
                 error.set(None);
@@ -165,7 +197,16 @@ pub(super) fn review(
         if busy.get_untracked() || position >= len {
             return;
         }
+        if kind == Kind::Task && fields.origins.with_untracked(|items| items.len()) != 1 + len {
+            error.set(Some(Message::Conflict));
+            return;
+        }
         batch(|| {
+            if kind == Kind::Task {
+                fields.origins.update(|items| {
+                    items.remove(position + 1);
+                });
+            }
             draft.update(|record| match kind {
                 Kind::Task => {
                     record.other_tasks.remove(position);

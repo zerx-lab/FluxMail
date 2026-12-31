@@ -1294,6 +1294,7 @@
   "office.pattern.limit": "此邮箱已有 20 个模板。请先删除一个，再添加。",
   "office.pattern.changed": "邮件或模板已变化，请重新打开待办并核对。",
   "office.pattern.failed": "无法在本机保存模板。已有模板未变更。",
+  "office.decision.copy_count": "本机审阅版本 %{count} 个 · 最新 %{name}",
   "office.decision.open": "版本审阅…",
   "office.decision.title": "按版本核对审阅结论",
   "office.decision.version": "版本",

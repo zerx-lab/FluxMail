@@ -2821,6 +2821,74 @@ fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() {
 }
 
 #[test]
+fn switching_twice_after_discarding_the_original_keeps_each_versions_private_history() {
+    use fluxmail_proto::{ReviewDecision, ReviewPerson, ReviewVersion, TaskActivity};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (id, mut expected) = seed_versions(dir.path());
+    for (task, (name, at)) in expected
+        .task
+        .iter_mut()
+        .chain(&mut expected.other_tasks)
+        .zip([("Original", 100), ("Venue", 200), ("Travel", 300)])
+    {
+        task.note = "Conference".into();
+        task.activity = vec![TaskActivity { at, done: false }];
+        task.reviews = vec![ReviewVersion {
+            name: name.into(),
+            started_at: at,
+            people: vec![ReviewPerson {
+                address: "jo@example.org".into(),
+                decision: ReviewDecision::Pending,
+                evidence: None,
+                recorded_at: None,
+            }],
+        }];
+    }
+    SqliteStorage::open(&path)
+        .unwrap()
+        .set_message_record(id, &expected)
+        .unwrap();
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    review_versions(&mut app).unwrap();
+    app.wait_for("text:/Latest · Venue/").unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Draft to discard").unwrap();
+    app.press(USE_VERSION).unwrap();
+    app.wait_for("text:/Latest · Original/").unwrap();
+    app.wait_for("text:/Draft to discard/").unwrap();
+    app.press(REMOVE_VERSION).unwrap();
+    app.wait_for("text:/Latest · Travel/").unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Updated venue").unwrap();
+    app.press(USE_VERSION).unwrap();
+    app.wait_for("text:/Latest · Venue/").unwrap();
+    app.wait_for("text:/Updated venue/").unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Updated itinerary").unwrap();
+    assert_eq!(
+        SqliteStorage::open(&path)
+            .unwrap()
+            .message_record(id)
+            .unwrap()
+            .as_ref(),
+        Some(&expected)
+    );
+    save(&mut app).unwrap();
+    drop(app);
+    expected.task = expected.other_tasks.pop();
+    expected.task.as_mut().unwrap().note = "Updated itinerary".into();
+    let venue = expected.other_tasks.first_mut().unwrap();
+    venue.note = "Updated venue".into();
+    venue.remind_at = None;
+    let db = SqliteStorage::open(&path).unwrap();
+    assert_eq!(db.message_record(id).unwrap(), Some(expected));
+    assert_eq!(db.next_task_reminder().unwrap(), Some((id, 2_000_000_000)));
+}
+
+#[test]
 fn receipt_versions_are_staged_until_save_and_never_change_the_follow_up() {
     let dir = tempdir().unwrap();
     let (id, mut expected) = seed_versions(dir.path());

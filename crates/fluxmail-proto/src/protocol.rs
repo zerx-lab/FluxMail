@@ -1373,6 +1373,17 @@ pub enum Command {
         expected: Box<crate::MessageRecord>,
         record: Box<crate::MessageRecord>,
     },
+    /// Save edited follow-up versions after choosing a primary or dropping
+    /// alternatives. Each retained task names its original position (zero
+    /// for the former primary), always relative to this exact snapshot.
+    SaveTaskVersions {
+        message: MessageId,
+        #[debug(skip)]
+        expected: Box<crate::MessageRecord>,
+        #[debug(skip)]
+        record: Box<crate::MessageRecord>,
+        origins: Vec<u32>,
+    },
     /// Apply or undo a local follow-up on one reviewed message. Recheck
     /// its account, folder, private record and inherited dates atomically.
     SetSelectedTask {

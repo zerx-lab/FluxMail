@@ -94,7 +94,25 @@ impl Engine {
         expected: &MessageRecord,
         record: &MessageRecord,
     ) -> Result<(), Error> {
-        self.write_record(id, expected, record, None)
+        self.write_record(id, expected, record, None, None)
+    }
+
+    pub(super) fn save_task_versions(
+        &self,
+        id: MessageId,
+        expected: &MessageRecord,
+        record: &MessageRecord,
+        origins: &[u32],
+    ) -> Result<(), Error> {
+        if expected.task.is_none()
+            || expected.other_tasks.is_empty()
+            || record.task.is_none()
+            || record.expense != expected.expense
+            || record.other_expenses != expected.other_expenses
+        {
+            return Err(Error::RecordChanged);
+        }
+        self.write_record(id, expected, record, None, Some(origins))
     }
 
     pub(super) fn set_selected_task(
@@ -109,6 +127,7 @@ impl Engine {
             &expected.record,
             &record,
             Some(expected),
+            None,
         )
     }
 
@@ -170,6 +189,7 @@ impl Engine {
         expected: &MessageRecord,
         record: &MessageRecord,
         selection: Option<&OrganizerItem>,
+        origins: Option<&[u32]>,
     ) -> Result<(), Error> {
         validate(record)?;
         let mut storage = self.shared.lock()?;
@@ -197,33 +217,34 @@ impl Engine {
         // version brings back its own history, including unknown dates.
         let now = self.shared.clock.now();
         let mut proposed = record.clone();
-        if let Some(task) = proposed.task.as_mut() {
-            // The editor may have cleared expired alarms or edited other
-            // fields on the adopted copy. Its own history is the baseline.
-            let promoted = current.task.as_ref().and_then(|active| {
-                current
-                    .other_tasks
+        if let Some(origins) = origins {
+            if current != *expected {
+                return Err(Error::RecordChanged);
+            }
+            track_versions(&current, &mut proposed, origins, now)?;
+        } else if let Some(task) = proposed.task.as_mut() {
+            let changed_versions = current.other_tasks != proposed.other_tasks;
+            let previous_reviews = current
+                .task
+                .as_ref()
+                .map_or(&[][..], |old| old.reviews.as_slice());
+            if task.reviews.as_slice() != previous_reviews {
+                return Err(Error::RecordChanged);
+            }
+            if changed_versions
+                && current
+                    .task
                     .iter()
-                    .zip(&proposed.other_tasks)
-                    .find_map(|(saved, old)| {
-                        (old == active
-                            && saved != old
-                            && saved.activity == task.activity
-                            && saved.reviews == task.reviews)
-                            .then_some(saved)
-                    })
-            });
-            if let Some(saved) = promoted {
-                task.track_completion(Some(saved), now);
-            } else {
-                if task.reviews.as_slice()
-                    != current
-                        .task
-                        .as_ref()
-                        .map_or(&[][..], |previous| previous.reviews.as_slice())
-                {
-                    return Err(Error::RecordChanged);
-                }
+                    .chain(&current.other_tasks)
+                    .chain(std::iter::once(&*task))
+                    .chain(&proposed.other_tasks)
+                    .any(|item| !item.activity.is_empty() || !item.reviews.is_empty())
+            {
+                return Err(Error::RecordChanged);
+            }
+            // Older clients can reorder versions without a journal. Lacking
+            // original positions, never infer a completion from a promotion.
+            if !changed_versions || current.other_tasks.is_empty() {
                 task.track_completion(current.task.as_ref(), now);
             }
         }
@@ -366,6 +387,37 @@ pub(super) fn reminders(
         });
     }
     Ok(Some(now))
+}
+
+/// An edited draft can have the same name and fields as several saved
+/// versions. Index every retained task against the original CAS snapshot,
+/// including an edited primary that has since become an alternative.
+fn track_versions(
+    current: &MessageRecord,
+    proposed: &mut MessageRecord,
+    origins: &[u32],
+    now: i64,
+) -> Result<(), Error> {
+    if origins.len() != 1 + proposed.other_tasks.len() {
+        return Err(Error::RecordChanged);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let submitted = proposed.task.iter_mut().chain(&mut proposed.other_tasks);
+    for (task, &origin) in submitted.zip(origins) {
+        let index = usize::try_from(origin).map_err(|_| Error::RecordChanged)?;
+        let saved = if index == 0 {
+            current.task.as_ref()
+        } else {
+            current.other_tasks.get(index - 1)
+        }
+        .ok_or(Error::RecordChanged)?;
+        if !seen.insert(origin) || task.activity != saved.activity || task.reviews != saved.reviews
+        {
+            return Err(Error::RecordChanged);
+        }
+        task.track_completion(Some(saved), now);
+    }
+    Ok(())
 }
 
 fn validate(record: &MessageRecord) -> Result<(), Error> {
@@ -511,6 +563,148 @@ mod tests {
             record = engine.message_record(id).unwrap();
             assert_eq!(record.task.as_ref().unwrap().activity, activity);
         }
+    }
+
+    #[test]
+    fn edited_same_name_versions_keep_their_own_reviews_and_only_record_real_transitions() {
+        use crate::Storage;
+        use fluxmail_proto::{
+            ReviewDecision, ReviewKey, ReviewPerson, ReviewVersion, TaskActivity,
+        };
+
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let account = fx.account("ada@example.org").id;
+        let sent = fx
+            .storage
+            .seed_mailbox(account, "Sent", MailboxRole::Sent, 1);
+        let id = fx.storage.seed_message(sent, 1, "Request", 1).id;
+        let task = |at, done| MailTask {
+            note: "Estimate".into(),
+            status: if done {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Open
+            },
+            activity: vec![TaskActivity { at, done }],
+            ..Default::default()
+        };
+        let mut reviewed = task(300, true);
+        reviewed.reviews.push(ReviewVersion {
+            name: "Estimate".into(),
+            started_at: 200,
+            people: vec![ReviewPerson {
+                address: "jo@example.org".into(),
+                decision: ReviewDecision::Revise,
+                evidence: Some(ReviewKey {
+                    rfc_id: "changes@example.org".into(),
+                    date: 240,
+                    digest: [5; 32],
+                }),
+                recorded_at: Some(250),
+            }],
+        });
+        let before = MessageRecord {
+            task: Some(task(100, false)),
+            other_tasks: vec![task(150, false), reviewed.clone()],
+            ..Default::default()
+        };
+        fx.storage.clone().set_message_record(id, &before).unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        // The first draft was discarded and the second was marked done
+        // before the user settled on the third, already-complete version.
+        let mut edited = task(150, false);
+        edited.status = TaskStatus::Done;
+        edited.person = "Jo".into();
+        reviewed.note = "Estimate for the new site".into();
+        let proposed = MessageRecord {
+            task: Some(reviewed.clone()),
+            other_tasks: vec![edited.clone()],
+            ..Default::default()
+        };
+        let submit = |record: &MessageRecord, origins: &[u32]| {
+            engine.execute(Command::SaveTaskVersions {
+                message: id,
+                expected: Box::new(before.clone()),
+                record: Box::new(record.clone()),
+                origins: origins.to_vec(),
+            })
+        };
+        for origins in [&[2][..], &[2, 3], &[2, 0], &[2, 1, 0]] {
+            assert!(matches!(
+                submit(&proposed, origins),
+                Err(Error::RecordChanged)
+            ));
+        }
+        let mut forged = proposed.clone();
+        forged.other_tasks = vec![reviewed.clone()];
+        assert!(matches!(
+            submit(&forged, &[2, 2]),
+            Err(Error::RecordChanged)
+        ));
+        forged = proposed.clone();
+        forged.task.as_mut().unwrap().reviews.clear();
+        assert!(matches!(
+            submit(&forged, &[2, 1]),
+            Err(Error::RecordChanged)
+        ));
+        forged = proposed.clone();
+        forged.other_tasks.first_mut().unwrap().activity.clear();
+        assert!(matches!(
+            submit(&forged, &[2, 1]),
+            Err(Error::RecordChanged)
+        ));
+        let mut old_edit = before.clone();
+        old_edit.other_tasks.last_mut().unwrap().reviews.clear();
+        assert!(matches!(
+            engine.set_message_record(id, &before, &old_edit),
+            Err(Error::RecordChanged)
+        ));
+        assert_eq!(engine.message_record(id).unwrap(), before);
+        assert!(events.try_recv().is_err());
+        submit(&proposed, &[2, 1]).unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::MessageRecordChanged { message: id }
+        );
+        edited.activity.push(TaskActivity {
+            at: 1000,
+            done: true,
+        });
+        let actual = engine.message_record(id).unwrap();
+        assert_eq!(actual.task, Some(reviewed));
+        assert_eq!(actual.other_tasks, vec![edited]);
+        assert!(matches!(
+            submit(&proposed, &[2, 1]),
+            Err(Error::RecordChanged)
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn legacy_promotions_without_version_indices_do_not_invent_a_completion_date() {
+        use crate::Storage;
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Estimate", 1).id;
+        let before = MessageRecord {
+            task: Some(MailTask::default()),
+            other_tasks: vec![MailTask {
+                status: TaskStatus::Done,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fx.storage.clone().set_message_record(id, &before).unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let mut promoted = before.clone();
+        promoted.task = promoted.other_tasks.pop();
+        engine.set_message_record(id, &before, &promoted).unwrap();
+        assert_eq!(engine.message_record(id).unwrap(), promoted);
     }
 
     #[test]

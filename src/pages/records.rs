@@ -419,6 +419,9 @@ fn due_date(picked: Option<i64>, original: Option<i64>) -> Result<Option<i64>, M
 #[derive(Clone, Copy)]
 struct Fields {
     task: Signal<TaskStatus>,
+    /// Original task positions, starting with the current primary. Swaps
+    /// and removals change this order, editing the form never resets it.
+    origins: Signal<Vec<usize>>,
     project: Signal<String>,
     person: Signal<String>,
     steps: Signal<Vec<TaskStep>>,
@@ -437,6 +440,7 @@ impl Fields {
     fn new(kind: Kind, base: &MessageRecord) -> Self {
         let fields = Self {
             task: signal(TaskStatus::Open),
+            origins: signal((0..=base.other_tasks.len()).collect()),
             project: signal(String::new()),
             person: signal(String::new()),
             steps: signal(Vec::new()),
@@ -687,7 +691,13 @@ fn form(
                     return;
                 }
             }
-            let result = store.save_record(id, before, updated).await;
+            let result = if kind == Kind::Task && !remove && others > 0 {
+                store
+                    .save_task_versions(id, before, updated, fields.origins.get_untracked())
+                    .await
+            } else {
+                store.save_record(id, before, updated).await
+            };
             if busy.try_get().is_none() {
                 return;
             }
@@ -772,20 +782,8 @@ fn form(
                         .then(|| ui::note(nsh_core::t!("office.decision.saved", count = count)))
                 }))
                 .child(dynamic(move || {
-                    let task = draft.with(|record| record.task.clone())?;
-                    let label = if let Some(event) = task.activity.last() {
-                        let times = ui::message_date(event.at)?;
-                        let key = if event.done {
-                            "office.week.completed"
-                        } else {
-                            "office.week.reopened"
-                        };
-                        nsh_core::t!(key, times = times)
-                    } else if task.status == TaskStatus::Done {
-                        nsh_core::t!("office.week.unknown_day")
-                    } else {
-                        return None;
-                    };
+                    let label =
+                        draft.with(|record| record.task.as_ref().and_then(copies::activity))?;
                     Some(ui::note(label).into_element())
                 }))
                 .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
