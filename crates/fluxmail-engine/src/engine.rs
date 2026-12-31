@@ -509,6 +509,7 @@ impl Engine {
                 self.template_draft(&request).map(Response::TemplateDraft)
             }
             Query::ReplyReminders => self.reply_reminders().map(Response::ReplyReminders),
+            Query::ReplyAudience(id) => self.reply_audience(id).map(Response::ReplyAudience),
             Query::RetentionPreview(policy) => {
                 let (count, more) = self.retention_preview(policy)?;
                 Ok(Response::RetentionPreview { count, more })
@@ -947,6 +948,11 @@ impl Engine {
                 receipt,
             } => self.send_merge(request, Some(*selection), receipt),
             Command::SetReplyReminder { message, due } => self.set_reply_reminder(message, due),
+            Command::SetReplyAudience {
+                expected,
+                due,
+                required,
+            } => self.set_reply_audience(expected.message, due, Some((&expected, &required))),
             Command::CancelReplyReminder { message } => self.cancel_reply_reminder(message),
             Command::SetRetention { policy } => self.set_retention(policy),
             Command::RemoveRetention { mailbox } => self.remove_retention(mailbox),

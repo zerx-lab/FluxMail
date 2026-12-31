@@ -226,6 +226,7 @@ impl KeptMarks {
 
 /// What is kept of a message of a mailbox its account switched away from.
 struct Parked {
+    required_replies: Vec<String>,
     account: AccountId,
     /// The mailbox it was in, and its folder there.
     opened: String,
@@ -332,6 +333,7 @@ impl StorageData {
                     continue;
                 }
                 self.parked.push(Parked {
+                    required_replies: message.required_replies.clone(),
                     account: id,
                     opened: opened.clone(),
                     folder: mailbox.remote.clone(),
@@ -358,6 +360,7 @@ impl StorageData {
 }
 
 struct StoredMessage {
+    required_replies: Vec<String>,
     record: fluxmail_proto::MessageRecord,
     unsubscribe_requested_at: Option<i64>,
     summary: MessageSummary,
@@ -984,7 +987,12 @@ impl StorageData {
         } else {
             self.reminders.push(reminder);
         }
+        let required = self
+            .location(id)
+            .map(|(row, _)| row.required_replies.clone())
+            .unwrap_or_default();
         if let Some(message) = self.message_mut(holder) {
+            message.required_replies = required;
             message.summary.follow_up = Some(fluxmail_proto::FollowUp {
                 due: Some(reminder.due),
                 completed: None,
@@ -2765,6 +2773,7 @@ impl Storage for MemoryStorage {
             };
             let generation = data.catalog.changed();
             data.messages.push(StoredMessage {
+                required_replies: Vec::new(),
                 record: Default::default(),
                 unsubscribe_requested_at: None,
                 generation,
@@ -3903,6 +3912,7 @@ impl Storage for MemoryStorage {
                 data.ascending_uid(to)?
             };
             let mut copy = StoredMessage {
+                required_replies: Vec::new(),
                 record: Default::default(),
                 unsubscribe_requested_at: None,
                 summary: source.summary.clone(),
@@ -4941,6 +4951,11 @@ impl Storage for MemoryStorage {
             .map(|item| (item.message, item))
             .collect();
         let state = |row: &StoredMessage| fluxmail_proto::RecordState {
+            required: if reminders.get(&row.summary.id).is_some_and(|r| !r.fired) {
+                row.required_replies.clone()
+            } else {
+                vec![]
+            },
             set_aside: row.summary.set_aside,
             snoozed_until: row.summary.snoozed_until,
             reply_due: reminders
@@ -4994,7 +5009,7 @@ impl Storage for MemoryStorage {
         let mut pending = Vec::new();
         for change in additions {
             let id = change.message;
-            let state = change.state;
+            let state = &change.state;
             let (row, folder) = data.location(id).ok_or(StorageError::Duplicate)?;
             let mut summary = row.summary.clone();
             if staged.contains_key(&id)
@@ -5032,10 +5047,20 @@ impl Storage for MemoryStorage {
             if !state.is_empty() {
                 changed.push(summary.clone());
             }
-            staged.insert(id, (combined, summary));
+            staged.insert(
+                id,
+                (
+                    combined,
+                    summary,
+                    state.reply_due.map(|_| state.required.clone()),
+                ),
+            );
         }
         for row in &mut data.messages {
-            if let Some((record, summary)) = staged.remove(&row.summary.id) {
+            if let Some((record, summary, required)) = staged.remove(&row.summary.id) {
+                if let Some(required) = required {
+                    row.required_replies = required;
+                }
                 row.record = record;
                 row.summary = summary;
             }
@@ -5562,6 +5587,7 @@ impl Storage for MemoryStorage {
                     due: Some(reminder.due),
                     completed: None,
                 });
+                message.required_replies = parked.required_replies;
                 data.reminders.push(ReplyReminder {
                     message: summary.id,
                     ..reminder
@@ -7472,10 +7498,26 @@ impl Storage for MemoryStorage {
         Ok(found)
     }
 
-    fn put_reply_reminder(&mut self, reminder: &ReplyReminder) -> Result<(), StorageError> {
+    fn required_replies(&self, message: MessageId) -> Result<Vec<String>, StorageError> {
+        Ok(locked(&self.0)
+            .location(message)
+            .map(|(row, _)| row.required_replies.clone())
+            .unwrap_or_default())
+    }
+
+    fn put_reply_reminder_for(
+        &mut self,
+        reminder: &ReplyReminder,
+        required: Option<&[String]>,
+    ) -> Result<(), StorageError> {
         let mut data = locked(&self.0);
         if data.location(reminder.message).is_none() {
             return Err(StorageError::backend(io::Error::other("no such message")));
+        }
+        if let Some(required) = required
+            && let Some(row) = data.message_mut(reminder.message)
+        {
+            row.required_replies = required.to_vec();
         }
         match data
             .reminders
@@ -7516,6 +7558,9 @@ impl Storage for MemoryStorage {
         data.reminders.retain(|held| held.message != message);
         let removed = data.reminders.len() != before;
         if removed {
+            if let Some(row) = data.message_mut(message) {
+                row.required_replies.clear();
+            }
             data.writes += 1;
         }
         Ok(removed)

@@ -143,9 +143,9 @@ fn hand_over_local(
     // must never supersede a reminder that is still waiting.
     let changed = exec(
         db,
-        "INSERT INTO reply_reminders (message_id, account_id, due, fired)
-         SELECT ?, account_id, due, fired FROM reply_reminders WHERE message_id = ?
-         ON CONFLICT(message_id) DO UPDATE SET due = excluded.due, fired = excluded.fired
+        "INSERT INTO reply_reminders (message_id, account_id, due, fired, required_replies)
+         SELECT ?, account_id, due, fired, required_replies FROM reply_reminders WHERE message_id = ?
+         ON CONFLICT(message_id) DO UPDATE SET due = excluded.due, fired = excluded.fired, required_replies = excluded.required_replies
          WHERE (excluded.fired, excluded.due) < (reply_reminders.fired, reply_reminders.due)",
         vec![holder.into(), id.get().into()],
     )? > 0;

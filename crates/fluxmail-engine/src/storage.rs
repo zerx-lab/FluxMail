@@ -2185,7 +2185,19 @@ pub trait Storage: Send {
 
     /// Keeps the reminder, replacing the message's earlier one. The message
     /// must exist.
-    fn put_reply_reminder(&mut self, reminder: &ReplyReminder) -> Result<(), StorageError>;
+    fn put_reply_reminder(&mut self, reminder: &ReplyReminder) -> Result<(), StorageError> {
+        self.put_reply_reminder_for(reminder, None)
+    }
+
+    /// None preserves a previous selection (rescheduling or firing). Some
+    /// replaces it atomically, with an empty slice restoring any-reply mode.
+    fn put_reply_reminder_for(
+        &mut self,
+        reminder: &ReplyReminder,
+        required: Option<&[String]>,
+    ) -> Result<(), StorageError>;
+
+    fn required_replies(&self, message: MessageId) -> Result<Vec<String>, StorageError>;
 
     /// Deletes the message's reminder; `false` when it had none.
     fn delete_reply_reminder(&mut self, message: MessageId) -> Result<bool, StorageError>;

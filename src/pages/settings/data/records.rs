@@ -170,7 +170,7 @@ fn preview_text(plan: &RecordImport) -> String {
         expired = plan.expired_reminders
     );
     let mut lines = vec![review];
-    let counts = RecordStateCounts::of(plan.additions.iter().map(|a| a.state));
+    let counts = RecordStateCounts::of(plan.additions.iter().map(|a| a.state.clone()));
     if counts != RecordStateCounts::default() {
         lines.push(state_counts(counts));
     }

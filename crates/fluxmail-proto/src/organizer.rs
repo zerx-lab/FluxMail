@@ -372,7 +372,7 @@ pub const RECORD_ARCHIVE_LIMIT: u32 = 8 * 1024 * 1024;
 
 /// Local actions that can exist without a task or a receipt. Only a
 /// pending reply reminder can be carried to another device.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RecordState {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -381,6 +381,9 @@ pub struct RecordState {
     pub snoozed_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_due: Option<i64>,
+    /// A nonempty list requires a verified answer from each visible To recipient.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
 }
 
 impl RecordState {

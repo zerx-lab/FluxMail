@@ -1,0 +1,253 @@
+//! Explicitly requested replies are narrower than an ordinary thread
+//! reminder. Use only local, unambiguous direct replies. Never fetch a
+//! message or interpret a read receipt as a response.
+use crate::engine::outgoing::validate_address;
+use crate::{Error, Storage, parse};
+use fluxmail_proto::{
+    JunkState, MailboxRole, MessageId, MessageSummary, ReplyAudience, ReplyEvidence, ReplyRecipient,
+};
+use std::collections::{HashMap, HashSet};
+
+fn key(address: &str) -> Option<String> {
+    let address = address.trim();
+    validate_address(address).ok()?;
+    let (local, domain) = address.rsplit_once('@')?;
+    Some(format!(
+        "{}@{}",
+        local.to_lowercase(),
+        idna::domain_to_ascii_strict(domain).ok()?
+    ))
+}
+
+pub(in crate::engine) fn valid_required(required: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    required.len() <= ReplyAudience::LIMIT
+        && required.iter().all(|value| {
+            value == value.trim() && key(value).is_some_and(|address| seen.insert(address))
+        })
+}
+
+pub(in crate::engine) fn visible(data: &ReplyAudience, required: &[String]) -> bool {
+    required.iter().all(|address| {
+        data.recipients
+            .iter()
+            .any(|person| &person.address == address)
+    })
+}
+
+pub(in crate::engine) fn confirmed(data: &ReplyAudience, required: &[String]) -> bool {
+    !required.is_empty()
+        && required.iter().all(|address| {
+            key(address).is_some_and(|wanted| {
+                data.recipients.iter().any(|person| {
+                    matches!(person.evidence, ReplyEvidence::Answered(_))
+                        && key(&person.address).as_ref() == Some(&wanted)
+                })
+            })
+        })
+}
+
+fn direct(raw: &[u8], expected_from: &str, original: &str) -> bool {
+    let Some(head) = parse::arrival::read(raw) else {
+        return false;
+    };
+    let senders = parse::from_addresses(raw);
+    if head.unattended
+        || matches!(head.return_path, parse::arrival::ReturnPath::Null)
+        || head.values("From").count() != 1
+        || senders.len() != 1
+        || senders.first().and_then(|who| key(who)).as_deref() != Some(expected_from)
+        || head
+            .values("Auto-Submitted")
+            .any(|value| !value.trim().eq_ignore_ascii_case("no"))
+        || [
+            "X-Autoreply",
+            "X-Autorespond",
+            "X-Auto-Response",
+            "X-Loop",
+            "Resent-From",
+        ]
+        .iter()
+        .any(|name| head.values(name).next().is_some())
+        || head
+            .values("Content-Type")
+            .any(|value| value.to_ascii_lowercase().contains("multipart/report"))
+    {
+        return false;
+    }
+    // A References chain containing the original earlier in the chain
+    // may be an answer to someone else's message.
+    match head.in_reply_to.as_slice() {
+        [parent] => parent == original && head.references.last().is_none_or(|id| id == original),
+        [] => head.references.last().is_some_and(|id| id == original),
+        _ => false,
+    }
+}
+
+fn candidate(sent: &MessageSummary, mail: &MessageSummary) -> bool {
+    mail.account == sent.account
+        && mail.id != sent.id
+        && mail.thread == sent.thread
+        && mail.date >= sent.date
+        && !mail.flags.draft
+        && !mail.phishing()
+        && mail.junk_state() != JunkState::Junk
+}
+
+pub(in crate::engine) fn audience(
+    storage: &dyn Storage,
+    message: MessageId,
+) -> Result<ReplyAudience, Error> {
+    let sent = storage
+        .summaries(&[message])?
+        .into_iter()
+        .next()
+        .ok_or(Error::MessageNotFound(message))?;
+    let mut data = inspect(storage, &sent)?;
+    data.reminder = storage
+        .reply_reminders()?
+        .into_iter()
+        .find(|r| r.message == message);
+    data.required = storage.required_replies(message)?;
+    Ok(data)
+}
+
+pub(in crate::engine) fn inspect(
+    storage: &dyn Storage,
+    sent: &MessageSummary,
+) -> Result<ReplyAudience, Error> {
+    let mut data = ReplyAudience {
+        message: sent.id,
+        account: sent.account,
+        reminder: None,
+        required: vec![],
+        recipients: vec![],
+    };
+    if sent.flags.draft
+        || sent.phishing()
+        || sent.junk_state() == JunkState::Junk
+        || !storage
+            .mailbox(sent.mailbox)?
+            .is_some_and(|b| b.mailbox.role == MailboxRole::Sent)
+    {
+        return Ok(data);
+    }
+    let mut own: HashSet<_> = storage
+        .identities(None)?
+        .iter()
+        .filter_map(|id| key(id.address.as_str()))
+        .chain(
+            storage
+                .accounts()?
+                .iter()
+                .filter_map(|a| key(a.address.as_str())),
+        )
+        .collect();
+    own.extend(sent.from.as_ref().and_then(|sender| key(&sender.address)));
+    let mut positions = HashMap::new();
+    for who in &sent.to {
+        let Some(address) = key(&who.address) else {
+            continue;
+        };
+        if own.contains(&address) || positions.contains_key(&address) {
+            continue;
+        }
+        positions.insert(address, data.recipients.len());
+        data.recipients.push(ReplyRecipient {
+            address: who.address.trim().to_owned(),
+            evidence: ReplyEvidence::Waiting,
+        });
+    }
+    let mut thread = storage.thread(sent.thread)?;
+    let mut original = storage
+        .message_links(sent.id)?
+        .and_then(|links| links.message_id)
+        .filter(|id| !id.is_empty());
+    if let Some(id) = original.as_deref() {
+        for mail in &thread {
+            if mail.id != sent.id
+                && mail.account == sent.account
+                && storage
+                    .message_links(mail.id)?
+                    .and_then(|links| links.message_id)
+                    .as_deref()
+                    == Some(id)
+            {
+                original = None;
+                break;
+            }
+        }
+    }
+    thread.sort_by_key(|mail| (mail.date, mail.id));
+    for mail in thread.iter().filter(|mail| candidate(sent, mail)) {
+        let Some(from) = mail.from.as_ref().and_then(|sender| key(&sender.address)) else {
+            continue;
+        };
+        let Some(person) = positions
+            .get(&from)
+            .and_then(|&index| data.recipients.get_mut(index))
+        else {
+            continue;
+        };
+        if !storage.mailbox(mail.mailbox)?.is_some_and(|b| {
+            matches!(
+                b.mailbox.role,
+                MailboxRole::Inbox
+                    | MailboxRole::Archive
+                    | MailboxRole::All
+                    | MailboxRole::Other
+                    | MailboxRole::Snoozed
+                    | MailboxRole::Important
+                    | MailboxRole::Flagged
+            )
+        }) {
+            continue;
+        }
+        let linked = if let Some(id) = &original {
+            storage
+                .message_body(mail.id)?
+                .is_some_and(|raw| direct(&raw, &from, id))
+        } else {
+            false
+        };
+        if linked {
+            person.evidence = ReplyEvidence::Answered(mail.id);
+        } else if !matches!(person.evidence, ReplyEvidence::Answered(_)) {
+            person.evidence = ReplyEvidence::Check(mail.id);
+        }
+    }
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_direct_answer_needs_one_sender_the_original_and_no_automatic_or_ambiguous_headers() {
+        let check = |headers: &str| {
+            let mail = format!(
+                "From: Ada <ada@example.org>\r\nSubject: Quote\r\n{headers}\r\n\r\nReceived."
+            );
+            direct(mail.as_bytes(), "ada@example.org", "sent@example.org")
+        };
+        let direct = "In-Reply-To: <sent@example.org>";
+        assert!(check(direct));
+        assert!(check("References: <old@example.org> <sent@example.org>"));
+        for bad in [
+            "Auto-Submitted: auto-replied",
+            "X-Autoreply: yes",
+            "From: sender@example.org",
+            "Precedence: bulk",
+            "Content-Type: multipart/report",
+            "References: <sent@example.org> <sibling@example.org>",
+            "In-Reply-To: <another@example.org>",
+        ] {
+            assert!(!check(&format!("{direct}\r\n{bad}")), "{bad}");
+        }
+        assert!(!check("In-Reply-To: <other@example.org>"));
+        assert!(!valid_required(&[
+            "ADA@example.org".into(),
+            "ada@example.org".into()
+        ]));
+    }
+}

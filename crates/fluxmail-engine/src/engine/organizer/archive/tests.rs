@@ -277,7 +277,7 @@ fn record_parts_include_repeated_headers_in_the_combined_transfer_limit() {
             },
             folder: template.folder.clone(),
             record: template.record.clone(),
-            state: template.state,
+            state: template.state.clone(),
             require_folder: false,
             task_labels: template.task_labels,
             task_steps: template.task_steps,
@@ -912,6 +912,7 @@ fn action_mail(fx: &Fixture, sent_role: MailboxRole) -> (AccountId, [MessageId; 
                 uid: 1,
                 date: 300,
                 from: Some(person(None, ADDRESS)),
+                to: vec![person(None, "customer@example.org")],
                 links: ThreadLinks {
                     message_id: Some("request@example.org".to_owned()),
                     ..ThreadLinks::default()
@@ -923,6 +924,34 @@ fn action_mail(fx: &Fixture, sent_role: MailboxRole) -> (AccountId, [MessageId; 
         .added[0]
         .id;
     (owner, [held, later, waiting])
+}
+
+#[test]
+fn a_named_reply_reminder_keeps_its_audience_on_the_new_device() {
+    let old = Fixture::new();
+    old.clock.set(1000);
+    let (who, [_, _, id]) = action_mail(&old, MailboxRole::Sent);
+    let engine = Engine::new(old.services(), manual_sync(50));
+    let expected = engine.reply_audience(id).unwrap();
+    let required = vec!["customer@example.org".to_owned()];
+    engine
+        .set_reply_audience(id, 1500, Some((&expected, &required)))
+        .unwrap();
+    let archive = engine.record_archive(who).unwrap();
+    let target = Fixture::new();
+    target.clock.set(1100);
+    let (_, [_, _, new_id]) = action_mail(&target, MailboxRole::Sent);
+    let new = Engine::new(target.services(), manual_sync(50));
+    let checked = new.record_import_preview(archive.data.clone()).unwrap();
+    assert_eq!(checked.additions[0].state.required, required);
+    new.import_records(archive.data.clone(), checked).unwrap();
+    assert_eq!(target.storage.required_replies(new_id).unwrap(), required);
+    assert!(
+        new.record_import_preview(archive.data)
+            .unwrap()
+            .additions
+            .is_empty()
+    );
 }
 
 fn action_archive() -> RecordArchive {
@@ -970,7 +999,7 @@ fn migrate_local_actions_once_without_sending_or_rearming_a_reply_reminder() {
     assert_eq!(preview.account, Some(owner));
     assert_eq!(preview.additions.len(), 3);
     assert_eq!(
-        RecordStateCounts::of(preview.additions.iter().map(|a| a.state)),
+        RecordStateCounts::of(preview.additions.iter().map(|a| a.state.clone())),
         file.states
     );
     assert_eq!(fx.storage.next_snooze().unwrap(), None);

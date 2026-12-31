@@ -31,21 +31,45 @@ pub(crate) fn list(db: &impl ConnectionTrait) -> Result<Vec<ReplyReminder>, Stor
         .collect())
 }
 
-pub(crate) fn put(db: &DatabaseConnection, reminder: &ReplyReminder) -> Result<(), StorageError> {
+pub(crate) fn required(
+    db: &DatabaseConnection,
+    message: MessageId,
+) -> Result<Vec<String>, StorageError> {
+    let row = reminder_table::Entity::find_by_id(message.get())
+        .one(db)
+        .map_err(backend)?;
+    row.and_then(|r| r.required_replies)
+        .map_or_else(|| Ok(Vec::new()), |data| crate::convert::decode(&data))
+}
+
+pub(crate) fn put(
+    db: &DatabaseConnection,
+    reminder: &ReplyReminder,
+    required: Option<&[String]>,
+) -> Result<(), StorageError> {
+    let mut columns = vec![
+        reminder_table::Column::AccountId,
+        reminder_table::Column::Due,
+        reminder_table::Column::Fired,
+    ];
+    if required.is_some() {
+        columns.push(reminder_table::Column::RequiredReplies);
+    }
+    let addresses = required
+        .filter(|v| !v.is_empty())
+        .map(|v| crate::convert::encode(&v))
+        .transpose()?;
     write(db, |txn| {
         reminder_table::Entity::insert(reminder_table::ActiveModel {
             message_id: Set(reminder.message.get()),
             account_id: Set(reminder.account.get()),
             due: Set(reminder.due),
             fired: Set(reminder.fired),
+            required_replies: Set(addresses),
         })
         .on_conflict(
             OnConflict::column(reminder_table::Column::MessageId)
-                .update_columns([
-                    reminder_table::Column::AccountId,
-                    reminder_table::Column::Due,
-                    reminder_table::Column::Fired,
-                ])
+                .update_columns(columns)
                 .to_owned(),
         )
         .exec_without_returning(txn)

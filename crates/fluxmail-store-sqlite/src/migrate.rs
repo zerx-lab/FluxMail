@@ -728,6 +728,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     DELEGATED_MARKS_STEP,
     CALENDAR_SOURCE_LINKS_STEP,
     KEPT_RECORDS_STEP,
+    "ALTER TABLE reply_reminders ADD COLUMN required_replies TEXT;
+     ALTER TABLE parked_messages ADD COLUMN required_replies TEXT;",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored

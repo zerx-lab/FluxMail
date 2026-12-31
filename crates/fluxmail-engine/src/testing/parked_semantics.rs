@@ -113,6 +113,40 @@ fn a_chosen_mailbox_keeps_its_data_from_another_protocol() {
 }
 
 #[test]
+fn a_named_reply_reminder_follows_only_its_parked_source_and_replacement_is_explicit() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "own").unwrap();
+    let sent = folder(&mut db, who, MailboxRole::Sent);
+    let original = insert(&mut db, sent, item(1, "sent"));
+    let required = vec!["bob@example.org".to_owned()];
+    let reminder = fluxmail_proto::ReplyReminder {
+        message: original,
+        account: who,
+        due: 5000,
+        fired: false,
+    };
+    db.put_reply_reminder_for(&reminder, Some(&required))
+        .unwrap();
+    db.put_reply_reminder(&reminder).unwrap();
+    assert_eq!(db.required_replies(original).unwrap(), required);
+    reopen(&mut db, who);
+    let sent = folder(&mut db, who, MailboxRole::Sent);
+    let back = insert(&mut db, sent, item(2, "sent"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [back]);
+    assert_eq!(db.required_replies(back).unwrap(), required);
+    db.put_reply_reminder_for(
+        &fluxmail_proto::ReplyReminder {
+            message: back,
+            ..reminder
+        },
+        Some(&[]),
+    )
+    .unwrap();
+    assert!(db.required_replies(back).unwrap().is_empty());
+}
+
+#[test]
 fn a_message_parked_again_before_its_round_ended_gets_every_row_back() {
     let mut db = empty_storage();
     let who = account(&mut db);

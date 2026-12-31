@@ -757,7 +757,9 @@ impl Store {
                     kept: expected.kept,
                     unmatched: expected.unmatched,
                     expired: expected.expired_reminders,
-                    states: RecordStateCounts::of(expected.additions.iter().map(|a| a.state)),
+                    states: RecordStateCounts::of(
+                        expected.additions.iter().map(|a| a.state.clone()),
+                    ),
                     answered: expected.answered,
                     outside_sent: expected.outside_sent,
                 };

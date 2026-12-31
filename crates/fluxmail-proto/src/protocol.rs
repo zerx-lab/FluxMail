@@ -768,6 +768,8 @@ pub enum Query {
     },
     /// The reply reminders, soonest first.
     ReplyReminders,
+    /// Visible To recipients and local reply evidence on one sent message.
+    ReplyAudience(MessageId),
     /// The retention policies, by folder.
     RetentionPolicies,
     /// A read-only run of the same selection used for scheduled cleanup.
@@ -1022,6 +1024,7 @@ pub enum Response {
     ContactMergeReview(#[debug(skip)] crate::ContactMergeReview),
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
+    ReplyAudience(crate::ReplyAudience),
     RetentionPolicies(Vec<RetentionPolicy>),
     RetentionPreview {
         count: u32,
@@ -2300,6 +2303,14 @@ pub enum Command {
     SetReplyReminder {
         message: MessageId,
         due: i64,
+    },
+    /// Set or explicitly replace the reviewed audience. An empty list
+    /// restores the ordinary any-reply mode.
+    SetReplyAudience {
+        expected: Box<crate::ReplyAudience>,
+        due: i64,
+        #[debug(skip)]
+        required: Vec<String>,
     },
     /// Takes back a reminder, and the follow-up date it set. Refused when
     /// the message has no reminder. Answered with

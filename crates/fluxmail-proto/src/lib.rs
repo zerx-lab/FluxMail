@@ -155,7 +155,7 @@ pub use organizer::{
     TaskStepChange, TaskStepSelection,
 };
 pub use protocol::{Command, Event, Query, Response};
-pub use reminder::ReplyReminder;
+pub use reminder::{ReplyAudience, ReplyEvidence, ReplyRecipient, ReplyReminder};
 pub use retention::{RetentionAction, RetentionPolicy};
 pub use rules::{
     MatchKind, Rule, RuleAction, RuleCondition, RuleHost, RuleSet, TextMatch, Vacation,
