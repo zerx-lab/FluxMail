@@ -52,7 +52,7 @@ fn details(kind: Kind, record: &MessageRecord, index: usize) -> Option<String> {
             if let Some(date) = task.due.and_then(ui::message_date) {
                 lines.push(nsh_core::t!("organizer.due", date = date));
             }
-            lines.push(match task.remind_at {
+            lines.push(match task.next_alarm() {
                 Some(at) => {
                     let time = ui::message_date(at).unwrap_or_default();
                     if expired(at) {
@@ -95,8 +95,8 @@ fn promote(kind: Kind, record: &mut MessageRecord, index: usize) -> bool {
                 return false;
             };
             std::mem::swap(current, other);
-            if current.remind_at.is_some_and(expired) {
-                current.remind_at = None;
+            if let Some(now) = ui::now_seconds() {
+                current.clear_alarms_through(now);
             }
         }
         Kind::Expense => {

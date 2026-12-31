@@ -85,6 +85,35 @@ fn add(app: &mut Headless, title: &str) {
 }
 
 #[test]
+fn one_completed_action_clears_only_its_own_alarm_and_preserves_both_deadlines() {
+    let dir = tempdir().unwrap();
+    let mut first = action("Confirm dates", false);
+    first.due = Some(1_900_005_000);
+    first.remind_at = Some(1_900_002_000);
+    let mut last = action("Review contract", false);
+    last.due = Some(1_900_100_000);
+    last.remind_at = Some(1_900_050_000);
+    let id = setup(dir.path(), vec![first.clone(), last.clone()]);
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    edit_task(&mut app);
+    press(&mut app, CHANGE);
+    app.wait_for("Action deadline").unwrap();
+    app.wait_for("Action reminder").unwrap();
+    press(&mut app, KEEP);
+    press(&mut app, CHECK);
+    press(&mut app, APPLY);
+    press(&mut app, SAVE);
+    app.wait_for_gone(SAVE, GONE).unwrap();
+    drop(app);
+    let task = stored(dir.path(), id);
+    first.done = true;
+    first.remind_at = None;
+    assert_eq!(task.steps, [first, last]);
+    assert_eq!(task.remind_at, Some(1_900_000_000));
+}
+
+#[test]
 fn actions_only_persist_with_the_parent_and_all_must_finish_before_closing() {
     let dir = tempdir().unwrap();
     seed(dir.path());

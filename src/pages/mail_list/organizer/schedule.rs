@@ -146,14 +146,25 @@ impl Edit {
         // An unchanged alarm may be due but still waiting for the reminder
         // worker. Preserve it. If it already fired the saved record no
         // longer matches `self.after`, so the engine rejects the stale undo.
-        if let Some(task) = &mut record.task
-            && task.remind_at.is_some_and(|at| at <= now)
-            && task.remind_at != self.after.task.as_ref().and_then(|after| after.remind_at)
-        {
-            task.remind_at = None;
-            return (record, true);
+        let mut expired = false;
+        if let Some(task) = &mut record.task {
+            let after = self.after.task.as_ref();
+            if task.remind_at.is_some_and(|at| at <= now)
+                && task.remind_at != after.and_then(|after| after.remind_at)
+            {
+                task.remind_at = None;
+                expired = true;
+            }
+            for (i, step) in task.steps.iter_mut().enumerate() {
+                if step.remind_at.is_some_and(|at| at <= now)
+                    && step.remind_at != after.and_then(|task| task.steps.get(i)?.remind_at)
+                {
+                    step.remind_at = None;
+                    expired = true;
+                }
+            }
         }
-        (record, false)
+        (record, expired)
     }
 }
 
