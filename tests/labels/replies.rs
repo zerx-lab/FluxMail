@@ -135,6 +135,10 @@ fn open_review(app: &mut Headless, phone: bool) {
     }
     app.wait_for(SENT).unwrap();
     app.press(SENT).unwrap();
+    if phone {
+        // The drawer covers the list until it has slid away.
+        app.wait_for_gone("role:dialog[Mailboxes]", GONE).unwrap();
+    }
     app.wait_for(TOPIC).unwrap();
     app.press(TOPIC).unwrap();
     app.wait_for("Body of Quarterly plans.").unwrap();
