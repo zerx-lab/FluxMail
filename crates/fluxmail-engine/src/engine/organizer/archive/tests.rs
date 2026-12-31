@@ -930,6 +930,86 @@ fn action_mail(fx: &Fixture, sent_role: MailboxRole) -> (AccountId, [MessageId; 
 }
 
 #[test]
+fn a_new_local_identity_skips_only_the_unverifiable_reminder_and_rechecks_before_commit() {
+    let old = Fixture::new();
+    old.clock.set(1000);
+    let (who, [aside, _, id]) = action_mail(&old, MailboxRole::Sent);
+    let engine = Engine::new(old.services(), manual_sync(50));
+    engine.set_aside(vec![aside], true).unwrap();
+    let mut original = record(2000);
+    original
+        .task
+        .as_mut()
+        .unwrap()
+        .steps
+        .push(fluxmail_proto::TaskStep {
+            title: "Confirm the rate".into(),
+            remind_at: Some(1750),
+            ..Default::default()
+        });
+    engine
+        .set_message_record(id, &MessageRecord::default(), &original)
+        .unwrap();
+    engine
+        .save_mail_review(
+            &engine.review_register(id).unwrap(),
+            fluxmail_proto::ReviewEdit::Start {
+                name: "Revision 2".into(),
+                people: vec!["customer@example.org".into()],
+            },
+        )
+        .unwrap();
+    let saved = engine.message_record(id).unwrap();
+    let expected = engine.reply_audience(id).unwrap();
+    let required = vec!["customer@example.org".to_owned()];
+    engine
+        .set_reply_audience(id, 1500, Some((&expected, &required)))
+        .unwrap();
+    let data = engine.record_archive(who).unwrap().data;
+    let target = Fixture::new();
+    target.clock.set(1100);
+    let (_, [new_aside, _, new_id]) = action_mail(&target, MailboxRole::Sent);
+    let new = Engine::new(target.services(), manual_sync(50));
+    let before = new.record_import_preview(data.clone()).unwrap();
+    assert_eq!(before.unverified_recipients, 0);
+    target.account("customer@example.org");
+    assert!(matches!(
+        new.import_records(data.clone(), before),
+        Err(Error::RecordChanged)
+    ));
+    assert_eq!(
+        new.message_record(new_id).unwrap(),
+        MessageRecord::default()
+    );
+
+    let plan = new.record_import_preview(data.clone()).unwrap();
+    assert_eq!(plan.unverified_recipients, 1);
+    assert_eq!(plan.additions.len(), 2);
+    let addition = plan.additions.iter().find(|a| a.message == new_id).unwrap();
+    assert!(addition.task && addition.expense && addition.reminder && addition.state.is_empty());
+    new.import_records(data.clone(), plan).unwrap();
+    assert_eq!(new.message_record(new_id).unwrap(), saved);
+    assert!(
+        target
+            .storage
+            .summaries(&[new_aside])
+            .unwrap()
+            .first()
+            .unwrap()
+            .set_aside
+    );
+    assert!(target.storage.reply_reminders().unwrap().is_empty());
+    assert!(target.storage.required_replies(new_id).unwrap().is_empty());
+    assert_eq!(
+        target.storage.next_task_reminder().unwrap(),
+        Some((new_id, 1750))
+    );
+    let repeated = new.record_import_preview(data).unwrap();
+    assert!(repeated.additions.is_empty());
+    assert_eq!(repeated.unverified_recipients, 1);
+}
+
+#[test]
 fn a_named_reply_reminder_keeps_its_audience_on_the_new_device() {
     let old = Fixture::new();
     old.clock.set(1000);

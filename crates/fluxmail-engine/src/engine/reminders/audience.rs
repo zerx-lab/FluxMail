@@ -35,6 +35,23 @@ pub(in crate::engine) fn visible(data: &ReplyAudience, required: &[String]) -> b
     })
 }
 
+/// Retain the destination's spelling of each canonical address. A partial
+/// match would change which replies are needed, so require the whole set.
+pub(in crate::engine) fn restored_recipients(
+    data: &ReplyAudience,
+    required: &[String],
+) -> Option<Vec<String>> {
+    let local: HashMap<_, _> = data
+        .recipients
+        .iter()
+        .filter_map(|person| Some((key(&person.address)?, &person.address)))
+        .collect();
+    required
+        .iter()
+        .map(|person| local.get(&key(person)?).copied().cloned())
+        .collect()
+}
+
 pub(in crate::engine) fn confirmed(data: &ReplyAudience, required: &[String]) -> bool {
     !required.is_empty()
         && required.iter().all(|address| {
@@ -247,6 +264,28 @@ pub(in crate::engine) fn with_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_required_people_uses_the_local_spelling_and_never_a_partial_set() {
+        let local = ReplyAudience {
+            message: MessageId::new(1),
+            account: fluxmail_proto::AccountId::new(1),
+            reminder: None,
+            required: Vec::new(),
+            recipients: vec![ReplyRecipient {
+                address: "Lee@例子.公司".into(),
+                evidence: ReplyEvidence::Waiting,
+            }],
+        };
+        let mut group = vec!["LEE@xn--fsqu00a.xn--55qx5d".to_owned()];
+        assert_eq!(
+            restored_recipients(&local, &group).unwrap(),
+            ["Lee@例子.公司"]
+        );
+        group.push("unavailable@example.org".into());
+        assert!(restored_recipients(&local, &group).is_none());
+    }
+
     #[test]
     fn a_direct_answer_needs_one_sender_the_original_and_no_automatic_or_ambiguous_headers() {
         let check = |headers: &str| {

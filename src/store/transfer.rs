@@ -116,6 +116,7 @@ pub(crate) enum TransferOutcome {
         states: RecordStateCounts,
         answered: u32,
         outside_sent: u32,
+        unverified_recipients: u32,
     },
     Exported {
         path: PathBuf,
@@ -771,6 +772,7 @@ impl Store {
                     ),
                     answered: expected.answered,
                     outside_sent: expected.outside_sent,
+                    unverified_recipients: expected.unverified_recipients,
                 };
                 if !expected.additions.is_empty() {
                     self.send(Command::ImportRecords { data, expected })

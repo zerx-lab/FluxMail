@@ -281,6 +281,7 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
             states,
             answered,
             outside_sent,
+            unverified_recipients,
             ..
         } => {
             let (kept, unmatched, expired) = (*kept, *unmatched, *expired);
@@ -316,6 +317,12 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
                         "data.records.state.outside_sent"
                     };
                     nsh_core::t!(key, count = count)
+                }));
+            }
+            if *unverified_recipients > 0 {
+                let count = *unverified_recipients;
+                lines.push(Rc::new(move || {
+                    super::records::unavailable_recipients(count)
                 }));
             }
             if unmatched > 0 {

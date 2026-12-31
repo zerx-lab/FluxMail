@@ -21,7 +21,7 @@ use crate::{Error, Storage};
 
 mod audience;
 pub(super) use audience::with_evidence;
-pub(super) use audience::{audience, confirmed, valid_required, visible as matches_audience};
+pub(super) use audience::{audience, confirmed, restored_recipients, valid_required};
 
 impl Engine {
     pub(super) fn reply_reminders(&self) -> Result<Vec<ReplyReminder>, Error> {

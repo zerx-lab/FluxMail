@@ -2803,6 +2803,8 @@
   "data.records.state.counts": "暂放 %{aside} 封 · 稍后处理 %{snoozed} 封 · 等待回复提醒 %{replies} 个",
   "data.records.state.answered": "已收到回复，跳过 %{count} 个等待回复提醒。",
   "data.records.state.answered_one": "已收到回复，跳过 1 个等待回复提醒。",
+  "data.records.state.unverified_one": "本机无法核实全部必回人，已跳过 1 个等待回复提醒。",
+  "data.records.state.unverified": "本机无法核实全部必回人，已跳过 %{count} 个等待回复提醒。",
   "data.records.state.outside_sent": "有 %{count} 封原信不在“已发送”中，未启用对应的等待回复提醒。",
   "data.records.state.outside_sent_one": "有 1 封原信不在“已发送”中，未启用对应的等待回复提醒。",
   "data.records.state.applied": "已恢复 %{count} 项邮件处理状态",

@@ -639,6 +639,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
         expired_reminders: 0,
         answered: 0,
         outside_sent: 0,
+        unverified_recipients: 0,
     };
     let mut changes = Vec::new();
     let Some(account) = account else {
@@ -714,18 +715,20 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
                     fired: false,
                 };
                 let answered = if state.required.is_empty() {
-                    reminders::replied(storage, &reminder, &mut own)?
+                    Some(reminders::replied(storage, &reminder, &mut own)?)
                 } else {
                     let review = reminders::audience(storage, found.message)?;
-                    if !reminders::matches_audience(&review, &state.required) {
-                        return Err(invalid());
-                    }
-                    reminders::confirmed(&review, &state.required)
+                    reminders::restored_recipients(&review, &state.required).map(|required| {
+                        state.required = required;
+                        reminders::confirmed(&review, &state.required)
+                    })
                 };
-                if answered {
-                    preview.answered += 1;
-                } else {
-                    state.reply_due = Some(due);
+                match answered {
+                    Some(true) => preview.answered += 1,
+                    Some(false) => state.reply_due = Some(due),
+                    // Alias and membership can differ between devices. Skip
+                    // only this reminder, including its entire private list.
+                    None => preview.unverified_recipients += 1,
                 }
             }
         }

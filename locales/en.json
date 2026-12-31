@@ -2656,6 +2656,8 @@
   "data.records.state.counts": "Set aside %{aside} · Snoozed %{snoozed} · Reply reminders %{replies}",
   "data.records.state.answered": "Replies received · %{count} reply reminders skipped.",
   "data.records.state.answered_one": "Replies received · 1 reply reminder skipped.",
+  "data.records.state.unverified_one": "Skipped 1 reply reminder because this device couldn’t verify all required recipients.",
+  "data.records.state.unverified": "Skipped %{count} reply reminders because this device couldn’t verify all required recipients.",
   "data.records.state.outside_sent": "Outside Sent · %{count} reply reminders skipped.",
   "data.records.state.outside_sent_one": "Outside Sent · 1 reply reminder skipped.",
   "data.records.state.applied": "Mail actions restored · %{count}",
