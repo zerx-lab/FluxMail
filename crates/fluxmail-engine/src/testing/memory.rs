@@ -726,14 +726,40 @@ impl StorageData {
             .retain(|(event, _, _), _| held.contains(event));
     }
 
-    fn relink_local_events(&mut self, id: MessageId, next: Option<MessageId>) {
+    fn unlink_local_events(&mut self, id: MessageId) {
         for event in &mut self.calendar_events {
             if event.message == Some(id)
                 && self.calendars.iter().any(|calendar| {
                     calendar.id == event.calendar && calendar.kind == CalendarKind::Local
                 })
             {
-                event.message = next;
+                event.message = None;
+            }
+        }
+    }
+
+    /// Points the events of local calendars and of the account's invitation
+    /// calendar, the series or one occurrence, at the copy that stays.
+    fn relink_events(&mut self, id: MessageId, holder: MessageId) {
+        let Some(account) = self
+            .location(holder)
+            .map(|(message, _)| message.summary.account)
+        else {
+            return;
+        };
+        for event in &mut self.calendar_events {
+            if !self.calendars.iter().any(|calendar| {
+                calendar.id == event.calendar
+                    && (calendar.kind == CalendarKind::Local || calendar.account == Some(account))
+            }) {
+                continue;
+            }
+            for link in std::iter::once(&mut event.message)
+                .chain(event.overrides.iter_mut().map(|change| &mut change.message))
+            {
+                if *link == Some(id) {
+                    *link = Some(holder);
+                }
             }
         }
     }
@@ -751,7 +777,7 @@ impl StorageData {
                 continue;
             };
             let old = self.messages.remove(at);
-            self.relink_local_events(id, None);
+            self.unlink_local_events(id);
             self.forget_usage(id);
             let marks = old.marks();
             let Some(name) = old.name().filter(|_| marks != Marks::default()) else {
@@ -896,7 +922,7 @@ impl StorageData {
             }
         }
         self.hand_over_files(id, holder);
-        self.relink_local_events(id, Some(holder));
+        self.relink_events(id, holder);
         let Some(source) = self.reminders.iter().find(|r| r.message == id).copied() else {
             return;
         };
@@ -3599,6 +3625,11 @@ impl Storage for MemoryStorage {
                     let folder = data.mailbox(copy.summary.mailbox)?;
                     let role = folder.mailbox.role;
                     let hidden = matches!(
+                    && !data
+                        .calendar_events
+                        .iter()
+                        .flat_map(|event| &event.overrides)
+                        .any(|change| change.message == Some(id))
                         role,
                         MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts
                     );

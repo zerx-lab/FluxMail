@@ -133,12 +133,7 @@ fn hand_over_local(
         vec![id.get().into(), holder.into()],
     )? > 0;
     crate::organizer::hand_over(db, id, MessageId::new(holder))?;
-    exec(
-        db,
-        "UPDATE calendar_events SET message_id = ?
-        WHERE message_id = ? AND calendar_id IN (SELECT id FROM calendars WHERE kind = 'local')",
-        vec![holder.into(), id.get().into()],
-    )?;
+    relink_events(db, id, holder)?;
     attachment_usage::hand_over(db, id.get(), holder)?;
     // Keep the earliest pending reply reminder. An already-fired one
     // must never supersede a reminder that is still waiting.
@@ -166,6 +161,36 @@ fn hand_over_local(
 }
 
 /// Remote clients can remove one label while the same server message is
+/// Points the events of local calendars and of the account's invitation
+/// calendar, the series or one occurrence, at the copy that stays.
+fn relink_events(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+    holder: i64,
+) -> Result<(), StorageError> {
+    exec(
+        db,
+        "UPDATE calendar_events SET
+             message_id = CASE WHEN message_id = ?1 THEN ?2 ELSE message_id END,
+             overrides = (
+                 SELECT json_group_array(json(CASE
+                     WHEN json_extract(o.value, '$.message') = ?1
+                     THEN json_set(o.value, '$.message', ?2) ELSE o.value END) ORDER BY o.key)
+                 FROM json_each(overrides) AS o)
+         WHERE (message_id = ?1 OR EXISTS (
+                 SELECT 1 FROM json_each(overrides) AS o
+                 WHERE json_extract(o.value, '$.message') = ?1))
+           AND calendar_id IN (
+                 SELECT id FROM calendars
+                 WHERE parking = 0 AND (kind = 'local' OR kind = 'invitations' AND account_id = (
+                     SELECT b.account_id FROM messages AS m
+                     JOIN mailboxes AS b ON b.id = m.mailbox_id
+                     WHERE m.id = ?2)))",
+        vec![id.get().into(), holder.into()],
+    )?;
+    Ok(())
+}
+
 /// still stored under others. A manual deletion never enters this path.
 pub(crate) fn remove_synced_copies(
     db: &DatabaseConnection,
@@ -178,7 +203,13 @@ pub(crate) fn remove_synced_copies(
     // Look up siblings only for messages carrying local work. The whole
     // batch, including later delete chunks, is excluded from the outset.
     let sql = format!(
-        "WITH gone(id) AS MATERIALIZED (SELECT value FROM json_each(?))
+        "WITH gone(id) AS MATERIALIZED (SELECT value FROM json_each(?)),
+         meetings(id) AS MATERIALIZED (
+             SELECT message_id FROM calendar_events WHERE message_id IS NOT NULL
+             UNION
+             SELECT json_extract(o.value, '$.message')
+             FROM calendar_events AS e, json_each(e.overrides) AS o
+             WHERE json_type(o.value, '$.message') = 'integer')
          SELECT m.id, (
              SELECT c.id FROM messages c
              JOIN mailboxes cb ON cb.id = c.mailbox_id
@@ -198,7 +229,7 @@ pub(crate) fn remove_synced_copies(
              OR EXISTS (SELECT 1 FROM unsubscribe_requests WHERE message_id = m.id)
              OR EXISTS (SELECT 1 FROM reply_reminders WHERE message_id = m.id)
              OR EXISTS (SELECT 1 FROM attachment_pins WHERE message_id = m.id)
-             OR EXISTS (SELECT 1 FROM calendar_events WHERE message_id = m.id))
+             OR m.id IN (SELECT id FROM meetings))
          ORDER BY m.id"
     );
     let gone: Vec<i64> = ids.iter().map(|id| id.get()).collect();

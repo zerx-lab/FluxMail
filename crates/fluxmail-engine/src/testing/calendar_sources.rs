@@ -166,6 +166,26 @@ fn calendar_sources_return_per_mailbox_folder_and_version_without_touching_follo
 }
 
 #[test]
+fn invitations_follow_the_copy_that_stays_when_their_mail_is_dropped() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let main = insert(&mut db, inbox, item(1, "master"));
+    // Only an occurrence names this one.
+    let separate = insert(&mut db, inbox, item(2, "update"));
+    let mut expected = series(&mut db, who, main, separate);
+    let main_copy = insert(&mut db, all, item(1, "master"));
+    let separate_copy = insert(&mut db, all, item(2, "update"));
+    db.remove_synced_copies(&[separate]).unwrap();
+    db.move_messages(&[main], all, false).unwrap();
+    expected.message = Some(main_copy);
+    expected.overrides[0].message = Some(main_copy);
+    expected.overrides[1].message = Some(separate_copy);
+    assert_eq!(db.calendar_event(expected.id).unwrap(), Some(expected));
+}
+
+#[test]
 fn calendar_sources_never_guess_from_headers_or_replace_a_newer_invitation() {
     let mut db = empty_storage();
     let who = account(&mut db);
