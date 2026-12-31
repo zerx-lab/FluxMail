@@ -961,6 +961,29 @@ impl StorageData {
         holder: MessageId,
         marked: &mut BTreeSet<MessageId>,
     ) -> bool {
+        // A taken UID alone can transfer marks, but cannot prove which
+        // message someone answered. Require the same actual server object.
+        if let Some((old, from)) = self.location(id)
+            && let Some((kept, to)) = self.location(holder)
+            && !from.local
+            && !to.local
+            && old.summary.flags.draft == kept.summary.flags.draft
+            && old
+                .remote_id
+                .as_ref()
+                .or(old.email_id.as_ref())
+                .is_some_and(|key| !key.is_empty())
+            && same_server_message(old, kept)
+        {
+            if let Some(sent) = self.sent_elsewhere.remove(&id) {
+                self.sent_elsewhere.entry(holder).or_default().extend(sent);
+            }
+            for row in &mut self.outbox {
+                if row.entry.reply_source() == Some(fluxmail_proto::ReplySource::Original(id)) {
+                    row.entry.reply_of = Some(holder);
+                }
+            }
+        }
         let marks = self.location(id).map(|(message, _)| message.marks());
         if let Some(marks) = marks
             && self.add_marks(holder, marks)
@@ -3722,6 +3745,8 @@ impl Storage for MemoryStorage {
                         .flat_map(|event| &event.overrides)
                         .any(|change| change.message == Some(id))
                     && source.unsubscribe_requested_at.is_none()
+                    && !data.sent_elsewhere.contains_key(&id)
+                    && !data.outbox.iter().any(|row| row.entry.reply_of == Some(id))
                     && !data.reminders.iter().any(|r| r.message == id))
             {
                 continue;
