@@ -116,6 +116,15 @@ pub(in crate::engine) fn inspect(
     storage: &dyn Storage,
     sent: &MessageSummary,
 ) -> Result<ReplyAudience, Error> {
+    with_evidence(storage, sent, None)
+}
+
+pub(in crate::engine) fn with_evidence(
+    storage: &dyn Storage,
+    sent: &MessageSummary,
+    mut evidence: Option<&mut Vec<fluxmail_proto::ReviewMail>>,
+) -> Result<ReplyAudience, Error> {
+    use sha2::{Digest, Sha256};
     let mut data = ReplyAudience {
         message: sent.id,
         account: sent.account,
@@ -203,15 +212,31 @@ pub(in crate::engine) fn inspect(
         }) {
             continue;
         }
-        let linked = if let Some(id) = &original {
-            storage
-                .message_body(mail.id)?
-                .is_some_and(|raw| direct(&raw, &from, id))
-        } else {
-            false
-        };
-        if linked {
+        if let Some(id) = &original
+            && let Some(raw) = storage.message_body(mail.id)?
+            && direct(&raw, &from, id)
+        {
             person.evidence = ReplyEvidence::Answered(mail.id);
+            if let Some(items) = evidence.as_deref_mut()
+                && let Some(rfc_id) = storage
+                    .message_links(mail.id)?
+                    .and_then(|links| links.message_id)
+                && !rfc_id.is_empty()
+                && rfc_id.len() <= 998
+                && !rfc_id.chars().any(char::is_control)
+            {
+                items.push(fluxmail_proto::ReviewMail {
+                    message: mail.id,
+                    mailbox: mail.mailbox,
+                    sender: person.address.clone(),
+                    subject: mail.subject.clone(),
+                    key: fluxmail_proto::ReviewKey {
+                        rfc_id,
+                        date: mail.date,
+                        digest: Sha256::digest(&raw).into(),
+                    },
+                });
+            }
         } else if !matches!(person.evidence, ReplyEvidence::Answered(_)) {
             person.evidence = ReplyEvidence::Check(mail.id);
         }

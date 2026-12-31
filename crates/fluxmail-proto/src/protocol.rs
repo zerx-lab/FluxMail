@@ -162,6 +162,8 @@ pub enum Query {
         text: String,
     },
     MessageRecord(MessageId),
+    /// Review versions and locally available evidence for the sent request.
+    ReviewRegister(MessageId),
     RecordArchive(AccountId),
     /// Independently importable JSON documents of at most 240 KiB each.
     /// Keeps all folders of a message together under the usual account limit.
@@ -1043,6 +1045,7 @@ pub enum Response {
     Organizer(crate::OrganizerPage),
     TaskLabels(Vec<String>),
     MessageRecord(crate::MessageRecord),
+    ReviewRegister(crate::ReviewRegister),
     RecordArchive(crate::RecordArchive),
     RecordArchiveParts(Vec<crate::RecordArchive>),
     RecordImportPreview(crate::RecordImport),
@@ -1313,6 +1316,11 @@ pub enum Command {
     Snooze {
         messages: Vec<MessageId>,
         until: Option<i64>,
+    },
+    /// Add a version or explicitly record an individual decision.
+    SaveMailReview {
+        expected: Box<crate::ReviewRegister>,
+        change: crate::ReviewEdit,
     },
     /// Keep private notes, task state and receipt details on this device.
     /// Reject stale edits instead of overwriting a change from another window.

@@ -74,6 +74,9 @@ struct Entry {
     /// Require a reader that preserves action items, including other copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     task_steps: bool,
+    /// Refuse a downgrade that silently drops deadlines, activity or reviews.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_details: bool,
     record: MessageRecord,
     /// Old readers reject unknown entry fields rather than silently
     /// dropping actions. A notes-only archive keeps its original format.
@@ -324,6 +327,19 @@ impl Engine {
                     .iter()
                     .chain(&source.record.other_tasks)
                     .any(|task| !task.steps.is_empty()),
+                task_details: source
+                    .record
+                    .task
+                    .iter()
+                    .chain(&source.record.other_tasks)
+                    .any(|task| {
+                        !task.reviews.is_empty()
+                            || !task.activity.is_empty()
+                            || task
+                                .steps
+                                .iter()
+                                .any(|action| action.due.is_some() || action.remind_at.is_some())
+                    }),
                 record: source.record,
                 state: source.state,
             });

@@ -2,6 +2,7 @@
 //! are ordered under the same storage guard as message removal and moves.
 
 mod archive;
+mod review;
 
 use fluxmail_proto::{
     AccountId, Event, MailTask, MailboxRole, MessageId, MessageRecord, OrganizerItem,
@@ -197,16 +198,32 @@ impl Engine {
         let now = self.shared.clock.now();
         let mut proposed = record.clone();
         if let Some(task) = proposed.task.as_mut() {
-            let promoting = current.task.as_ref().is_some_and(|active| {
+            // The editor may have cleared expired alarms or edited other
+            // fields on the adopted copy. Its own history is the baseline.
+            let promoted = current.task.as_ref().and_then(|active| {
                 current
                     .other_tasks
                     .iter()
                     .zip(&proposed.other_tasks)
-                    .any(|(saved, old)| {
-                        old == active && saved.activity == task.activity && *saved == *task
+                    .find_map(|(saved, old)| {
+                        (old == active
+                            && saved != old
+                            && saved.activity == task.activity
+                            && saved.reviews == task.reviews)
+                            .then_some(saved)
                     })
             });
-            if !promoting {
+            if let Some(saved) = promoted {
+                task.track_completion(Some(saved), now);
+            } else {
+                if task.reviews.as_slice()
+                    != current
+                        .task
+                        .as_ref()
+                        .map_or(&[][..], |previous| previous.reviews.as_slice())
+                {
+                    return Err(Error::RecordChanged);
+                }
                 task.track_completion(current.task.as_ref(), now);
             }
         }
@@ -349,6 +366,7 @@ fn validate(record: &MessageRecord) -> Result<(), Error> {
         ));
     }
     for task in record.task.iter().chain(&record.other_tasks) {
+        review::validate_versions(&task.reviews)?;
         if task.activity.len() > MailTask::MAX_ACTIVITY
             || task
                 .activity

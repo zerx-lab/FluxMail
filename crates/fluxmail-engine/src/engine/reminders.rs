@@ -20,6 +20,7 @@ use crate::shared::{Ctx, Locked, Shared};
 use crate::{Error, Storage};
 
 mod audience;
+pub(super) use audience::with_evidence;
 pub(super) use audience::{audience, confirmed, valid_required, visible as matches_audience};
 
 impl Engine {

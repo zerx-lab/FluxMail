@@ -58,6 +58,7 @@ mod organizer;
 mod protocol;
 mod reminder;
 mod retention;
+mod review;
 mod rules;
 mod screening;
 mod search;
@@ -157,6 +158,9 @@ pub use organizer::{
 pub use protocol::{Command, Event, Query, Response};
 pub use reminder::{ReplyAudience, ReplyEvidence, ReplyRecipient, ReplyReminder};
 pub use retention::{RetentionAction, RetentionPolicy};
+pub use review::{
+    ReviewDecision, ReviewEdit, ReviewKey, ReviewMail, ReviewPerson, ReviewRegister, ReviewVersion,
+};
 pub use rules::{
     MatchKind, Rule, RuleAction, RuleCondition, RuleHost, RuleSet, TextMatch, Vacation,
 };

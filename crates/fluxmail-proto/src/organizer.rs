@@ -184,6 +184,9 @@ pub struct MailTask {
     /// In write order. Only the engine stamps transitions on ordinary edits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activity: Vec<TaskActivity>,
+    /// Local decisions are edited only through the version review command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<crate::ReviewVersion>,
 }
 
 impl MailTask {

@@ -576,6 +576,7 @@ impl Engine {
                 .task_labels(account, field, &text)
                 .map(Response::TaskLabels),
             Query::MessageRecord(id) => self.message_record(id).map(Response::MessageRecord),
+            Query::ReviewRegister(id) => self.review_register(id).map(Response::ReviewRegister),
             Query::RecordArchive(account) => {
                 self.record_archive(account).map(Response::RecordArchive)
             }
@@ -818,6 +819,9 @@ impl Engine {
             } => self.set_quota(account, root, limits),
             Command::SetJunkFilter { account, enabled } => self.set_junk_filter(account, enabled),
             Command::Snooze { messages, until } => self.snooze(messages, until),
+            Command::SaveMailReview { expected, change } => {
+                self.save_mail_review(&expected, change)
+            }
             Command::SetMessageRecord {
                 message,
                 expected,

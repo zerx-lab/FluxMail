@@ -281,6 +281,7 @@ fn record_parts_include_repeated_headers_in_the_combined_transfer_limit() {
             require_folder: false,
             task_labels: template.task_labels,
             task_steps: template.task_steps,
+            task_details: template.task_details,
         });
     }
     // The original file fits comfortably even though the sum of the parts
