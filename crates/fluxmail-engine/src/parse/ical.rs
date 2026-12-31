@@ -42,7 +42,7 @@ const MAX_EXCEPTIONS: usize = 1000;
 
 /// How many repeating observances of a `VTIMEZONE` count, the latest to
 /// start first. A zone's whole history has about ten.
-const MAX_RULES: usize = 16;
+pub(crate) const MAX_RULES: usize = 16;
 
 /// For how many years, over all its zones, the onsets of a calendar's rules
 /// are worked out. An event names times of a few; a thousand `EXDATE`s, each

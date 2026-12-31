@@ -3,6 +3,7 @@ use fluxmail_proto::MessageId;
 use super::*;
 use crate::calendar::days_from_civil;
 use crate::parse;
+use fluxmail_proto::{CalendarEvent, CalendarEventId, CalendarId};
 
 /// Seconds since the epoch of a UTC time.
 fn utc(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> i64 {
@@ -874,4 +875,137 @@ fn a_line_of_empty_exdates_takes_linear_time() {
     );
     let exdates = read_text(&raw).unwrap().exdates;
     assert_eq!(exdates, [instant(utc(2026, 1, 2, 9, 0), EventZone::Utc)]);
+}
+
+/// The file written for an hour-long event at each of `walls` in `name`.
+fn exported_at(name: &str, walls: &[i64]) -> String {
+    let events: Vec<CalendarEvent> = walls
+        .iter()
+        .map(|&seconds| {
+            let at = |seconds| instant(seconds, EventZone::Named(name.to_owned()));
+            CalendarEvent {
+                id: CalendarEventId::new(1),
+                calendar: CalendarId::new(1),
+                uid: format!("{seconds}@example.org"),
+                summary: "Meeting".to_owned(),
+                description: None,
+                location: None,
+                start: at(seconds),
+                end: at(seconds + 3600),
+                recurrence: None,
+                exdates: Vec::new(),
+                overrides: Vec::new(),
+                status: EventStatus::Confirmed,
+                organizer: None,
+                attendees: Vec::new(),
+                reminders: Vec::new(),
+                message: None,
+                created: 0,
+                updated: 0,
+            }
+        })
+        .collect();
+    String::from_utf8(crate::invites::write_file("", &events).unwrap()).unwrap()
+}
+
+/// The `STANDARD` and `DAYLIGHT` parts of `file`, each with its start and rule.
+fn observances(file: &str) -> Vec<(String, String, Option<String>)> {
+    let roots = components(file.as_bytes()).unwrap();
+    let zone = roots[0].children("VTIMEZONE").next().unwrap();
+    zone.children
+        .iter()
+        .map(|part| {
+            (
+                part.name.clone(),
+                part.line("DTSTART").unwrap().value.clone(),
+                part.line("RRULE").map(|line| line.value.clone()),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_written_zone_keeps_the_time_the_zone_keeps() {
+    for (name, first, last) in [
+        ("America/New_York", 1996, 2030),
+        ("America/Mexico_City", 2021, 2026),
+        ("America/Havana", 1970, 2030),
+        ("America/Santiago", 2005, 2030),
+        ("Europe/Berlin", 2026, 2026),
+        ("Europe/Dublin", 1965, 2030),
+        ("Africa/Casablanca", 2015, 2030),
+        ("Asia/Gaza", 2000, 2030),
+        ("Asia/Jerusalem", 2003, 2030),
+        ("Asia/Shanghai", 1988, 2026),
+        ("Australia/Lord_Howe", 1980, 2030),
+        ("Pacific/Apia", 2009, 2022),
+    ] {
+        let (first, last) = (utc(first, 1, 15, 12, 0), utc(last, 12, 15, 12, 0));
+        let file = exported_at(name, &[first, last]);
+        let roots = components(file.as_bytes()).unwrap();
+        let zones = Zones::of(&roots[0]);
+        let written = zones.defined.first().unwrap();
+        let zone = TimeZone::get(name).unwrap();
+        let years = Cell::new(usize::MAX);
+        let mut at = first;
+        while at <= last {
+            let stamp = Timestamp::from_second(at).unwrap();
+            let wall = zone.to_offset(stamp).to_datetime(stamp);
+            if !zone.to_ambiguous_timestamp(wall).is_ambiguous() {
+                let offset = i64::from(zone.to_offset(stamp).seconds());
+                assert_eq!(
+                    written.offset_at(at + offset, &years),
+                    Some(offset),
+                    "{name} at {wall}"
+                );
+            }
+            // Every time of day, and close to every change.
+            at += 3 * 3600 + 601;
+        }
+    }
+}
+
+/// Outlook reads the yearly rule of the `STANDARD` part that starts last.
+#[test]
+fn a_written_zone_names_its_yearly_rules() {
+    // One meeting in summer still has both halves of the year.
+    let berlin = observances(&exported_at("Europe/Berlin", &[utc(2026, 7, 1, 9, 0)]));
+    for (kind, month) in [("STANDARD", 10), ("DAYLIGHT", 3)] {
+        let rule = format!("FREQ=YEARLY;BYMONTH={month};BYDAY=-1SU");
+        assert!(
+            berlin
+                .iter()
+                .any(|part| part.0 == kind && part.2.as_ref() == Some(&rule)),
+            "{berlin:?}"
+        );
+    }
+    let latest = |parts: &[(String, String, Option<String>)]| {
+        parts
+            .iter()
+            .filter(|part| part.0 == "STANDARD")
+            .max_by(|a, b| a.1.cmp(&b.1))
+            .cloned()
+            .unwrap()
+    };
+    let new_york = observances(&exported_at(
+        "America/New_York",
+        &[utc(2006, 6, 1, 9, 0), utc(2026, 6, 1, 9, 0)],
+    ));
+    assert_eq!(
+        latest(&new_york).2.as_deref(),
+        Some("FREQ=YEARLY;BYMONTH=11;BYDAY=1SU")
+    );
+    // Rules that ended say when; what holds since starts last.
+    let mexico = observances(&exported_at(
+        "America/Mexico_City",
+        &[utc(2021, 6, 1, 9, 0), utc(2026, 6, 1, 9, 0)],
+    ));
+    assert!(
+        mexico
+            .iter()
+            .filter_map(|part| part.2.as_ref())
+            .all(|rule| rule.contains(";UNTIL=2022"))
+    );
+    assert_eq!(latest(&mexico).1, "20221030T020000");
+    assert_eq!(latest(&mexico).2, None);
 }

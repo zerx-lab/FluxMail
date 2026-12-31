@@ -2,13 +2,15 @@
 //! time zone so weekly events stay at the same wall time across DST.
 
 use super::{PRODID, escape, fold, person_line, property, text_line, time_line, time_value};
+use crate::parse::ical::MAX_RULES;
 use fluxmail_proto::{
     CalendarEvent, EventOverride, EventReminder, EventStatus, EventTime, EventZone,
     MAX_CALENDAR_BYTES,
 };
 use jiff::{
     Timestamp,
-    tz::{Offset, TimeZone},
+    civil::{DateTime, Weekday},
+    tz::{Offset, TimeZone, TimeZoneTransition},
 };
 use std::collections::BTreeMap;
 
@@ -24,15 +26,6 @@ fn cover(spans: &mut Spans, zone: &str, at: i64) {
     span.1 = span.1.max(at);
 }
 
-/// `at` on the clock `offset` from UTC, as a floating time is written.
-fn wall_value(at: i64, offset: Offset) -> Option<String> {
-    time_value(&EventTime {
-        seconds: at.checked_add(i64::from(offset.seconds()))?,
-        all_day: false,
-        zone: EventZone::Floating,
-    })
-}
-
 fn offset_value(offset: Offset) -> String {
     let sign = if offset.seconds() < 0 { '-' } else { '+' };
     let seconds = offset.seconds().unsigned_abs();
@@ -43,58 +36,205 @@ fn offset_value(offset: Offset) -> String {
     }
 }
 
-/// Defines the zone `name` (RFC 5545 section 3.6.5) by each change of its
-/// offset that the times from `first` to `last` are read with.
+/// How many years of changes past the last time written are looked at to
+/// tell which rule of a zone still holds.
+const YEARS_AHEAD: i64 = 8;
+const YEAR_SECONDS: i64 = 366 * 86_400;
+
+/// Changes of a zone's offset that are alike: in successive years, one yearly
+/// rule names them all.
+struct Run {
+    summer: bool,
+    from: Offset,
+    to: Offset,
+    /// The first and last change, on the clock before it.
+    first: DateTime,
+    last: DateTime,
+    /// The weekday of its month every one of them is, counted from the start
+    /// of the month, and whether each is the last such weekday.
+    nth: Option<i8>,
+    final_week: bool,
+    changes: usize,
+    last_at: Timestamp,
+}
+
+impl Run {
+    fn new(change: &TimeZoneTransition<'_>, from: Offset) -> Self {
+        let at = change.timestamp();
+        let wall = from.to_datetime(at);
+        Self {
+            summer: change.dst().is_dst(),
+            from,
+            to: change.offset(),
+            first: wall,
+            last: wall,
+            nth: Some((wall.day() - 1) / 7 + 1),
+            final_week: wall.day() + 7 > wall.days_in_month(),
+            changes: 1,
+            last_at: at,
+        }
+    }
+
+    /// Takes `next` in, when the same rule names it a year after the last.
+    fn take(&mut self, next: &Self) -> bool {
+        let alike = (self.summer, self.from, self.to) == (next.summer, next.from, next.to)
+            && (self.last.month(), self.last.weekday(), self.last.time())
+                == (next.first.month(), next.first.weekday(), next.first.time())
+            && i32::from(self.last.year()) + 1 == i32::from(next.first.year());
+        let nth = self.nth.filter(|nth| Some(*nth) == next.nth);
+        let final_week = self.final_week && next.final_week;
+        if !alike || (nth.is_none() && !final_week) {
+            return false;
+        }
+        (self.nth, self.final_week) = (nth, final_week);
+        (self.last, self.last_at) = (next.last, next.last_at);
+        self.changes += 1;
+        true
+    }
+
+    /// The yearly rule, ending where the changes did when not `open`.
+    fn rule(&self, open: bool) -> Option<String> {
+        let ordinal = if self.final_week { -1 } else { self.nth? };
+        let day = match self.first.weekday() {
+            Weekday::Monday => "MO",
+            Weekday::Tuesday => "TU",
+            Weekday::Wednesday => "WE",
+            Weekday::Thursday => "TH",
+            Weekday::Friday => "FR",
+            Weekday::Saturday => "SA",
+            Weekday::Sunday => "SU",
+        };
+        let month = self.first.month();
+        let mut rule = format!("FREQ=YEARLY;BYMONTH={month};BYDAY={ordinal}{day}");
+        if !open {
+            let until = time_value(&EventTime {
+                seconds: self.last_at.as_second(),
+                all_day: false,
+                zone: EventZone::Utc,
+            })?;
+            rule.push_str(";UNTIL=");
+            rule.push_str(&until);
+        }
+        Some(rule)
+    }
+}
+
+fn observance(
+    out: &mut String,
+    (summer, from, to): (bool, Offset, Offset),
+    onsets: &[String],
+    rule: Option<&str>,
+) -> Option<()> {
+    let kind = if summer { "DAYLIGHT" } else { "STANDARD" };
+    let (start, others) = onsets.split_first()?;
+    fold(&format!("BEGIN:{kind}"), out);
+    property(out, "DTSTART", &[], start);
+    property(out, "TZOFFSETFROM", &[], &offset_value(from));
+    property(out, "TZOFFSETTO", &[], &offset_value(to));
+    if let Some(rule) = rule {
+        property(out, "RRULE", &[], rule);
+    }
+    if !others.is_empty() {
+        property(out, "RDATE", &[], &others.join(","));
+    }
+    fold(&format!("END:{kind}"), out);
+    Some(())
+}
+
+/// Defines the zone `name` (RFC 5545 section 3.6.5) for the times from
+/// `first` to `last`. Changes a yearly rule names are written as one, ended
+/// where they ended, as Outlook reads only rules; the others by their dates.
 fn definition(out: &mut String, name: &str, (first, last): (i64, i64)) -> Option<()> {
     let zone = TimeZone::get(name).ok()?;
-    let first = Timestamp::from_second(first).ok()?;
-    let last = Timestamp::from_second(last).unwrap_or(Timestamp::MAX);
-    // Onsets by whether it is summer time and the offsets before and after.
-    let mut observances = BTreeMap::<(bool, i32, i32), Vec<String>>::new();
-    let after = match zone.preceding(first).next() {
-        Some(change) => change.timestamp().as_second() - 1,
+    let clamped = |seconds| {
+        let bound = if seconds < 0 {
+            Timestamp::MIN
+        } else {
+            Timestamp::MAX
+        };
+        Timestamp::from_second(seconds).unwrap_or(bound)
+    };
+    // A year back, so that both halves of a zone's year are written.
+    let anchor = clamped(first.saturating_sub(YEAR_SECONDS));
+    let end = clamped(last.saturating_add(YEARS_AHEAD * YEAR_SECONDS));
+    let offset_before = |at: Timestamp| {
+        let before = Timestamp::from_second(at.as_second() - 1).ok()?;
+        Some(zone.to_offset(before))
+    };
+    let held = zone.preceding(anchor).find(|change| {
+        offset_before(change.timestamp()).is_some_and(|from| from != change.offset())
+    });
+    // Onsets no rule names, by summer time and the offsets before and after.
+    let mut dated = BTreeMap::<(bool, i32, i32), (Offset, Offset, Vec<String>)>::new();
+    let since = match held {
+        Some(change) => Timestamp::from_second(change.timestamp().as_second() - 1).ok()?,
         // Nothing changed before the first time: say what held until it.
         None => {
-            let at = first.as_second().checked_sub(86_400)?;
-            let offset = zone.to_offset(Timestamp::from_second(at).ok()?);
-            observances
-                .entry((false, offset.seconds(), offset.seconds()))
-                .or_default()
-                .push(wall_value(at, offset)?);
+            let at = clamped(anchor.as_second() - 86_400);
+            let offset = zone.to_offset(at);
+            let wall = offset.to_datetime(at).strftime("%Y%m%dT%H%M%S").to_string();
+            dated.insert(
+                (false, offset.seconds(), offset.seconds()),
+                (offset, offset, vec![wall]),
+            );
             at
         }
     };
-    let after = Timestamp::from_second(after).ok()?;
+    let mut runs: Vec<(Run, Vec<String>)> = Vec::new();
     for change in zone
-        .following(after)
-        .take_while(|change| change.timestamp() <= last)
+        .following(since)
+        .take_while(|change| change.timestamp() <= end)
     {
-        let at = change.timestamp().as_second();
-        let from = zone.to_offset(Timestamp::from_second(at - 1).ok()?);
-        observances
-            .entry((
-                change.dst().is_dst(),
-                from.seconds(),
-                change.offset().seconds(),
-            ))
-            .or_default()
-            .push(wall_value(at, from)?);
+        let from = offset_before(change.timestamp())?;
+        if from == change.offset() {
+            continue;
+        }
+        let next = Run::new(&change, from);
+        let wall = next.first.strftime("%Y%m%dT%H%M%S").to_string();
+        let taken = runs
+            .iter_mut()
+            .rev()
+            .find_map(|(run, onsets)| run.take(&next).then_some(onsets));
+        if let Some(onsets) = taken {
+            onsets.push(wall);
+        } else {
+            runs.push((next, vec![wall]));
+        }
     }
+    let final_change = runs.iter().map(|(run, _)| run.last_at).max();
+    let open_year = end.to_zoned_datetime(TimeZone::UTC).year() - 1;
+    // The newest rules are written as such: FluxMail reads no more.
+    runs.sort_by_key(|(run, _)| std::cmp::Reverse(run.first));
+    let mut rules = 0;
     fold("BEGIN:VTIMEZONE", out);
     property(out, "TZID", &[], name);
-    for ((summer, from, to), onsets) in observances {
-        let kind = if summer { "DAYLIGHT" } else { "STANDARD" };
-        fold(&format!("BEGIN:{kind}"), out);
-        let (start, others) = onsets.split_first()?;
-        property(out, "DTSTART", &[], start);
-        let from = offset_value(Offset::from_seconds(from).ok()?);
-        property(out, "TZOFFSETFROM", &[], &from);
-        let to = offset_value(Offset::from_seconds(to).ok()?);
-        property(out, "TZOFFSETTO", &[], &to);
-        if !others.is_empty() {
-            property(out, "RDATE", &[], &others.join(","));
+    for (run, mut onsets) in runs {
+        let open = run.last.year() >= open_year;
+        // Once changes are over, the last one stands alone, so that what
+        // holds since has the latest start.
+        let over = !open && !run.summer && final_change == Some(run.last_at);
+        let alone = if over { onsets.pop() } else { None };
+        let kind = (run.summer, run.from, run.to);
+        let key = (run.summer, run.from.seconds(), run.to.seconds());
+        let mut by_date = |onsets: Vec<String>| {
+            let entry = dated
+                .entry(key)
+                .or_insert_with(|| (run.from, run.to, Vec::new()));
+            entry.2.extend(onsets);
+        };
+        if let Some(alone) = alone {
+            by_date(vec![alone]);
         }
-        fold(&format!("END:{kind}"), out);
+        if run.changes > 1 && rules < MAX_RULES {
+            rules += 1;
+            observance(out, kind, &onsets, run.rule(open).as_deref())?;
+        } else {
+            by_date(onsets);
+        }
+    }
+    for ((summer, ..), (from, to, mut onsets)) in dated {
+        onsets.sort_unstable();
+        observance(out, (summer, from, to), &onsets, None)?;
     }
     fold("END:VTIMEZONE", out);
     Some(())
