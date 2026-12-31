@@ -6903,6 +6903,43 @@ fn a_new_overlap_keeps_every_option_until_the_user_releases_them() {
 }
 
 #[test]
+fn london_can_offer_an_overnight_hour_to_shanghai_with_both_dates_in_the_draft() {
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "Europe/London"), false);
+    press_option(&mut app, "role:button[Duration: 30 min]");
+    app.press("role:menuitemradio[60 min]").unwrap();
+    app.wait_for_gone("role:menuitemradio[60 min]", TIMEOUT)
+        .unwrap();
+    press_option(&mut app, "role:switch[Compare working hours]");
+    app.clear("label:Your hours").unwrap();
+    app.type_text("label:Your hours", "00:00-02:00,22:00-24:00")
+        .unwrap();
+    app.clear("label:Their hours").unwrap();
+    app.type_text("label:Their hours", "07:30-08:30").unwrap();
+    let first = "role:button[/^Use Europe.London.*Tuesday, Jan 1, 2030, 11:30 PM.*Wednesday, Jan 2, 2030, 12:30 AM.*Asia.Shanghai.*7:30 AM.*8:30 AM/]";
+    press_option(&mut app, first);
+    app.wait_for_gone(first, TIMEOUT).unwrap();
+    press_option(
+        &mut app,
+        "role:button[/^Use Europe.London.*Wednesday, Jan 2, 2030, 11:30 PM.*Thursday, Jan 3, 2030, 12:30 AM/]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    let text = save_times(app, dir.path(), false, "ada@example.org");
+    assert_eq!(text.matches("Europe/London").count(), 2, "{text}");
+    assert_eq!(text.matches("Asia/Shanghai").count(), 2, "{text}");
+    // Unfold the draft's format=flowed soft breaks within each date.
+    let text = text.replace(" \r\n", " ");
+    assert!(
+        text.contains(
+            "Tuesday, Jan 1, 2030, 11:30 PM – Wednesday, Jan 2, 2030, 12:30 AM (UTC+00:00)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Wednesday, Jan 2, 2030, 7:30 AM (UTC+08:00) – Wednesday, Jan 2, 2030, 8:30 AM (UTC+08:00)"), "{text}");
+}
+
+#[test]
 fn two_offices_on_a_phone_share_both_local_times_but_no_calendar_details() {
     let dir = tempdir().unwrap();
     offer_calendar(dir.path(), false);
