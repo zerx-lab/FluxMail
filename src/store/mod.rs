@@ -61,6 +61,7 @@ mod rules;
 mod workflows;
 pub(crate) use workflows::{Workflow, WorkflowEnd};
 mod saved_searches;
+pub(crate) mod search_groups;
 pub(crate) mod security;
 #[cfg(test)]
 pub(crate) mod security_tests;
@@ -297,6 +298,7 @@ pub(crate) struct Store {
     check_in_drafts: Stored<calendar::CheckInDrafts>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     attachment_filters: Signal<attachment_filters::Book>,
+    search_groups: Signal<search_groups::Book>,
     task_views: Signal<task_views::Book>,
     organization_domains: Signal<organization::Book>,
     /// Whether the last save of `contact_prefs` failed.
@@ -400,6 +402,7 @@ impl Store {
             check_in_drafts: stored(calendar::CheckInDrafts::default()),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             attachment_filters: signal(attachment_filters::Book::load()),
+            search_groups: signal(search_groups::Book::load()),
             task_views: signal(task_views::Book::load()),
             organization_domains: signal(organization::Book::load()),
             contact_prefs_unsaved: stored(false),
