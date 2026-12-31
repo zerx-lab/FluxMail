@@ -209,6 +209,15 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Takes away, or gives back, the right to read `path`: an import stops there.
+#[cfg(unix)]
+fn set_readable(path: &Path, readable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = if readable { 0o600 } else { 0o000 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, text).unwrap();
@@ -1001,6 +1010,7 @@ fn a_pop3_account_restores_the_inbox_separately_from_its_namesake_and_keeps_down
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pop3_maildir_retry_keeps_its_inbox_after_a_selection_change_and_cancellation() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
@@ -1016,7 +1026,8 @@ fn a_pop3_maildir_retry_keeps_its_inbox_after_a_selection_change_and_cancellatio
     fs::create_dir(&new).unwrap();
     fs::create_dir_all(&nested).unwrap();
     write(&new, "one", "Subject: No ID\n\nOriginal.\n");
-    let bad = write(&nested, "two", "interrupted");
+    let bad = write(&nested, "two", "Subject: Recovered\n\nDone.\n");
+    set_readable(&bad, false);
     let mut app = open(dir.path());
     app.answer_dialogs_myself();
     app.on_open_dialog(vec![files.path().to_owned()]).unwrap();
@@ -1030,7 +1041,7 @@ fn a_pop3_maildir_retry_keeps_its_inbox_after_a_selection_change_and_cancellatio
         "{notice}"
     );
     let saved = imported_folder(dir.path(), owner, "Imported inbox").unwrap();
-    fs::write(bad, "Subject: Recovered\n\nDone.\n").unwrap();
+    set_readable(&bad, true);
     choose_folder(&mut app, "Inbox");
     assert!(!app.screen().enabled(IMPORT_FILES).unwrap());
     assert!(!app.screen().enabled(IMPORT_MAILDIR).unwrap());
@@ -1315,8 +1326,6 @@ fn files_that_all_fail_are_all_named_under_a_failed_title() {
 #[cfg(unix)]
 #[test]
 fn an_import_that_fails_midway_says_what_stayed_and_a_retry_adds_the_rest() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (dir, maildir) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());
     for part in ["cur", "new", "tmp"] {
@@ -1330,8 +1339,7 @@ fn an_import_that_fails_midway_says_what_stayed_and_a_retry_adds_the_rest() {
             &format!("Subject: Old {index:02}\nMessage-ID: <{index}@old>\n\nText.\n"),
         );
     }
-    let mode = |mode| fs::set_permissions(&last, fs::Permissions::from_mode(mode)).unwrap();
-    mode(0o000);
+    set_readable(&last, false);
 
     let mut app = open(dir.path());
     choose_folder(&mut app, "Trash");
@@ -1341,7 +1349,7 @@ fn an_import_that_fails_midway_says_what_stayed_and_a_retry_adds_the_rest() {
     announced(&app, "Messages imported: 20. The rest failed");
     assert_eq!(subjects(dir.path(), folders.trash).len(), 20);
 
-    mode(0o600);
+    set_readable(&last, true);
     app.press(IMPORT_MAILDIR).unwrap();
     wait_for(&mut app, "Import finished. Messages: 5");
     wait_for(
@@ -1354,6 +1362,7 @@ fn an_import_that_fails_midway_says_what_stayed_and_a_retry_adds_the_rest() {
     assert_eq!(subjects(dir.path(), folders.trash).len(), 25);
 }
 
+#[cfg(unix)]
 #[test]
 fn retry_after_another_failure_keeps_no_id_copies_without_adding_them_again() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
@@ -1361,10 +1370,11 @@ fn retry_after_another_failure_keeps_no_id_copies_without_adding_them_again() {
     let new = files.path().join("new");
     fs::create_dir(&new).unwrap();
     let same = "Subject: Repeated\n\nSame original.\n";
-    for index in 0..20 {
+    for index in 0..=20 {
         write(&new, &format!("{index:02}"), same);
     }
-    write(&new, "20", "Interrupted");
+    let (first, last) = (new.join("00"), new.join("20"));
+    set_readable(&last, false);
     let mut app = open(dir.path());
     choose_folder(&mut app, "Trash");
     app.on_open_dialog(vec![files.path().to_owned()]).unwrap();
@@ -1374,11 +1384,11 @@ fn retry_after_another_failure_keeps_no_id_copies_without_adding_them_again() {
     assert!(announced(&app, partial).contains("without a Message-ID"));
     assert_eq!(subjects(dir.path(), folders.trash).len(), 20);
 
-    write(&new, "00", "Interrupted sooner");
+    set_readable(&first, false);
     app.press(RETRY_MAILDIR).unwrap();
     wait_for(&mut app, "Couldn’t import mail");
-    write(&new, "00", same);
-    write(&new, "20", same);
+    set_readable(&first, true);
+    set_readable(&last, true);
     app.press(RETRY_MAILDIR).unwrap();
     wait_for(&mut app, "Import finished. Messages: 1");
     wait_for(
