@@ -3027,6 +3027,10 @@
   "data.views.task": "待办视图 · %{name}",
   "data.views.filter": "附件筛选 · %{name}",
   "data.views.inspect": "查看筛选条件",
+  "data.views.kept_local": "此视图会保留在本机。",
+  "data.views.unsupported_name": "视图名称不符合迁移要求。",
+  "data.views.unsupported_filter": "筛选条件不符合迁移要求。",
+  "data.views.repeated_name": "有多个同名视图，无法迁移。"
   "data.views.same": "已保存 · 条件相同",
   "data.views.conflict": "同名视图 · 替换前请核对",
   "data.views.new": "本机尚无此视图",

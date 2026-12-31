@@ -26,6 +26,9 @@ pub(super) fn title(view: &View) -> String {
 }
 
 pub(super) fn status(choice: &Choice, importing: bool) -> String {
+    if let Some(problem) = choice.problem {
+        return t!(problem);
+    }
     t!(if !importing {
         "data.views.inspect"
     } else if choice.unchanged() {
