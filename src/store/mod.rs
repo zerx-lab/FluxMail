@@ -973,10 +973,10 @@ impl Store {
                     }
                 });
             }),
-            Event::OutboxChanged(outbox) => self.update_outbox(outbox),
             Event::OutboxUpserted(_) | Event::OutboxRemoved { .. } => {
                 self.apply_outbox_change(event);
             }
+            Event::OutboxChanged(outbox) => self.update_outbox(outbox),
             Event::MergeQueued { .. } => {}
             Event::PendingOperationsChanged {
                 account,

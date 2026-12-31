@@ -28,6 +28,42 @@ pub(crate) enum TextMatch {
 }
 
 impl AttachmentActions {
+    async fn checked_text_source(
+        self,
+        source: AttachmentRef,
+        attachment: Attachment,
+        bytes: fluxmail_proto::Bytes,
+    ) -> Result<Result<AttachmentData, TextMatch>, Message> {
+        if !u64::try_from(bytes.0.len()).is_ok_and(|size| size <= LocalAttachmentPreview::MAX_BYTES)
+        {
+            return Ok(Err(TextMatch::Limit));
+        }
+        let data = AttachmentData::from_part(
+            source.message,
+            Some(source.generation),
+            attachment,
+            Arc::new(bytes.0),
+            true,
+        );
+        let report = data
+            .inspect(
+                self.extensions,
+                source.message,
+                AttachmentAction::Preview,
+                false,
+            )
+            .await?;
+        // A warning belongs in a deliberate, individual preview. Batch
+        // search never bypasses warnings or asks to open an external app.
+        if !matches!(
+            evaluate_action(&report, AttachmentAction::Preview),
+            PolicyDecision::Allow
+        ) {
+            return Ok(Err(TextMatch::Protected));
+        }
+        Ok(Ok(data))
+    }
+
     pub(crate) async fn local_text_sources<'a>(
         self,
         message: MessageId,
@@ -85,33 +121,10 @@ impl AttachmentActions {
         if source.part != attachment.part || source.part.0.starts_with("secure:") {
             return Ok(TextMatch::Protected);
         }
-        if !u64::try_from(bytes.0.len()).is_ok_and(|size| size <= LocalAttachmentPreview::MAX_BYTES)
-        {
-            return Ok(TextMatch::Limit);
-        }
-        let data = AttachmentData::from_part(
-            source.message,
-            Some(source.generation),
-            attachment,
-            Arc::new(bytes.0),
-            true,
-        );
-        let report = data
-            .inspect(
-                self.extensions,
-                source.message,
-                AttachmentAction::Preview,
-                false,
-            )
-            .await?;
-        // A warning belongs in a deliberate, individual preview. Batch
-        // search never bypasses warnings or asks to open an external app.
-        if !matches!(
-            evaluate_action(&report, AttachmentAction::Preview),
-            PolicyDecision::Allow
-        ) {
-            return Ok(TextMatch::Protected);
-        }
+        let data = match self.checked_text_source(source, attachment, bytes).await? {
+            Ok(data) => data,
+            Err(reason) => return Ok(reason),
+        };
         let term = term.to_owned();
         let result = blocking(move || {
             let format = classify_format(&data.attachment, sniff_magic_mime(&data.bytes));

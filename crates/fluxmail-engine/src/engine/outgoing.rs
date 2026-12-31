@@ -1056,9 +1056,7 @@ impl Engine {
             Cancellation::Undo | Cancellation::Discard => {
                 give_up_filing(storage, &entry)?;
                 reopen_receipt(storage, &entry)?;
-                storage.delete_outbox(id)?;
-                storage.publish(Event::OutboxRemoved { id });
-                Ok(())
+                remove_entry(storage, &entry, Removal::Discard)
             }
         }
     }
@@ -1607,18 +1605,34 @@ fn reopen_receipt(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), E
 /// Removes an entry whose last attempt reached nobody. It is announced as
 /// taken back unless an earlier one may have reached someone.
 fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
-    let id = entry.item.id;
     give_up_filing(storage, entry)?;
     reopen_receipt(storage, entry)?;
-    // No fallible read after deleting the writer's only copy.
-    if storage.delete_outbox(id)? {
-        storage.publish(Event::OutboxRemoved { id });
-        if !entry.uncertain {
-            storage.publish(Event::OutgoingCanceled {
-                id,
-                account: entry.item.account,
-            });
-        }
+    remove_entry(storage, entry, Removal::Cancel)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Sent,
+    Discard,
+    Cancel,
+}
+
+fn remove_entry(
+    storage: &mut Locked<'_>,
+    entry: &OutboxEntry,
+    reason: Removal,
+) -> Result<(), Error> {
+    let id = entry.item.id;
+    let undone = reason == Removal::Cancel && !entry.uncertain;
+    if !storage.delete_outbox(id)? {
+        return Ok(());
+    }
+    storage.publish(Event::OutboxRemoved { id });
+    if undone {
+        storage.publish(Event::OutgoingCanceled {
+            id,
+            account: entry.item.account,
+        });
     }
     Ok(())
 }
