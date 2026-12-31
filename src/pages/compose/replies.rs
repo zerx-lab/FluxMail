@@ -18,8 +18,9 @@ pub(super) struct Replies {
 }
 
 #[derive(Default)]
-struct History {
-    /// The comparison for “while you were writing” survives banner refreshes.
+pub(super) struct History {
+    /// Compare with the start of this composition, even after switching
+    /// tabs or putting the message on hold. The live banner is never reused.
     first: Option<Rc<ReplyActivity>>,
     was_complete: bool,
     request: u64,
@@ -76,24 +77,28 @@ impl Replies {
         store: Store,
         compose: ComposeId,
         quote: Signal<Option<Rc<Draft>>>,
+        history: Stored<History>,
     ) -> Self {
         let replies = Self {
             nav: ensure_nav(),
             compose,
-            history: stored(History::default()),
+            history,
             seen: signal(None),
         };
         let source = computed(move || {
             store.reply_source(compose, quote.with(|draft| draft.as_ref()?.reply_of))
         });
         effect(move || {
+            let original = source.get();
             replies.history.with(|history| {
                 history.request = history.request.wrapping_add(1);
-                history.first = None;
-                history.was_complete = false;
+                if history.first.as_ref().map(|first| first.source) != original {
+                    history.first = None;
+                    history.was_complete = false;
+                }
             });
             replies.seen.set(None);
-            let Some(id) = source.get() else { return };
+            let Some(id) = original else { return };
             let revision = signal(0_u64);
             let watch = store.subscribe_events(move |event| {
                 let first = replies.history.with(|history| history.first.clone());

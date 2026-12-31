@@ -190,6 +190,7 @@ struct ComposeState {
     importing: Signal<bool>,
     saved_notice: Signal<bool>,
     waiting: Signal<Option<Waiting>>,
+    reply_history: Stored<replies::History>,
     merge: Stored<Option<Merge>>,
 }
 
@@ -290,6 +291,7 @@ impl ComposeTabCache {
             importing: signal(false),
             saved_notice: signal(false),
             waiting: signal(None),
+            reply_history: stored(Default::default()),
             merge: stored(None),
         });
         self.states.with(|map| *map.entry(id).or_insert(state))
@@ -580,6 +582,7 @@ struct ComposeSession {
     importing: Signal<bool>,
     saved_notice: Signal<bool>,
     waiting: Signal<Option<Waiting>>,
+    reply_history: Stored<replies::History>,
     editor_mode: Signal<EditorMode>,
     md_preview: Signal<bool>,
     selection_rev: Signal<u64>,
@@ -653,6 +656,8 @@ impl ComposeSession {
             importing: state.map_or_else(|| signal(false), |state| state.importing),
             saved_notice: state.map_or_else(|| signal(false), |state| state.saved_notice),
             waiting: state.map_or_else(|| signal(None), |state| state.waiting),
+            reply_history: state
+                .map_or_else(|| stored(Default::default()), |state| state.reply_history),
             editor_mode: signal(editor_mode_init),
             md_preview: signal(md_preview_init),
             selection_rev: signal(0),
@@ -1662,7 +1667,7 @@ fn compose_editor_body(
     let tab_title = session.title;
     let compose = session.compose;
     let quote = fields.quote;
-    let replies = replies::Replies::watch(store, compose, quote);
+    let replies = replies::Replies::watch(store, compose, quote, session.reply_history);
     let cache = session.cache;
     let senders = sender_choices(store, prepared.senders);
     let sender = fields.sender;

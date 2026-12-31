@@ -191,3 +191,49 @@ fn check_queued(other_account: bool) {
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
     assert_eq!(db.outbox(None).unwrap().len(), 2);
 }
+
+#[test]
+fn a_reply_received_on_another_tab_is_still_new_to_the_open_draft() {
+    let dir = tempdir().unwrap();
+    let mut app = begin(dir.path());
+    // Wait for the first local check, not just its interim unknown status.
+    app.wait_for("text:/No Sent folder was found/").unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for_gone(SEND, GONE).unwrap();
+    delivered(dir.path(), 10);
+    app.press("role:tab[Re: Observation request]").unwrap();
+    check_resumed_reply(&mut app, dir.path());
+}
+
+#[test]
+fn a_reply_received_while_a_phone_draft_is_on_hold_is_still_new() {
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    app.wait_for("Observation request").unwrap();
+    app.press("Observation request").unwrap();
+    app.wait_for("Original observation.").unwrap();
+    app.press("role:button[Reply…]").unwrap();
+    app.wait_for("text:/No Sent folder was found/").unwrap();
+    app.type_text(BODY, "I can help.").unwrap();
+    // The rich editor uses Control+n for text navigation.
+    app.type_text(SUBJECT, " update").unwrap();
+    app.press_key("Control+n").unwrap();
+    app.wait_for("1 more message in progress").unwrap();
+    assert_eq!(app.screen().input_text(SUBJECT).unwrap(), Some(""));
+    delivered(dir.path(), 10);
+    app.answer_dialogs_myself();
+    app.press("role:button[Switch]").unwrap();
+    check_resumed_reply(&mut app, dir.path());
+}
+
+fn check_resumed_reply(app: &mut Headless, path: &Path) {
+    app.wait_for("text:/Sent 1 · Outbox 0/").unwrap();
+    check(app, "Sent 1 · Outbox 0");
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("Another reply appeared while you were writing")
+    );
+    choose(app, "Keep draft");
+    app.wait_for("text:/I can help/").unwrap();
+    assert!(storage(path).outbox(None).unwrap().is_empty());
+}
