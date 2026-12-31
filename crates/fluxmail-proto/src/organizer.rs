@@ -718,6 +718,9 @@ pub struct OrganizerQuery {
 }
 
 impl OrganizerQuery {
+    /// Maximum mail rows or individual invoices in a monthly report.
+    pub const MAX_MONTH_ITEMS: usize = 10_000;
+
     /// Apply the same limit to a live search, a saved view and a device
     /// transfer. Surrounding whitespace is not part of the search.
     pub fn valid_text(value: &str) -> bool {
@@ -840,6 +843,11 @@ fn is_zero(value: &u32) -> bool {
 pub struct OrganizerPage {
     pub items: Vec<OrganizerItem>,
     pub next: Option<OrganizerCursor>,
+    /// Equal, nonempty tokens on pages of one dated expense report mean
+    /// the message summaries, records and cross-month counts share a snapshot.
+    /// Absent on backends that cannot prove this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expense_snapshot: Option<String>,
     /// Across all pages. A subscription counts as one row.
     pub rows: u32,
     pub messages: u32,

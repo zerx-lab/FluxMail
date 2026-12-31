@@ -21,7 +21,7 @@ use crate::{
 };
 
 const PAGE: u16 = 250;
-const LIMIT: usize = 10_000;
+const LIMIT: usize = OrganizerQuery::MAX_MONTH_ITEMS;
 const CHANGED: Message = Message::Label("organizer.matches.changed");
 const PARTIAL: Message = Message::Label("finance.month.incomplete");
 
@@ -39,12 +39,23 @@ pub(super) struct Request {
     epoch: u64,
 }
 
+enum Snapshot {
+    Stable,
+    Unknown,
+    Changed,
+}
+
+struct Read {
+    rows: Vec<OrganizerItem>,
+    snapshot: Snapshot,
+}
+
 impl Request {
     fn available(&self, store: Store) -> bool {
         self.targets.current(store) && self.epoch == store.sender_epoch(self.account)
     }
 
-    async fn read(&self, store: Store) -> Result<Vec<OrganizerItem>, Message> {
+    async fn read(&self, store: Store) -> Result<Read, Message> {
         if !self.available(store) {
             return Err(CHANGED);
         }
@@ -60,7 +71,10 @@ impl Request {
                 {
                     return Err(CHANGED);
                 }
-                return Ok(expected.as_ref().clone());
+                return Ok(Read {
+                    rows: expected.as_ref().clone(),
+                    snapshot: Snapshot::Stable,
+                });
             }
         };
         let mut query = OrganizerQuery {
@@ -74,6 +88,8 @@ impl Request {
         let mut seen = HashSet::new();
         let mut rows = Vec::new();
         let mut total = None;
+        let mut first_token = None;
+        let mut snapshot = Snapshot::Unknown;
         loop {
             if !self.available(store) {
                 return Err(CHANGED);
@@ -88,6 +104,15 @@ impl Request {
             }
             if total.replace(count).is_some_and(|prior| prior != count) {
                 return Err(CHANGED);
+            }
+            let token = page.expense_snapshot.filter(|s| !s.is_empty());
+            if query.after.is_none() {
+                first_token = token;
+                if first_token.is_some() {
+                    snapshot = Snapshot::Stable;
+                }
+            } else if first_token != token {
+                snapshot = Snapshot::Changed;
             }
             for row in page.items {
                 let date = row.message.date;
@@ -107,11 +132,14 @@ impl Request {
         if total != Some(rows.len()) {
             return Err(PARTIAL);
         }
-        Ok(rows)
+        Ok(Read { rows, snapshot })
     }
 
     async fn load(self, store: Store) -> Result<Rc<Report>, Message> {
-        let raw = self.read(store).await?;
+        let Read {
+            rows: raw,
+            snapshot,
+        } = self.read(store).await?;
         let view = match &self.source {
             Source::Month(_) => OrganizerView::Expenses(ExpenseFilter::All),
             Source::Checked(query, _) => query.view.clone(),
@@ -135,7 +163,9 @@ impl Request {
             raw,
             records,
         });
-        if report.paged() {
+        // Only the initial review can skip its second pass. Preparing
+        // a draft or exporting a reviewed report still calls check().
+        if report.paged() && !matches!(snapshot, Snapshot::Stable) {
             report.check(store).await?;
         }
         Ok(report)
@@ -218,24 +248,30 @@ impl Report {
 
     pub(super) async fn check(&self, store: Store) -> Result<(), Message> {
         if !self.paged() {
-            return self.compare(store).await;
+            return self.compare(store).await.map(|_| ());
         }
         let revision = untracked(|| store.mail_revision());
         let watch = PageWatch::new(store, self);
-        self.compare(store).await?;
-        if watch.edited.replace(false) || untracked(|| store.mail_revision()) != revision {
+        let snapshot = self.compare(store).await?;
+        if watch.edited.replace(false)
+            || untracked(|| store.mail_revision()) != revision
+            || matches!(snapshot, Snapshot::Changed)
+        {
             // Page one can change while we await page two. Do one more
             // comparison, without letting unrelated mail restart it again.
-            self.compare(store).await?;
-            if watch.edited.get() {
+            let snapshot = self.compare(store).await?;
+            if watch.edited.get() || matches!(snapshot, Snapshot::Changed) {
                 return Err(CHANGED);
             }
         }
         Ok(())
     }
 
-    async fn compare(&self, store: Store) -> Result<(), Message> {
-        let fresh = self.request.read(store).await?;
+    async fn compare(&self, store: Store) -> Result<Snapshot, Message> {
+        let Read {
+            rows: fresh,
+            snapshot,
+        } = self.request.read(store).await?;
         if self.raw.len() != fresh.len()
             || !self
                 .raw
@@ -245,7 +281,7 @@ impl Report {
         {
             return Err(CHANGED);
         }
-        Ok(())
+        Ok(snapshot)
     }
 }
 

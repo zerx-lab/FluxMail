@@ -11,6 +11,7 @@ struct Change {
     store: Store,
     path: std::path::PathBuf,
     edit_on: usize,
+    announce: bool,
     target: MessageId,
     reads: usize,
 }
@@ -35,9 +36,11 @@ pub(in super::super) fn before_page(query: &OrganizerQuery) {
             receipt.number = "R252".into();
             receipt.hundredths = Some(900);
             db.set_message_record(id, &record).unwrap();
-            change
-                .store
-                .apply(Event::MessageRecordChanged { message: id });
+            if change.announce {
+                change
+                    .store
+                    .apply(Event::MessageRecordChanged { message: id });
+            }
         } else {
             // Normal deliveries can refresh the mail list continuously.
             change.store.renew_mail();
@@ -86,11 +89,12 @@ pub(super) fn fixture(store: Store) {
         assert!(db.replace_message_records(&updates).unwrap());
     });
     on_host_event("refresh-between-receipt-pages", move |data| {
-        let (path, edit_on, target) = serde_json::from_value(data.clone()).unwrap();
+        let (path, edit_on, target, announce) = serde_json::from_value(data.clone()).unwrap();
         CHANGE.replace(Some(Change {
             store,
             path,
             edit_on,
+            announce,
             target,
             reads: 0,
         }));
@@ -102,7 +106,7 @@ fn the_monthly_claim_rechecks_an_earlier_page_but_tolerates_unrelated_mail() {
     // Interleave an edit in the first check, then separately during
     // its retry. Also change an older receipt to use the same number.
     // In the last run unrelated mail arrives on both reads.
-    for (edit_on, id) in [(1, 252), (2, 252), (2, 253), (0, 252)] {
+    for (edit_on, id) in [(1, 252), (2, 252), (2, 253), (1, 2), (0, 252)] {
         let target = MessageId::new(id);
         let dir = tempdir().unwrap();
         let path = dir.path().join("fluxmail.sqlite");
@@ -123,7 +127,7 @@ fn the_monthly_claim_rechecks_an_earlier_page_but_tolerates_unrelated_mail() {
         app.wait_for("text:/USD 1.00/").unwrap();
         app.send_host_event(
             "refresh-between-receipt-pages",
-            json!((&path, edit_on, target)),
+            json!((&path, edit_on, target, true)),
         )
         .unwrap();
         app.press("role:button[Open draft]").unwrap();
@@ -152,5 +156,31 @@ fn the_monthly_claim_rechecks_an_earlier_page_but_tolerates_unrelated_mail() {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[test]
+fn opening_a_month_rechecks_changes_that_did_not_emit_an_event() {
+    for id in [252, 253] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("fluxmail.sqlite");
+        let mut app = start(dir.path());
+        update(&mut app, "first", "Ada");
+        app.send_host_event("receipts-for-this-month", json!(path))
+            .unwrap();
+        app.press("role:button[Mail organizer]").unwrap();
+        app.press("role:button[Receipts]").unwrap();
+        app.wait_for("id:organizer-rows >> text:/R252/").unwrap();
+        app.send_host_event(
+            "refresh-between-receipt-pages",
+            json!((&path, 1, MessageId::new(id), false)),
+        )
+        .unwrap();
+        app.press("role:button[Review month]").unwrap();
+        app.wait_for(
+            "Receipts or matching numbers changed. Review the refreshed list and try again.",
+        )
+        .unwrap();
+        assert!(!app.screen().matches("id:finance-month-list").unwrap());
     }
 }
