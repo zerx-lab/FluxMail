@@ -6438,6 +6438,7 @@ mod tests {
             .collect();
         let request = TemplateRequest {
             template: template.id,
+            expected_template: None,
             account: AccountId::new(1),
             compose: ComposeId(7),
             identity: None,
@@ -6447,6 +6448,12 @@ mod tests {
         round_trip(&Response::Templates(vec![template.clone()]));
         round_trip(&Query::TemplateDraft {
             request: request.clone(),
+        });
+        round_trip(&Query::TemplateDraft {
+            request: TemplateRequest {
+                expected_template: Some(template.draft.merge_text_fingerprint()),
+                ..request.clone()
+            },
         });
         round_trip(&Response::TemplateDraft(draft()));
         round_trip(&Command::AddTemplate {

@@ -114,6 +114,13 @@ impl Engine {
     pub(super) fn template_draft(&self, request: &TemplateRequest) -> Result<Draft, Error> {
         let (template, identity) =
             self.load(request.template, request.account, request.identity)?;
+        if request
+            .expected_template
+            .as_ref()
+            .is_some_and(|expected| *expected != template.merge_text_fingerprint())
+        {
+            return Err(Error::MergeTemplateChanged);
+        }
         Ok(fill_draft(
             &template,
             request.account,

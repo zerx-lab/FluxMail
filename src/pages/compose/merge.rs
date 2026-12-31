@@ -11,7 +11,9 @@ mod steps;
 
 use std::{collections::BTreeSet, path::Path, rc::Rc};
 
-use fluxmail_proto::{ComposeId, Event, MergeRequest, OutboxId, Protection, Template};
+use fluxmail_proto::{
+    Bytes, ComposeId, Event, MergeRequest, OutboxId, Protection, Template, TemplateId,
+};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -362,6 +364,14 @@ impl Merge {
         });
     }
 
+    fn reviewed_template(self) -> Option<(TemplateId, Bytes)> {
+        self.template.with_untracked(|template| {
+            template
+                .as_ref()
+                .map(|template| (template.id, template.draft.merge_text_fingerprint()))
+        })
+    }
+
     fn send(self) {
         if self.busy.get_untracked()
             || self.plan.with_untracked(|plan| plan.files.skipped())
@@ -369,11 +379,7 @@ impl Merge {
         {
             return;
         }
-        let Some((template, reviewed)) = self.template.with_untracked(|template| {
-            template
-                .as_ref()
-                .map(|template| (template.id, template.draft.merge_text_fingerprint()))
-        }) else {
+        let Some((template, reviewed)) = self.reviewed_template() else {
             return;
         };
         let sender = self.sender.get_untracked();

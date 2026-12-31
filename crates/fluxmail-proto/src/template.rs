@@ -74,6 +74,10 @@ pub struct Template {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateRequest {
     pub template: TemplateId,
+    /// A merge preview must be filled from its selected template version.
+    /// Other uses of a template may request the current version by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_template: Option<crate::Bytes>,
     /// The account the draft is for.
     pub account: AccountId,
     /// The compose window the draft is for.

@@ -244,6 +244,7 @@ fn a_draft_from_a_template_fills_the_subject_and_both_bodies() {
         .query(Query::TemplateDraft {
             request: TemplateRequest {
                 template,
+                expected_template: Some(greeting().merge_text_fingerprint()),
                 account: rig.account,
                 compose: ComposeId(7),
                 identity: None,
@@ -274,6 +275,7 @@ fn a_draft_from_a_template_fills_the_subject_and_both_bodies() {
         .query(Query::TemplateDraft {
             request: TemplateRequest {
                 template: TemplateId::new(99),
+                expected_template: None,
                 account: rig.account,
                 compose: ComposeId(1),
                 identity: None,
@@ -318,6 +320,7 @@ fn the_identity_of_a_template_serves_only_its_own_account() {
     let template = templates(&rig)[0].id;
     let request = |account, identity| TemplateRequest {
         template,
+        expected_template: None,
         account,
         compose: ComposeId(1),
         identity,
@@ -609,6 +612,7 @@ fn a_worker_can_finish_the_first_merge_row_before_the_next_row_fails() {
         rig.engine
             .template_draft(&TemplateRequest {
                 template,
+                expected_template: None,
                 account: rig.account,
                 compose: ComposeId(number),
                 identity: None,
@@ -753,6 +757,19 @@ fn a_merge_refuses_unreviewed_bodies_even_with_the_same_personal_files_and_place
             })
             .unwrap();
         reject(request.clone());
+        assert!(matches!(
+            rig.engine.query(Query::TemplateDraft {
+                request: TemplateRequest {
+                    template: approved.id,
+                    expected_template: request.expected_template.clone(),
+                    account: rig.account,
+                    compose: ComposeId(506),
+                    identity: None,
+                    values: values(&[("name", "Ada")]),
+                },
+            }),
+            Err(Error::MergeTemplateChanged)
+        ));
         let mut regular = request.clone();
         regular.rows.first_mut().unwrap().personal_file = None;
         reject(regular);

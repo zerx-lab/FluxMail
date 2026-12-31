@@ -395,6 +395,7 @@ fn contact_merge_rechecks_between_rows_before_a_delayed_sync_event_and_stops_at_
             let mut draft = rig
                 .engine
                 .template_draft(&TemplateRequest {
+                    expected_template: None,
                     template: request.template,
                     account: request.account,
                     compose: ComposeId(u64::try_from(id.get()).unwrap()),

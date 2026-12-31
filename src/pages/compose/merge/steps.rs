@@ -419,12 +419,11 @@ impl Merge {
             let at = self.shown.get();
             preview.set(None);
             let request = untracked(|| {
-                let template = self
-                    .template
-                    .with(|template| template.as_ref().map(|template| template.id))?;
+                let (template, reviewed) = self.reviewed_template()?;
                 let sender = self.sender.get();
                 Some(TemplateRequest {
                     template,
+                    expected_template: Some(reviewed),
                     account: sender.account,
                     compose: reserve_compose_ids(1),
                     identity: Some(sender.identity),
@@ -436,7 +435,29 @@ impl Merge {
             let Some(request) = request else { return };
             // Dropped when another message is shown first.
             spawn(async move {
-                let result = self.store.template_draft(request).await.map(|draft| {
+                let result = self.store.template_draft(request).await;
+                // A changed template may already be on disk while its event
+                // is still in flight. Never preview an unreviewed version.
+                if matches!(result, Err(Message::Conflict | Message::NotFound))
+                    || result.as_ref().is_ok_and(|draft| {
+                        self.template.with_untracked(|selected| {
+                            selected.as_ref().is_none_or(|template| {
+                                template.draft.attachments != draft.attachments
+                            })
+                        })
+                    })
+                {
+                    batch(|| {
+                        self.template.set(None);
+                        self.templates.set(None);
+                        self.go(Step::Template);
+                        self.issue
+                            .set(Some(nsh_core::t!("office.review.merge_changed").into()));
+                    });
+                    self.load();
+                    return;
+                }
+                let result = result.map(|draft| {
                     let body = RichDocSession::new(None);
                     body.load_template_body(draft.text.as_deref(), draft.html.as_deref());
                     Preview {

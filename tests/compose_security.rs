@@ -645,6 +645,34 @@ fn a_merge_rechecks_the_contents_of_each_individual_file_before_queuing() {
 }
 
 #[test]
+fn a_merge_reselects_a_changed_template_before_preview_and_keeps_the_table() {
+    let (dir, _) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(PASTE, "Email,Name,Shift\njoe@example.org,Joe,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    let mut templates = storage(dir.path());
+    let mut template = templates.templates().unwrap().remove(0);
+    template.draft.subject = "Roster for {{name}}".into();
+    templates
+        .update_template(template.id, &template.name, &template.draft)
+        .unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("The recipients, template, sender or warning settings changed. Review this batch and try again.").unwrap();
+    let current = "label:Shift notice, Roster for {{name}}";
+    app.wait_for(current).unwrap();
+    assert!(!app.screen().enabled(NEXT).unwrap());
+    app.press(current).unwrap();
+    app.press(NEXT).unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Roster for Joe").unwrap();
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
 fn a_merge_cannot_send_an_edited_template_with_reviewed_individual_files() {
     let (dir, _) = seeded();
     add_template(dir.path(), Vec::new());
