@@ -262,6 +262,7 @@ fn reviewed_import_rechecks_destination_and_rejects_hidden_extra_messages_before
     let engine = Engine::new(fx.services(), manual_sync(5));
     let target = ImportDestination {
         account,
+        target: engine.transfer_mailbox(account).unwrap(),
         mailbox,
         fingerprint: db.account(account).unwrap().unwrap().mailbox_fingerprint(),
         path: vec!["Contracts".to_owned()],
@@ -319,6 +320,31 @@ fn reviewed_import_rechecks_destination_and_rejects_hidden_extra_messages_before
         run(target.clone(), archive.repeat(2)),
         Err(Error::InvalidTransfer(_))
     ));
+    // A default JMAP mailbox can change between the picker and the
+    // write even though the configured endpoint and username did not.
+    let settings = fluxmail_proto::JmapSettings {
+        session_url: "https://mail.example.org/session".into(),
+        username: "office".into(),
+        account_id: None,
+        auth: fluxmail_proto::Auth::Password,
+    };
+    db.set_account_settings(account, &ServerSettings::Jmap(settings.clone()))
+        .unwrap();
+    let identity = |id| crate::driver::jmap::mailbox_name(&settings, id);
+    db.set_opened_mailbox(account, &identity("private"))
+        .unwrap();
+    let automatic = ImportDestination {
+        target: engine.transfer_mailbox(account).unwrap(),
+        fingerprint: db.account(account).unwrap().unwrap().mailbox_fingerprint(),
+        ..target.clone()
+    };
+    db.set_opened_mailbox(account, &identity("shared")).unwrap();
+    assert!(matches!(
+        run(automatic, archive.clone()),
+        Err(Error::CrossAccount)
+    ));
+    db.set_account_settings(account, &ServerSettings::Imap(imap_settings()))
+        .unwrap();
     let messages = || {
         db.messages(MessageScope::Mailbox(mailbox), None, 10)
             .unwrap()

@@ -11,7 +11,7 @@ use std::{
 
 use fluxmail_proto::{
     Bytes, ImportDestination, MailImportSource, MailboxId, MessageFormat, ReviewedMail,
-    ServerSettings,
+    ServerSettings, TransferMailbox,
 };
 use mail_parser::MessageParser;
 use nsh_core::{platform::Os, prelude::*};
@@ -239,13 +239,18 @@ impl Archive {
 }
 
 impl Store {
-    pub(crate) fn review_destination(self, id: MailboxId) -> Option<ImportDestination> {
+    pub(crate) fn review_destination(
+        self,
+        id: MailboxId,
+        target: &TransferMailbox,
+    ) -> Option<ImportDestination> {
         let mailbox = self.managed_folder(id).filter(|m| m.selectable)?;
         let accounts = self.accounts();
         let account = accounts.iter().find(|a| a.id == mailbox.account)?;
         let uploads = !matches!(account.settings.as_ref()?, ServerSettings::Pop3(_));
         Some(ImportDestination {
             account: account.id,
+            target: target.clone(),
             mailbox: id,
             path: mailbox.path,
             role: mailbox.role,
@@ -269,7 +274,10 @@ impl Store {
                 .await
                 .map_err(|e| Message::Internal(e.to_string()))??;
             if self.sender_epoch(destination.account) != epoch
-                || self.review_destination(destination.mailbox).as_ref() != Some(&destination)
+                || self
+                    .review_destination(destination.mailbox, &destination.target)
+                    .as_ref()
+                    != Some(&destination)
             {
                 return Err(RETIRED);
             }

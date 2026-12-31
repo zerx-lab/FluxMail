@@ -6,11 +6,13 @@ use fluxmail_proto::{ImportDestination, MessageFormat, ReviewedMail};
 
 pub(super) fn verify(db: &dyn Storage, review: &ImportDestination) -> Result<Placement, Error> {
     let (account, placement) = import_target(db, review.mailbox)?;
+    let who = db
+        .account(account)?
+        .ok_or(Error::AccountNotFound(account))?;
     if account != review.account
         || review.uploads != (placement != Placement::Local)
-        || db
-            .account(account)?
-            .is_none_or(|a| a.mailbox_fingerprint() != review.fingerprint)
+        || who.mailbox_fingerprint() != review.fingerprint
+        || Engine::transfer_target(db, &who)? != review.target
         || db
             .mailbox(review.mailbox)?
             .is_none_or(|f| f.mailbox.path != review.path || f.mailbox.role != review.role)

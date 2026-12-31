@@ -294,6 +294,8 @@ pub struct Pop3MaildirInbox {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportDestination {
     pub account: AccountId,
+    /// This also pins the resolved target of an implicit JMAP default.
+    pub target: TransferMailbox,
     pub mailbox: MailboxId,
     pub fingerprint: String,
     pub path: Vec<String>,

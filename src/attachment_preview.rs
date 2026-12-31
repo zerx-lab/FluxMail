@@ -1721,9 +1721,12 @@ fn read_zip_xml(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Opt
     let mut buf = Vec::new();
     entry
         .by_ref()
-        .take(8 * 1024 * 1024)
+        .take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut buf)
         .ok()?;
+    if buf.len() != usize::try_from(entry.size()).ok()? {
+        return None;
+    }
     String::from_utf8(buf).ok()
 }
 
@@ -2282,7 +2285,8 @@ fn collect_word_text(node: roxmltree::Node<'_, '_>) -> String {
                 }
             }
             "tab" => out.push('\t'),
-            "br" => out.push('\n'),
+            "br" | "cr" => out.push('\n'),
+            "noBreakHyphen" => out.push('\u{2011}'),
             _ => {}
         }
     }
@@ -4005,6 +4009,23 @@ mod tests {
         assert!(read(&doc, &word("<p><ins><t>Pending revision</t></ins></p>")).is_err());
         assert!(read(&text, "a\n".repeat(2049).as_bytes()).is_err());
         assert!(read(&text, b"\0\x01\x02").is_err());
+        for inline in [
+            r#"<sym char="20AC"/>"#,
+            r#"<fldSimple instr="=60"><t>30</t></fldSimple>"#,
+            r#"<footnoteReference id="3"/>"#,
+            "<oMath/>",
+        ] {
+            let body = format!("<p><t>Payment</t>{inline}<t>100</t></p>");
+            assert!(read(&doc, &word(&body)).is_err(), "{inline}");
+        }
+        assert_eq!(
+            read(
+                &doc,
+                &word("<p><t>A</t><noBreakHyphen/><t>30</t><cr/><t>net</t></p>")
+            )
+            .unwrap(),
+            ["A\u{2011}30\nnet"]
+        );
     }
 
     fn zipped(files: &[(&str, &str)]) -> Vec<u8> {

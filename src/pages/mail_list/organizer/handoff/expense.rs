@@ -47,6 +47,7 @@ pub(super) fn sources(
                 date: row.message.date,
                 receipt,
                 notes_included,
+                supplement: false,
             })
         })
         .collect()

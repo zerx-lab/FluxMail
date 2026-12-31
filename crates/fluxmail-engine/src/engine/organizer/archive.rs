@@ -39,33 +39,35 @@ struct Archive {
     mailbox: Option<String>,
 }
 
-// Different devices can have different defaults for the very same login.
-// Use the same resolved target for records and views. The internal key
-// (which also contains the session URL and username) stays on this device.
-fn transfer_target(
-    storage: &dyn Storage,
-    account: &fluxmail_proto::Account,
-) -> Result<TransferMailbox, Error> {
-    let delegate = match &account.settings {
-        Some(ServerSettings::Graph(settings)) => {
-            settings.mailbox.clone().map(TransferDelegate::Graph)
-        }
-        Some(ServerSettings::Jmap(settings)) => {
-            let selected = match &settings.account_id {
-                Some(named) => Some(named.clone()),
-                None => crate::driver::jmap::selected(storage, account.id, settings)?,
-            };
-            let id = selected
-                .filter(|id| !id.is_empty())
-                .ok_or(Error::RecordMailboxUnknown)?;
-            Some(TransferDelegate::Jmap(id))
-        }
-        _ => None,
-    };
-    Ok(TransferMailbox {
-        address: account.address.clone(),
-        delegate,
-    })
+impl Engine {
+    /// Different devices can have different defaults for the same login.
+    /// Resolve one target for records, email imports and views. The internal
+    /// key containing the session URL and username stays on this device.
+    pub(in crate::engine) fn transfer_target(
+        storage: &dyn Storage,
+        account: &fluxmail_proto::Account,
+    ) -> Result<TransferMailbox, Error> {
+        let delegate = match &account.settings {
+            Some(ServerSettings::Graph(settings)) => {
+                settings.mailbox.clone().map(TransferDelegate::Graph)
+            }
+            Some(ServerSettings::Jmap(settings)) => {
+                let selected = match &settings.account_id {
+                    Some(named) => Some(named.clone()),
+                    None => crate::driver::jmap::selected(storage, account.id, settings)?,
+                };
+                let id = selected
+                    .filter(|id| !id.is_empty())
+                    .ok_or(Error::RecordMailboxUnknown)?;
+                Some(TransferDelegate::Jmap(id))
+            }
+            _ => None,
+        };
+        Ok(TransferMailbox {
+            address: account.address.clone(),
+            delegate,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -294,7 +296,7 @@ impl Engine {
         let who = storage
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
-        transfer_target(&*storage, &who)
+        Self::transfer_target(&*storage, &who)
     }
 
     pub(in crate::engine) fn record_archive(
@@ -335,7 +337,7 @@ impl Engine {
                 .collect();
             let candidates = candidate_sources(&*storage, account, &ids)?;
             (
-                transfer_target(&*storage, &who)?,
+                Self::transfer_target(&*storage, &who)?,
                 Some(who.mailbox_fingerprint()),
                 storage.parked_record_count(account)?,
                 folders,
@@ -623,7 +625,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     });
     let account = if let Some(who) = matching.next()
         && matching.next().is_none()
-        && transfer_target(storage, &who)?.same_as(&target)
+        && Engine::transfer_target(storage, &who)?.same_as(&target)
     {
         Some(who.id)
     } else {

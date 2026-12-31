@@ -32,13 +32,20 @@ pub(crate) fn read(file: &Attachment, bytes: &[u8]) -> Result<Vec<String>, &'sta
             let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| INCOMPLETE)?;
             let xml = read_zip_xml(&mut archive, "word/document.xml").ok_or(INCOMPLETE)?;
             let doc = roxmltree::Document::parse(&xml).map_err(|_| INCOMPLETE)?;
-            let body = doc
-                .descendants()
-                .find(|n| n.tag_name().name() == "body")
-                .ok_or(INCOMPLETE)?;
+            let root = doc.root_element();
+            if root.tag_name().name() != "document" {
+                return Err(INCOMPLETE);
+            }
+            let mut bodies = root.children().filter(|n| n.tag_name().name() == "body");
+            let body = bodies.next().ok_or(INCOMPLETE)?;
+            if bodies.next().is_some() {
+                return Err(INCOMPLETE);
+            }
             // A drawing may itself be a scanned page. Changes awaiting
             // acceptance and inserted external content also have no single
-            // unambiguous text representation.
+            // unambiguous text representation. A cached field result need
+            // not reflect its calculation. Omitting a symbol (such as a
+            // currency sign) or a footnote would also hide material terms.
             if body.descendants().any(|node| {
                 matches!(
                     node.tag_name().name(),
@@ -50,6 +57,16 @@ pub(crate) fn read(file: &Attachment, bytes: &[u8]) -> Result<Vec<String>, &'sta
                         | "ins"
                         | "moveFrom"
                         | "moveTo"
+                        | "delText"
+                        | "fldSimple"
+                        | "fldChar"
+                        | "instrText"
+                        | "sym"
+                        | "subDoc"
+                        | "AlternateContent"
+                        | "footnoteReference"
+                        | "endnoteReference"
+                        | "oMath"
                 )
             }) {
                 return Err(INCOMPLETE);
