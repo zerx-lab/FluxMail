@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    Draft, MailboxRole, MessageId, OutboxKind, OutboxState, ReplyActivity, ReplyHistoryGap,
-    ReplySource, ReplyTiming, SentReply,
+    Draft, MailboxRole, MessageId, OutboxKind, ReplyActivity, ReplyHistoryGap, ReplySource,
+    ReplyTiming, SentReply,
 };
 
 use super::{DraftCheck, Engine, Hold, Schedule, announce_queued, invalid};
@@ -38,6 +38,10 @@ pub(super) fn read(storage: &dyn Storage, source: ReplySource) -> Result<ReplyAc
         account,
         sent: Vec::new(),
         queued: Vec::new(),
+        sent_elsewhere: match source {
+            ReplySource::Original(original) => storage.sent_elsewhere(original)?,
+            ReplySource::SavedDraft(_) => Vec::new(),
+        },
         comparable: false,
         history_gap: None,
     };
@@ -95,30 +99,17 @@ pub(super) fn read(storage: &dyn Storage, source: ReplySource) -> Result<ReplyAc
     // A replacement draft, in contrast, belongs to its own account.
     let scope = matches!(source, ReplySource::SavedDraft(_)).then_some(account);
     for entry in storage.outbox(scope)? {
-        if entry.item.kind != OutboxKind::Send
-            || entry.item.state == OutboxState::Returned
-            || entry.receipt_for.is_some()
-            || entry.dispatch.is_some()
-        {
+        let Some(other) = entry.reply_source() else {
             continue;
-        }
+        };
         if entry.item.account != account {
             // Only a direct link to this local row crosses accounts.
             // Message-IDs and their copies are never compared across them.
-            if source == ReplySource::Original(id) && entry.reply_of == Some(id) {
+            if matches!(source, ReplySource::Original(_)) && source == other {
                 review.queued.push(entry.item.id);
             }
             continue;
         }
-        // Mirror store_draft: a restored answer can have no local reply_of
-        // and still carry the first In-Reply-To from its saved draft.
-        let Some(other) = entry
-            .reply_of
-            .map(ReplySource::Original)
-            .or_else(|| entry.replaces.map(ReplySource::SavedDraft))
-        else {
-            continue;
-        };
         if source == other
             || (review.parent.is_some()
                 && storage

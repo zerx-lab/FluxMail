@@ -70,6 +70,7 @@ pub mod proxy;
 pub mod queued_op;
 pub mod receipt_policy;
 pub mod remote_content_rule;
+pub mod reply_delivery;
 pub mod reply_reminder;
 pub mod retention_policy;
 pub mod saved_search;

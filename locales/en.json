@@ -1609,6 +1609,7 @@
   "compose.replies.older": "Other replies are unknown. Older messages in Sent haven’t been downloaded.",
   "compose.replies.unknown": "Other replies are unknown until the original and Sent folder are synced.",
   "compose.replies.found": "Direct replies on this device · Sent %{sent} · Outbox %{queued}",
+  "compose.replies.across_accounts": "Direct replies on this device · Sent in this mailbox %{sent} · Sent via other accounts %{other} · Outbox %{queued}",
   "compose.replies.title": "This message already has a reply",
   "compose.replies.new": "Another reply appeared while you were writing",
   "compose.replies.recent": "Latest sent copy · %{date} %{time}",

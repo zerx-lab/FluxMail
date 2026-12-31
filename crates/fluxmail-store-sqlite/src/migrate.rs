@@ -749,6 +749,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         data TEXT NOT NULL
     ) STRICT;",
     "ALTER TABLE calendar_events ADD COLUMN schedule TEXT;",
+    "CREATE TABLE reply_deliveries (
+        id INTEGER PRIMARY KEY,
+        message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX reply_delivery_message ON reply_deliveries (message_id, id);
+    CREATE INDEX reply_delivery_sender ON reply_deliveries (account_id);",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored

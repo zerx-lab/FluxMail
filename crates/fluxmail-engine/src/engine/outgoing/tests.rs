@@ -3829,16 +3829,33 @@ fn sending_collects_the_recipients_and_the_sender_answered_as_contacts() {
     assert_eq!(bob.uses, 2);
 }
 
+// open() waits for one account. Waiting for the worker request queue to
+// drain does not imply the other account has indexed its Sent folder.
+fn await_both_inboxes(engine: &Engine, events: &Receiver<Event>, accounts: [AccountId; 2]) {
+    for account in accounts {
+        if !matches!(engine.query(Query::SyncStates).unwrap(), Response::SyncStates(states)
+            if states.iter().any(|sync| sync.account == account && sync.state == SyncState::Idle))
+        {
+            until(events, |event| {
+                matches!(
+                    event,
+                    Event::SyncStateChanged(AccountSync { account: who, state: SyncState::Idle, .. })
+                        if *who == account
+                )
+            });
+        }
+    }
+}
+
 #[test]
 fn review_probe_outbox_cross_account_reply() {
     let (fixture, account, smtp) = setup();
     let second = fixture.configured_account("other@example.org").id;
     fixture.server.deliver_raw("INBOX", b"From: Bob <bob@example.org>\r\nMessage-ID: <ticket@example.org>\r\nSubject: Help\r\n\r\nquestion", unseen());
-    let (engine, _) = start(&fixture, &smtp, Http::default());
+    let (engine, events) = start(&fixture, &smtp, Http::default());
     // Both accounts see the same Message-ID on the scripted server.
     // Their local rows must not be confused, even with the same recipient.
-    settled(&engine, account);
-    settled(&engine, second);
+    await_both_inboxes(&engine, &events, [account, second]);
     let original = latest(&engine, MailboxRole::Inbox);
     let read = || {
         engine
@@ -4017,4 +4034,79 @@ fn sent_evidence_distinguishes_empty_local_and_synced_folders_from_unknown_histo
         .unwrap();
     assert!(!read().comparable);
     assert_eq!(read().history_gap, Some(ReplyHistoryGap::Unreadable));
+}
+
+#[test]
+fn prior_review_cannot_queue_a_duplicate_after_another_account_files_the_reply() {
+    let (fixture, account, smtp) = setup();
+    let second = fixture.configured_account("other@example.org").id;
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"From: Bob <bob@example.org>\r\nMessage-ID: <test-ticket@example.org>\r\nSubject: Help\r\n\r\nquestion",
+        unseen(),
+    );
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    await_both_inboxes(&engine, &events, [account, second]);
+    let original = latest(&engine, MailboxRole::Inbox);
+    let read = || {
+        engine
+            .reply_activity(fluxmail_proto::ReplySource::Original(original))
+            .unwrap()
+    };
+    let baseline = read();
+    let owner = baseline.account;
+    let alternate = if owner == account { second } else { account };
+    assert!(baseline.comparable && !baseline.has_replies());
+    let submit = |id, compose, reviewed, timing| {
+        engine.execute(Command::SendReviewedReply {
+            draft: Draft {
+                reply_of: Some(original),
+                compose: ComposeId(compose),
+                to: vec![person(None, "bob@example.org")],
+                bcc: vec![],
+                ..draft(id)
+            },
+            replaces: None,
+            timing,
+            reviewed: Box::new(reviewed),
+        })
+    };
+    submit(
+        alternate,
+        100,
+        baseline.clone(),
+        fluxmail_proto::ReplyTiming::Now,
+    )
+    .unwrap();
+    until(
+        &events,
+        |event| matches!(event, Event::MessageSent {account,..} if *account==alternate),
+    );
+    settled(&engine, alternate);
+    let copies = fixture
+        .storage
+        .direct_replies(alternate, "test-ticket@example.org")
+        .unwrap();
+    assert_eq!(copies.len(), 1);
+    let latest_review = read();
+    assert!(latest_review.queued.is_empty());
+    assert_eq!(latest_review.sent_elsewhere.len(), 1);
+    assert!(latest_review.has_replies());
+    assert!(
+        latest_review
+            .sent
+            .iter()
+            .all(|sent| !copies.contains(&sent.id))
+    );
+    let later = fluxmail_proto::ReplyTiming::Later {
+        at: 1_900_000_000,
+        server_hold: false,
+    };
+    assert!(matches!(
+        submit(owner, 101, baseline, later),
+        Err(Error::ReplyActivityChanged)
+    ));
+    assert!(outbox(&engine).is_empty());
+    submit(owner, 102, latest_review, later).unwrap();
+    assert_eq!(outbox(&engine).len(), 1);
 }

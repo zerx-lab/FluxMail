@@ -485,9 +485,7 @@ impl MailAlerts {
                 };
                 let external = policy.review_draft(&draft).is_some();
                 let safe = review.as_ref().is_ok_and(|found| {
-                    self.store.can_compare_replies(found)
-                        && found.sent.is_empty()
-                        && found.queued.is_empty()
+                    self.store.can_compare_replies(found) && !found.has_replies()
                 });
                 if external || !safe {
                     self.focus_main_window();

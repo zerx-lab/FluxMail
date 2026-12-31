@@ -6380,6 +6380,7 @@ mod tests {
             account: AccountId::new(1),
             comparable: true,
             history_gap: None,
+            sent_elsewhere: vec![],
             queued: vec![OutboxId::new(5)],
             sent: vec![crate::SentReply {
                 id: MessageId::new(4),
@@ -6396,6 +6397,7 @@ mod tests {
         round_trip(&Response::ReplyActivity(evidence.clone()));
         let legacy = serde_json::to_value(&evidence).unwrap();
         assert!(legacy.get("history_gap").is_none());
+        assert!(legacy.get("sent_elsewhere").is_none());
         assert_eq!(
             serde_json::from_value::<crate::ReplyActivity>(legacy).unwrap(),
             evidence
@@ -6403,6 +6405,7 @@ mod tests {
         round_trip(&Response::ReplyActivity(crate::ReplyActivity {
             comparable: false,
             history_gap: Some(crate::ReplyHistoryGap::OlderMessages),
+            sent_elsewhere: vec![OutboxId::new(7)],
             ..evidence.clone()
         }));
         for timing in [

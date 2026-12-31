@@ -84,6 +84,7 @@ struct StorageData {
     dkim_setups: Vec<DkimSetup>,
     outbox: Vec<OutboxRow>,
     merges: Vec<MergeRecord>,
+    sent_elsewhere: HashMap<MessageId, Vec<(AccountId, OutboxId)>>,
     keys: Vec<HeldKey>,
     peers: Vec<AutocryptPeer>,
     /// The accounts whose `Autocrypt` header says `prefer-encrypt=mutual`.
@@ -839,6 +840,7 @@ impl StorageData {
     fn drop_messages(&mut self, ids: &[MessageId]) {
         let before = self.messages.len();
         for &id in ids {
+            self.sent_elsewhere.remove(&id);
             let Some(at) = self
                 .messages
                 .iter()
@@ -1814,6 +1816,10 @@ impl Storage for MemoryStorage {
         let before = data.accounts.len();
         data.accounts.retain(|account| account.id != id);
         data.merges.retain(|row| row.account != id);
+        data.sent_elsewhere.retain(|_, sent| {
+            sent.retain(|(sender, _)| *sender != id);
+            !sent.is_empty()
+        });
         data.calendar_holds.retain(|hold| hold.account != id);
         data.prefer_encrypt.remove(&id);
         data.contact_scans.remove(&id);
@@ -6315,12 +6321,37 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
+    fn sent_elsewhere(&self, original: MessageId) -> Result<Vec<OutboxId>, StorageError> {
+        let data = locked(&self.0);
+        let mut ids: Vec<_> = data
+            .sent_elsewhere
+            .get(&original)
+            .into_iter()
+            .flatten()
+            .map(|(_, id)| *id)
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
     fn finish_outbox(
         &mut self,
         id: OutboxId,
         status: fluxmail_proto::MergeStatus,
     ) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
+        if status == fluxmail_proto::MergeStatus::Sent
+            && let Some(row) = data.outbox.iter().find(|row| row.entry.item.id == id)
+            && let Some(fluxmail_proto::ReplySource::Original(original)) = row.entry.reply_source()
+            && let Some((message, _)) = data.location(original)
+            && message.summary.account != row.entry.item.account
+        {
+            let sender = row.entry.item.account;
+            data.sent_elsewhere
+                .entry(original)
+                .or_default()
+                .push((sender, id));
+        }
         let before = data.outbox.len();
         data.outbox.retain(|row| row.entry.item.id != id);
         let deleted = data.outbox.len() != before;
