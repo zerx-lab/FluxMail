@@ -7,6 +7,7 @@ use fluxmail_proto::{
 
 use super::download::{Download, date_of, message_text};
 use super::{Transaction, is_refusal};
+use crate::driver::SearchApproval;
 use crate::parse::{self, Listing};
 use crate::shared::Ctx;
 use crate::{Error, MessageText, PopEntry, PopExpire};
@@ -20,7 +21,9 @@ impl Transaction<'_> {
         mailboxes: &[MailboxId],
         criteria: &SearchCriteria,
         limit: u32,
+        approval: Option<&SearchApproval>,
     ) -> Result<Vec<MessageSummary>, Error> {
+        let waiting = || approval.map_or(Ok(()), SearchApproval::check_waiting);
         let inbox = {
             let storage = ctx.lock()?;
             storage
@@ -42,6 +45,7 @@ impl Transaction<'_> {
             && criteria.flagged != Some(true)
             && criteria.keyword.is_none()
         {
+            waiting()?;
             self.prepare_history(ctx, inbox)?;
             let count = self.listing()?.len();
             let mut top = self.session.features().top && query.can_test_headers();
@@ -66,6 +70,7 @@ impl Transaction<'_> {
                 if self.signals.is_stopped() {
                     return Err(Error::SyncStopped);
                 }
+                waiting()?;
                 let headers = if top {
                     let numbers: Vec<_> = batch.iter().map(|entry| entry.number).collect();
                     match self.session.headers(&numbers) {
@@ -97,6 +102,8 @@ impl Transaction<'_> {
                     if self.signals.is_stopped() {
                         return Err(Error::SyncStopped);
                     }
+                    // Finish saving an expiring RETR before honoring a stop.
+                    waiting()?;
                     let number = entry.number;
                     match self.search_entry(ctx, inbox, &query, entry) {
                         // One message the server does not hand out must not
@@ -111,9 +118,9 @@ impl Transaction<'_> {
             }
             self.update_older(ctx, inbox)?;
         }
-        Ok(ctx
-            .lock()?
-            .search(SearchScope::Mailbox(inbox), criteria, None, limit)?)
+        let storage = ctx.lock()?;
+        waiting()?;
+        Ok(storage.search(SearchScope::Mailbox(inbox), criteria, None, limit)?)
     }
 
     fn search_entry(

@@ -8,7 +8,7 @@
 use std::{future::Future, pin::Pin, rc::Rc};
 
 use async_channel::Receiver;
-use fluxmail_proto::{Command, Event, Failure, Query, Response};
+use fluxmail_proto::{Command, Event, Failure, FailureKind, OutboxItem, Query, Response};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod local;
@@ -31,6 +31,8 @@ pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 /// The backend the store holds, shared by the store's tasks.
 pub(crate) type SharedBackend = Rc<dyn Backend>;
 
+pub(crate) type OutboxSubscription = (Receiver<Event>, Vec<OutboxItem>);
+
 /// A mail engine as the UI sees it.
 ///
 /// The futures own what they need (they do not borrow the backend), so a task
@@ -51,4 +53,20 @@ pub(crate) trait Backend {
 
     /// The events after this call, in the order the engine applied them.
     fn subscribe(&self) -> Receiver<Event>;
+
+    /// Start following deliveries before loading the other snapshots. Backends
+    /// that can take both under one lock should override this fallback.
+    fn subscribe_with_outbox(&self) -> BoxFuture<Result<OutboxSubscription, Failure>> {
+        let events = self.subscribe();
+        let snapshot = self.request(Query::Outbox);
+        Box::pin(async move {
+            match snapshot.await? {
+                Response::Outbox(items) => Ok((events, items)),
+                _ => Err(Failure::new(
+                    FailureKind::Internal,
+                    "the engine answered the outbox snapshot with another response",
+                )),
+            }
+        })
+    }
 }

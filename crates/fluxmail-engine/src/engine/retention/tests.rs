@@ -364,6 +364,8 @@ fn preview_and_automatic_deletion_keep_local_tasks_and_expenses_until_removed() 
         ["Old read", "Old unread", "Recent"]
     );
     preview(0);
+    // Finish the timer's first run while both records still protect their mail.
+    pass(&rig.engine.shared);
     storage
         .set_message_record(first, &MessageRecord::default())
         .unwrap();

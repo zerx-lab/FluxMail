@@ -8,7 +8,7 @@ use fluxmail_host::{CloudMailboxes, Keychain};
 use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
 use nsh_core::prelude::{blocking, data_dir};
 
-use super::{Backend, BoxFuture, SharedBackend};
+use super::{Backend, BoxFuture, OutboxSubscription, SharedBackend};
 
 /// The database's file name inside the app's data directory.
 const DATABASE_FILE: &str = "fluxmail.sqlite";
@@ -107,6 +107,13 @@ impl Backend for LocalBackend {
 
     fn subscribe(&self) -> Receiver<Event> {
         self.engine.subscribe()
+    }
+
+    fn subscribe_with_outbox(&self) -> BoxFuture<Result<OutboxSubscription, Failure>> {
+        let engine = Arc::clone(&self.engine);
+        Box::pin(run_blocking(move || {
+            engine.subscribe_with_outbox().map_err(Failure::from)
+        }))
     }
 }
 

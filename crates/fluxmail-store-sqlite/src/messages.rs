@@ -1828,6 +1828,35 @@ pub(crate) fn copies_of(
     summaries_in_order(db, &ids)
 }
 
+pub(crate) fn search_copies(
+    db: &impl ConnectionTrait,
+    ids: &[i64],
+) -> Result<fluxmail_engine::SearchCopies, StorageError> {
+    let mut copies = fluxmail_engine::SearchCopies::new();
+    if ids.is_empty() {
+        return Ok(copies);
+    }
+    let same = same_server_message_sql("m", "home");
+    let sql = format!(
+        "SELECT home.id AS hit, m.date, m.id FROM messages AS home
+         JOIN mailboxes AS home_box ON home_box.id = home.mailbox_id
+         JOIN messages AS m ON ({same}) AND m.draft = home.draft AND m.id <> home.id
+         CROSS JOIN mailboxes AS other_box ON other_box.id = +m.mailbox_id
+         WHERE home.id IN (SELECT value FROM json_each(?))
+           AND other_box.account_id = home_box.account_id
+         ORDER BY home.id, m.id"
+    );
+    for row in query(db, &sql, vec![encode(&ids)?.into()])? {
+        let hit = MessageId::new(column(&row, "hit")?);
+        let id = MessageId::new(column(&row, "id")?);
+        copies
+            .entry(hit)
+            .or_default()
+            .push((column(&row, "date")?, id));
+    }
+    Ok(copies)
+}
+
 #[derive(Debug, FromQueryResult)]
 struct LocationRow {
     account_id: i64,

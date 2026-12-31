@@ -1,0 +1,72 @@
+name: Pull request checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: Protocol, engine and SQLite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --target wasm32-unknown-unknown
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable check --locked -p fluxmail-proto --target wasm32-unknown-unknown
+      - uses: taiki-e/install-action@8f32e2c93328794d4e421e93f6b8048a65297f76
+        with:
+          tool: cargo-nextest
+      - name: Check protocol round trips, migrations, delivery and local mail operations
+        run: cargo +stable nextest run --locked -p fluxmail-proto -p fluxmail-engine -p fluxmail-store-sqlite --test-threads 4
+
+  desktop:
+    name: Lint and headless app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libwebkitgtk-6.0-dev clang pkg-config
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Read the NSH version from the lockfile
+        id: nsh
+        run: |
+          version=$(awk '$3 == "\"nsh-core\"" { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "version=v$version" >> "$GITHUB_OUTPUT"
+      - uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
+        with:
+          version: ${{ steps.nsh.outputs.version }}
+      - run: nsh check
+      - uses: taiki-e/install-action@8f32e2c93328794d4e421e93f6b8048a65297f76
+        with:
+          tool: cargo-nextest
+      - name: Exercise the mail list, reader, attachments, composer and local workflows
+        run: >-
+          cargo nextest run --locked -p nsh-app-fluxmail --lib
+          --test attachment_phase_one --test labels --test mail --test calendar
+          --test-threads 3

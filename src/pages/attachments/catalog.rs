@@ -401,7 +401,12 @@ impl Center {
             fetched.map(|(files, lost)| (files, missing + lost))
         };
         async move {
-            let (_, filter) = question?;
+            let (_, mut filter) = question?;
+            if let Some(message) = wanted.one_message()
+                && ArchivedId::of(message).is_none()
+            {
+                filter.message = Some(message);
+            }
             'pass: for _ in 0..PASSES {
                 let mut left = wanted.clone();
                 let mut messages = HashMap::new();

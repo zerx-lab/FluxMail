@@ -506,7 +506,10 @@ fn removing_asks_first_and_the_last_one_leads_back_to_the_welcome() {
         .unwrap();
     app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
         .unwrap();
-    app.wait_for(&remove_button("grace@example.org")).unwrap();
+    app.wait_until("ready to remove again", GONE, |screen| {
+        screen.enabled(&remove_button("grace@example.org")) == Ok(true)
+    })
+    .unwrap();
     assert!(app.screen().shows("Grace"));
 
     app.press(&remove_button("grace@example.org")).unwrap();

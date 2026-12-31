@@ -96,6 +96,7 @@ impl JmapSession {
         mut cursor: Cursor,
         limit: usize,
         want_state: bool,
+        waiting: &dyn Fn() -> bool,
     ) -> Result<Listing, ListError> {
         self.refresh_session()?;
         let account = self.account();
@@ -112,7 +113,7 @@ impl JmapSession {
         // The emails of a sought email's second, which may precede it.
         let mut ties: Vec<EmailDoc> = Vec::new();
         let mut first = true;
-        while listing.items.len() < limit {
+        while listing.items.len() < limit && waiting() {
             if let Cursor::After { id, received } = &cursor
                 && self.anchor_refused
             {
@@ -173,7 +174,13 @@ impl JmapSession {
                     }),
                 )
             });
+            if !waiting() {
+                break;
+            }
             let reply = self.run(&batch)?;
+            if !waiting() {
+                break;
+            }
             let page: QueryResult = match reply.get(&query) {
                 Ok(page) => page,
                 Err(error) if error.is("anchorNotFound") => return Err(ListError::AnchorNotFound),
@@ -319,7 +326,7 @@ impl JmapSession {
     fn fresh(&mut self, folder: &str, limit: u32, reset: bool) -> Result<Delta, RemoteError> {
         let filter = email_filter(Some(folder), &SearchCriteria::default());
         let listing = self
-            .list(&filter, Cursor::Newest, usize_of(limit), true)
+            .list(&filter, Cursor::Newest, usize_of(limit), true, &|| true)
             .map_err(|error| error.into_remote("the anchor of a fresh listing is gone"))?;
         let email = listing
             .email_state
@@ -630,16 +637,17 @@ impl JmapSession {
             id: oldest.to_owned(),
             received,
         };
-        let listing = match self.list(&filter, after, limit, false) {
+        let listing = match self.list(&filter, after, limit, false, &|| true) {
             Ok(listing) => listing,
             Err(ListError::Remote(error)) => return Err(error),
             Err(ListError::AnchorNotFound) => {
                 // The anchor left the folder. Revisit its arrival second,
                 // including ties, rather than skipping potentially unseen ids.
                 let from = self.until(oldest, received, false)?;
-                self.list(&filter, from, limit, false).map_err(|error| {
-                    error.into_remote("the server lost an anchor it was not given")
-                })?
+                self.list(&filter, from, limit, false, &|| true)
+                    .map_err(|error| {
+                        error.into_remote("the server lost an anchor it was not given")
+                    })?
             }
         };
         let state = checkpoint.as_mut().map(|state| {
@@ -757,9 +765,22 @@ impl JmapSession {
         criteria: &SearchCriteria,
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
+        self.search_while(folder, criteria, limit, &|| true)
+    }
+
+    pub(crate) fn search_while(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        if !waiting() {
+            return Ok(Vec::new());
+        }
         let filter = self.search_filter(folder, criteria)?;
         let listing = self
-            .list(&filter, Cursor::Newest, usize_of(limit), false)
+            .list(&filter, Cursor::Newest, usize_of(limit), false, waiting)
             .map_err(|error| error.into_remote("the server lost an anchor it was not given"))?;
         Ok(listing.items)
     }

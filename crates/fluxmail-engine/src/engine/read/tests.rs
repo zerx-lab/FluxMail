@@ -88,6 +88,29 @@ fn a_tag_filter_is_judged_here_and_not_sent_to_servers() {
 }
 
 #[test]
+fn domain_pictures_are_bounded_local_lookups_even_when_the_cache_is_empty() {
+    let rig = Rig::new(server());
+    rig.fx.server.clear_calls();
+    let limit = fluxmail_proto::DomainPictures::BATCH;
+    let domains: Vec<_> = (0..limit + 2).map(|i| format!("{i}.example.org")).collect();
+    let Response::DomainPictures(pictures) = rig
+        .engine
+        .query(Query::DomainPictures {
+            domains: domains.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected cached pictures")
+    };
+    assert_eq!(pictures.len(), limit);
+    for (picture, domain) in pictures.iter().zip(domains) {
+        assert_eq!(picture.domain, domain);
+        assert!(picture.logo.is_none() && picture.icon.is_none());
+    }
+    assert!(rig.fx.server.calls().is_empty());
+}
+
+#[test]
 fn a_remote_request_for_a_local_folder_keeps_hits_without_claiming_a_server_answer() {
     let rig = Rig::new(server());
     let mut storage = rig.fx.storage.clone();

@@ -121,7 +121,8 @@ impl Engine {
 
     /// [`query`](Self::query) for a caller that may stop waiting: after
     /// `abandon` is given up, an attachment whose download has not begun is
-    /// not fetched, an export of mail ends, and the query fails.
+    /// not fetched, an export of mail ends, and a search stops before the
+    /// next folder or page. In each case the query fails.
     pub fn query_unless(&self, query: Query, abandon: &Abandon) -> Result<Response, Error> {
         match query {
             Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
@@ -210,6 +211,14 @@ impl Engine {
             Query::LocalAttachmentPreview { source, remaining } => self
                 .local_attachment_preview(&source, remaining)
                 .map(Response::LocalAttachmentPreview),
+            Query::LocalAttachmentPreviews {
+                message,
+                generation,
+                parts,
+                remaining,
+            } => self
+                .local_attachment_previews(message, generation, parts, remaining)
+                .map(Response::LocalAttachmentPreviews),
             Query::LocalMessageFiles { account, message } => self
                 .local_message_files(account, message)
                 .map(Response::LocalMessageFiles),
@@ -282,6 +291,12 @@ impl Engine {
             Query::SenderLogo { message } => self.sender_logo(message).map(Response::SenderLogo),
             Query::SenderLogos => self.sender_logos().map(Response::SenderLogos),
             Query::SiteIcons => self.site_icons().map(Response::SiteIcons),
+            Query::DomainPictures { mut domains } => {
+                domains.truncate(fluxmail_proto::DomainPictures::BATCH);
+                Ok(Response::DomainPictures(
+                    self.shared.lock()?.domain_pictures(&domains)?,
+                ))
+            }
             Query::DkimKey { identity } => self.dkim_key(identity).map(Response::DkimKey),
             Query::DkimPublication { identity } => self
                 .dkim_publication(identity)
@@ -310,13 +325,13 @@ impl Engine {
                 check()?;
                 Ok(Response::IndexedAttachment(bytes))
             }
-            Query::Search(search) => self.search(search, None).map(Response::Search),
+            Query::Search(search) => self.search(search, None, abandon).map(Response::Search),
             Query::SearchChecked {
                 search,
                 address,
                 settings,
             } => self
-                .search(search, Some((address, settings)))
+                .search(search, Some((address, settings)), abandon)
                 .map(Response::SearchChecked),
             Query::Correspondence(request) => {
                 self.correspondence(request).map(Response::Correspondence)

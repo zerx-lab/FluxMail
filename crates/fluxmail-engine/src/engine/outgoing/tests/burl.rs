@@ -344,10 +344,12 @@ fn a_message_the_server_will_not_build_now_is_stored_as_text() {
     let message = latest(&engine, MailboxRole::Inbox);
     queue(&engine, forward_of(account, message));
     until(&events, |event| {
-        matches!(event, Event::MessageSent { .. } | Event::OutboxChanged(_))
-            && outbox(&engine)
-                .iter()
-                .all(|item| matches!(item.state, OutboxState::Failed(_)))
+        matches!(
+            event,
+            Event::MessageSent { .. } | Event::OutboxChanged(_) | Event::OutboxUpserted(_)
+        ) && outbox(&engine)
+            .iter()
+            .all(|item| matches!(item.state, OutboxState::Failed(_)))
     });
     assert!(outbox(&engine).is_empty(), "{:?}", outbox(&engine));
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
@@ -363,10 +365,12 @@ fn a_url_the_server_will_not_authorize_now_leaves_the_message_to_go_as_text() {
     let (engine, events) = start(&fixture, &smtp, Http::default());
     queue(&engine, draft(account));
     until(&events, |event| {
-        matches!(event, Event::MessageSent { .. } | Event::OutboxChanged(_))
-            && outbox(&engine)
-                .iter()
-                .all(|item| matches!(item.state, OutboxState::Failed(_)))
+        matches!(
+            event,
+            Event::MessageSent { .. } | Event::OutboxChanged(_) | Event::OutboxUpserted(_)
+        ) && outbox(&engine)
+            .iter()
+            .all(|item| matches!(item.state, OutboxState::Failed(_)))
     });
     assert!(outbox(&engine).is_empty(), "{:?}", outbox(&engine));
     assert_eq!(fixture.server.uids_of("Sent"), [1]);

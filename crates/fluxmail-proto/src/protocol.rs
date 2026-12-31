@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -121,6 +123,14 @@ pub enum Query {
     /// Read a catalogued part already on this device. No remote fallback.
     LocalAttachmentPreview {
         source: crate::AttachmentRef,
+        remaining: u64,
+    },
+    /// Selected siblings only, in request order. One entry per distinct
+    /// part, with no remote fallback or writes to the attachment cache.
+    LocalAttachmentPreviews {
+        message: MessageId,
+        generation: u64,
+        parts: Vec<PartId>,
         remaining: u64,
     },
     /// Up to `limit` messages of `scope`, newest first, older than `before`
@@ -276,6 +286,11 @@ pub enum Query {
     /// ([`Command::FetchSiteIcon`]), by domain. Changes come as
     /// [`Event::SiteIconChanged`].
     SiteIcons,
+    /// Cached pictures only, for the first [`crate::DomainPictures::BATCH`]
+    /// sender domains. No network requests.
+    DomainPictures {
+        domains: Vec<String>,
+    },
     /// The identity's DKIM signing setup, with the DNS record that
     /// publishes its key; `None` when the identity does not sign.
     DkimKey {
@@ -908,6 +923,7 @@ pub enum Response {
     LocalMessageFiles(Option<crate::AttachmentMatch>),
     CompareAttachments(crate::AttachmentComparison),
     LocalAttachmentPreview(crate::LocalAttachmentPreview),
+    LocalAttachmentPreviews(Vec<crate::LocalAttachmentPreview>),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<ThreadNode>),
     ThreadPage(crate::CorrespondencePage),
@@ -925,6 +941,7 @@ pub enum Response {
     SenderLogo(Option<SenderLogo>),
     SenderLogos(Vec<DomainLogo>),
     SiteIcons(Vec<DomainIcon>),
+    DomainPictures(Vec<crate::DomainPictures>),
     DkimKey(Option<DkimKeyConfig>),
     Attachment(Bytes),
     IndexedAttachment(Bytes),
@@ -2448,6 +2465,41 @@ pub enum Command {
 }
 
 impl Event {
+    /// Entries in a snapshot or upsert. Only [`Self::OutboxChanged`] replaces
+    /// the whole queue. [`Self::OutboxRemoved`] carries just an id.
+    pub fn outbox_items(&self) -> &[OutboxItem] {
+        match self {
+            Self::OutboxChanged(items) => items,
+            Self::OutboxUpserted(item) => std::slice::from_ref(item.as_ref()),
+            _ => &[],
+        }
+    }
+
+    /// Apply a snapshot or an individual change to the queue initially read
+    /// with [`Query::Outbox`]. Other events leave the queue alone. In delivery
+    /// order the usual removal is from the front, without moving other rows.
+    pub fn apply_outbox(self, items: &mut VecDeque<OutboxItem>) {
+        match self {
+            Self::OutboxChanged(snapshot) => *items = snapshot.into(),
+            Self::OutboxUpserted(item) => {
+                let item = *item;
+                let key = (item.queued_at, item.id);
+                let at = items.partition_point(|row| (row.queued_at, row.id) < key);
+                if let Some(row) = items.get_mut(at).filter(|row| row.id == item.id) {
+                    *row = item;
+                } else {
+                    items.insert(at, item);
+                }
+            }
+            Self::OutboxRemoved { id } => {
+                if let Some(at) = items.iter().position(|row| row.id == id) {
+                    items.remove(at);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn attachment_change(&self) -> Option<crate::AttachmentChange> {
         match self {
             Self::AttachmentIndexChanged => Some(crate::AttachmentChange::Catalog),
@@ -2535,8 +2587,17 @@ pub enum Event {
         account: AccountId,
         identities: Vec<Identity>,
     },
-    /// The whole outbox, replacing what was known of it.
-    OutboxChanged(Vec<OutboxItem>),
+    /// The whole outbox, replacing what was known of it. Subscribe before
+    /// reading [`Query::Outbox`], then apply this and the per-entry events in order.
+    OutboxChanged(#[debug(skip)] Vec<OutboxItem>),
+    /// Insert or replace only this entry by id. A worker can claim an entry
+    /// before its enqueue announcement. Order by `(queued_at, id)`, oldest first.
+    OutboxUpserted(#[debug(skip)] Box<OutboxItem>),
+    /// Drop just this id, if present. Only the following outcome event, if
+    /// any, says whether it was sent, saved or taken back.
+    OutboxRemoved {
+        id: OutboxId,
+    },
     /// The exact prefix committed for this merge attempt, in request order.
     /// Published once for a valid receipt, including an empty prefix when
     /// preflight fails. Only rows after this prefix are safe to submit again.
@@ -3227,6 +3288,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn outbox_events_keep_copy_details_off_debug_logs() {
+        for event in [
+            Event::OutboxChanged(vec![outbox_item()]),
+            Event::OutboxUpserted(Box::new(outbox_item())),
+        ] {
+            assert_eq!(event.outbox_items(), [outbox_item()]);
+            let debug = format!("{event:?}");
+            assert!(!debug.contains("@example.org"));
+            assert!(!debug.contains("Re: Notes"));
+        }
+    }
+
     fn key() -> KeyInfo {
         KeyInfo {
             id: KeyId::new(1),
@@ -3507,6 +3581,14 @@ mod tests {
         round_trip(&Query::SenderLogo { message: id });
         round_trip(&Query::SenderLogos);
         round_trip(&Query::SiteIcons);
+        round_trip(&Query::DomainPictures {
+            domains: vec!["example.org".to_owned()],
+        });
+        round_trip(&Response::DomainPictures(vec![crate::DomainPictures {
+            domain: "example.org".to_owned(),
+            logo: None,
+            icon: None,
+        }]));
         round_trip(&Query::DkimKey {
             identity: IdentityId::new(2),
         });
@@ -4455,6 +4537,10 @@ mod tests {
                 identities: vec![identity()],
             },
             Event::OutboxChanged(vec![outbox_item()]),
+            Event::OutboxUpserted(Box::new(outbox_item())),
+            Event::OutboxRemoved {
+                id: OutboxId::new(5),
+            },
             Event::MessageSent {
                 id: OutboxId::new(5),
                 account,
@@ -5201,6 +5287,19 @@ mod tests {
             source: source.clone(),
             remaining: crate::LocalAttachmentPreview::BATCH_BYTES,
         });
+        round_trip(&Query::LocalAttachmentPreviews {
+            message: source.message,
+            generation: source.generation,
+            parts: vec![source.part.clone(), PartId("2.2".into())],
+            remaining: crate::LocalAttachmentPreview::BATCH_BYTES,
+        });
+        round_trip(&Response::LocalAttachmentPreviews(vec![
+            crate::LocalAttachmentPreview {
+                data: Some(Bytes(vec![0, 128, 255])),
+                inspected: 512,
+            },
+            crate::LocalAttachmentPreview::default(),
+        ]));
         for data in [None, Some(Bytes(vec![0, 128, 255]))] {
             round_trip(&Response::LocalAttachmentPreview(
                 crate::LocalAttachmentPreview {
@@ -5227,6 +5326,7 @@ mod tests {
         round_trip(&Event::AttachmentUsageChanged);
         round_trip(&Query::AttachmentResults {
             filter: crate::AttachmentFilter {
+                message: Some(MessageId::new(314)),
                 query: "成本 budget".into(),
                 dates: Some((-1, 1)),
                 sent: Some(false),

@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod burl;
+mod enqueue;
 mod staged;
 
 #[derive(Clone, Default)]
@@ -336,13 +337,15 @@ fn outbox(engine: &Engine) -> Vec<OutboxItem> {
 }
 
 fn failed(events: &Receiver<Event>, kind: FailureKind) -> OutboxId {
-    let event = until(events, |event| {
-        matches!(event, Event::OutboxChanged(items)
-        if items.first().is_some_and(|item| matches!(&item.state, OutboxState::Failed(error) if error.kind == kind)))
-    });
-    match event {
-        Event::OutboxChanged(items) => items.first().unwrap().id,
-        _ => panic!("unexpected event: {event:?}"),
+    loop {
+        let event = events.recv_blocking().unwrap();
+        if let Some(item) = event
+            .outbox_items()
+            .iter()
+            .find(|item| matches!(&item.state, OutboxState::Failed(error) if error.kind == kind))
+        {
+            return item.id;
+        }
     }
 }
 
@@ -533,10 +536,15 @@ fn a_retry_that_never_left_does_not_make_a_lost_answer_forgotten() {
 
     engine.execute(Command::CancelOutgoing { id }).unwrap();
     assert!(outbox(&engine).is_empty());
-    assert!(
-        std::iter::from_fn(|| events.try_recv().ok())
-            .all(|event| !matches!(event, Event::OutgoingCanceled { .. }))
-    );
+    let removed: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| {
+            matches!(
+                event,
+                Event::OutboxRemoved { .. } | Event::OutgoingCanceled { .. }
+            )
+        })
+        .collect();
+    assert_eq!(removed, [Event::OutboxRemoved { id }]);
 }
 
 #[test]
@@ -647,11 +655,23 @@ fn retry_after_a_failed_sent_copy_does_not_submit_again() {
     assert!(fixture.server.uids_of("Sent").is_empty());
 
     fixture.server.set_append_limit(None);
+    let retry = engine.subscribe();
     engine.execute(Command::RetryOutgoing { id }).unwrap();
     until(
         &events,
         |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
     );
+    let states: Vec<_> = std::iter::from_fn(|| retry.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::OutboxUpserted(item) => {
+                assert_eq!(item.id, id);
+                assert!(item.accepted);
+                Some(item.state)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, [OutboxState::Queued, OutboxState::Working]);
     assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
     assert!(outbox(&engine).is_empty());
@@ -779,8 +799,10 @@ fn a_copy_is_stored_though_the_connection_is_lost_while_looking_for_it() {
     queue(&engine, draft(account));
     until(&events, |event| {
         matches!(event, Event::MessageSent { .. })
-            || matches!(event, Event::OutboxChanged(items)
-                if items.iter().any(|item| matches!(item.state, OutboxState::Failed(_))))
+            || event
+                .outbox_items()
+                .iter()
+                .any(|item| matches!(item.state, OutboxState::Failed(_)))
     });
 
     assert!(outbox(&engine).is_empty(), "{:?}", outbox(&engine));
@@ -1173,10 +1195,10 @@ fn a_token_revoked_before_it_expires_is_renewed_to_store_a_draft_and_to_send() {
     let outcome = |events: &Receiver<Event>| {
         until(events, |event| match event {
             Event::DraftSaved { .. } | Event::MessageSent { .. } => true,
-            Event::OutboxChanged(items) => items
+            _ => event
+                .outbox_items()
                 .iter()
                 .any(|item| matches!(item.state, OutboxState::Failed(_))),
-            _ => false,
         })
     };
 
@@ -2183,7 +2205,16 @@ fn cancel_removes_a_queued_item_before_any_submission() {
         .wait_for_calls("the listing", |calls| calls.contains(&Call::List));
     queue(&engine, draft(account));
     let id = outbox(&engine).first().unwrap().id;
+    let cancellation = engine.subscribe();
     engine.execute(Command::CancelOutgoing { id }).unwrap();
+    assert_eq!(
+        cancellation.try_recv().unwrap(),
+        Event::OutboxRemoved { id }
+    );
+    assert_eq!(
+        cancellation.try_recv().unwrap(),
+        Event::OutgoingCanceled { id, account }
+    );
     assert!(outbox(&engine).is_empty());
     release.send(()).unwrap();
     sync(&engine, &events, account);

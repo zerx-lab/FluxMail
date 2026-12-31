@@ -179,7 +179,7 @@ impl PendingReply {
 pub(super) struct ReplyIndex(HashMap<(AccountId, MessageId), Vec<PendingReply>>);
 
 impl ReplyIndex {
-    pub(super) fn of(items: &[OutboxItem]) -> Self {
+    pub(super) fn of<'a>(items: impl IntoIterator<Item = &'a OutboxItem>) -> Self {
         let mut index = Self(HashMap::new());
         for item in items {
             let Some(reply) = &item.invitation_reply else {

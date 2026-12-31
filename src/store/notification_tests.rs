@@ -477,6 +477,78 @@ fn FailedAtStart() -> impl IntoElement {
 }
 
 #[component]
+fn OutboxReplay() -> impl IntoElement {
+    let store = Store::start(|| open(None));
+    let projected = stored(None);
+    store.subscribe_events(move |event| {
+        projected.replace(store.extension_outbox(event));
+    });
+    let replay = |event, expected: &[OutboxItem]| {
+        store.apply(event);
+        assert_eq!(store.outbox(), expected);
+        assert_eq!(
+            projected.replace(None),
+            Some(Event::OutboxChanged(expected.to_vec()))
+        );
+    };
+
+    let mut later = failed_send("pending");
+    later.state = OutboxState::Queued;
+    later.queued_at = 2;
+    let mut earlier = later.clone();
+    earlier.account = AccountId::new(2);
+    earlier.id = OutboxId::new(12);
+    earlier.subject = "Meeting reply".to_owned();
+    earlier.queued_at = 1;
+    earlier.invitation_reply = Some(fluxmail_proto::InvitationReply {
+        message: MessageId::new(11),
+        uid: "meeting".to_owned(),
+        sequence: 1,
+        recurrence_id: None,
+        response: fluxmail_proto::InvitationResponse::Accepted,
+    });
+    store.apply(Event::OutboxChanged(vec![later.clone()]));
+    earlier.state = OutboxState::Working;
+    replay(
+        Event::OutboxUpserted(Box::new(earlier.clone())),
+        &[earlier.clone(), later.clone()],
+    );
+    let pending =
+        || store.with_invitation_replies(AccountId::new(2), MessageId::new(11), <[_]>::len);
+    assert_eq!(pending(), 1);
+    earlier.accepted = true;
+    replay(
+        Event::OutboxUpserted(Box::new(earlier.clone())),
+        &[earlier.clone(), later.clone()],
+    );
+    assert_eq!(pending(), 0);
+    for _ in 0..2 {
+        replay(
+            Event::OutboxRemoved { id: earlier.id },
+            std::slice::from_ref(&later),
+        );
+    }
+    assert!(store.recent_tasks().is_empty());
+    store.apply(Event::MessageSent {
+        id: earlier.id,
+        account: earlier.account,
+    });
+    assert_eq!(
+        store.recent_tasks().first().unwrap().subject.as_str(),
+        earlier.subject
+    );
+    store.apply(Event::OutboxChanged(Vec::new()));
+    assert!(store.outbox().is_empty());
+    text("Replayed outbox")
+}
+
+#[test]
+fn outbox_events_keep_queue_order_invitation_state_and_extension_snapshots() {
+    let mut app = Headless::start(fixture_config(Root::of::<OutboxReplay>())).unwrap();
+    app.wait_for("Replayed outbox").unwrap();
+}
+
+#[component]
 fn LeaseFixture() -> impl IntoElement {
     let store = Store::start(|| open(None));
     let status = signal("Waiting for backend");
@@ -649,8 +721,12 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     });
     // One message is in the outbox and failed for this reason, or none is.
     on_host_event("outbox-failure", move |reason| {
-        let failed = reason.as_str().map(failed_send);
-        store.apply(Event::OutboxChanged(failed.into_iter().collect()));
+        store.apply(match reason.as_str() {
+            Some(reason) => Event::OutboxUpserted(Box::new(failed_send(reason))),
+            None => Event::OutboxRemoved {
+                id: OutboxId::new(9),
+            },
+        });
     });
     on_host_event("refuse-cancel", move |_| REFUSE_CANCEL.set(true));
     on_host_event("encrypted-mail", move |_| ENCRYPTED_MAIL.set(true));
@@ -666,7 +742,9 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
         }));
     });
     on_host_event("reply-canceled", move |_| {
-        store.apply(Event::OutboxChanged(Vec::new()));
+        store.apply(Event::OutboxRemoved {
+            id: OutboxId::new(1),
+        });
         store.apply(Event::OutgoingCanceled {
             id: OutboxId::new(1),
             account: ACCOUNT,
@@ -681,38 +759,35 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
         alerts.present_alert(IncomingMailAlert::from_summary(&delivery(43), false));
     });
     let fail_reply = move |kind| {
-        let mut items = store.outbox.get_untracked();
-        for item in &mut items {
+        for mut item in store.outbox.get_untracked() {
             item.state = OutboxState::Failed(Failure::new(kind, "delivery failed"));
+            store.apply(Event::OutboxUpserted(Box::new(item)));
         }
-        store.apply(Event::OutboxChanged(items));
     };
     on_host_event("reply-failed", move |_| {
         fail_reply(FailureKind::Unauthenticated)
     });
     on_host_event("reply-unfiled", move |_| {
-        let mut items = store.outbox.get_untracked();
-        for item in &mut items {
+        for mut item in store.outbox.get_untracked() {
             item.accepted = true;
             item.state = OutboxState::Failed(Failure::new(FailureKind::Conflict, "no such folder"));
+            store.apply(Event::OutboxUpserted(Box::new(item)));
         }
-        store.apply(Event::OutboxChanged(items));
     });
     on_host_event("reply-offline", move |_| {
         fail_reply(FailureKind::Unavailable)
     });
     // The server's answer to the cancel got lost; the engine asks again.
     on_host_event("cancel-unanswered", move |_| {
-        let mut items = store.outbox.get_untracked();
-        for item in &mut items {
+        for mut item in store.outbox.get_untracked() {
             item.undo = Some(fluxmail_proto::SendUndo {
                 until: 0,
                 on_server: true,
                 cancellation_requested: true,
             });
             item.state = OutboxState::Failed(Failure::new(FailureKind::Unavailable, "timed out"));
+            store.apply(Event::OutboxUpserted(Box::new(item)));
         }
-        store.apply(Event::OutboxChanged(items));
     });
     on_host_event("island-code", move |value| {
         let id = value.as_i64().unwrap();

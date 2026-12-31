@@ -395,10 +395,16 @@ fn send_held_in_background(store: Store) {
 /// What quitting now does to messages being written or sent, as the text of
 /// the question; `None` when nothing is at stake. One handed to the server
 /// is not promised to go out later: whether it arrived may stay unknown.
-fn quit_consequence(writing: bool, outbox: &[OutboxItem]) -> Option<&'static str> {
+fn quit_consequence<'a>(
+    writing: bool,
+    outbox: impl IntoIterator<Item = &'a OutboxItem>,
+) -> Option<&'static str> {
     let mut sending = false;
     let mut submitting = false;
-    for item in outbox.iter().filter(|item| leaves_only_while_open(item)) {
+    for item in outbox
+        .into_iter()
+        .filter(|item| leaves_only_while_open(item))
+    {
         sending = true;
         submitting |= item.state == OutboxState::Working;
     }

@@ -597,7 +597,7 @@ impl GraphSession {
             message_options(),
         ));
         Ok(BackfillPage {
-            items: self.collect(&target, folder, count, &|_| true)?,
+            items: self.collect(&target, folder, count, &|| true, &|_| true)?,
             state: None,
         })
     }
@@ -693,7 +693,7 @@ impl GraphSession {
             value(&filter),
             message_options()
         ));
-        self.collect(&target, "", u32::MAX, &|_| true)
+        self.collect(&target, "", u32::MAX, &|| true, &|_| true)
     }
 
     pub(crate) fn search(
@@ -701,6 +701,16 @@ impl GraphSession {
         folder: Option<&str>,
         criteria: &SearchCriteria,
         limit: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        self.search_while(folder, criteria, limit, &|| true)
+    }
+
+    pub(crate) fn search_while(
+        &self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+        waiting: &dyn Fn() -> bool,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
         let scope = match folder {
             Some(folder) => self
@@ -716,7 +726,7 @@ impl GraphSession {
                     "{scope}?$search={}&{options}",
                     value(&format!("\"{query}\""))
                 );
-                self.collect(&target, owner, limit, &|item| {
+                self.collect(&target, owner, limit, waiting, &|item| {
                     search::matches(item, criteria)
                 })
             }
@@ -726,7 +736,7 @@ impl GraphSession {
                     value(&filter),
                     value("receivedDateTime desc"),
                 );
-                self.collect(&target, owner, limit, &|_| true)
+                self.collect(&target, owner, limit, waiting, &|_| true)
             }
         }
     }
@@ -882,10 +892,11 @@ impl GraphSession {
         target: &str,
         folder: &str,
         want: u32,
+        waiting: &dyn Fn() -> bool,
         keep: &dyn Fn(&RemoteItem) -> bool,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
         let wanted = usize::try_from(want).unwrap_or(usize::MAX);
-        if wanted == 0 {
+        if wanted == 0 || !waiting() {
             return Ok(Vec::new());
         }
         let top = want.clamp(1, ITEM_PAGE);
@@ -903,8 +914,8 @@ impl GraphSession {
                 }
             }
             match next {
-                Some(link) => reply = self.http.follow(&link, None)?.ok()?,
-                None => return Ok(items),
+                Some(link) if waiting() => reply = self.http.follow(&link, None)?.ok()?,
+                _ => return Ok(items),
             }
         }
     }

@@ -498,6 +498,7 @@ fn remove_button(store: Store, account: ReadSignal<Account>) -> impl IntoElement
         tr("accounts.list.remove"),
     )
     .accessibility_label(move || remove_label(account))
+    .disabled(move || store.removal_pending(account.with(|a| a.id)))
     .on_press(move || confirm_remove_account(store, account.get_untracked()))
 }
 
@@ -684,6 +685,7 @@ fn account_card(
             .child(
                 ui::danger_row(Icon::Trash, tr("accounts.list.remove"))
                     .accessibility_label(move || remove_label(account))
+                    .disabled(move || store.removal_pending(account.with(|a| a.id)))
                     .on_press(move || confirm_remove_account(store, account.get_untracked())),
             ),
     )

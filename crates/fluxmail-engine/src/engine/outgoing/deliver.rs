@@ -10,7 +10,7 @@ use fluxmail_proto::{
 use super::invitation::{dispatch, organizer, remember_sent_invitation};
 use super::relay::{Failed, Relay, Route};
 use super::{
-    MDN_SENT, announce_outbox, answer_lost, cannot_hide_recipients, configured, delivers_copies,
+    MDN_SENT, announce_progress, answer_lost, cannot_hide_recipients, configured, delivers_copies,
     finish_cancel,
 };
 use crate::compose::{self, receipt_note};
@@ -222,8 +222,12 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
         if !matches!(error, Error::CalendarChanged | Error::OutgoingInvalid(_)) {
             return Err(error);
         }
-        storage.set_outbox_state(id, &OutboxState::Failed(Failure::from(error)))?;
-        announce_outbox(&storage)?;
+        announce_progress(
+            &mut storage,
+            id,
+            Some(&OutboxState::Failed(Failure::from(error))),
+            None,
+        )?;
         return Ok(None);
     }
     let account = configured(&*storage, entry.item.account)?;
@@ -235,7 +239,7 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
         .set_outbox_state(id, &OutboxState::Working)?
         .ok_or(Error::OutboxNotFound(id))?;
     if changed {
-        announce_outbox(&storage)?;
+        storage.publish(Event::OutboxUpserted(Box::new(entry.item.clone())));
     }
     Ok(Some(Delivery { entry, account }))
 }
@@ -817,7 +821,8 @@ fn start_hold(
     };
     let result = if status == SubmissionStatus::Pending {
         let mut storage = ctx.lock()?;
-        storage.set_outbox_progress(
+        announce_progress(
+            &mut storage,
             id,
             Some(&OutboxState::Queued),
             Some(&OutboxPhase::ServerPending {
@@ -827,7 +832,6 @@ fn start_hold(
                 return_to_editor: false,
             }),
         )?;
-        announce_outbox(&storage)?;
         Ok(false)
     } else {
         settle_submission(ctx, account, entry, settings, status)
@@ -886,7 +890,6 @@ fn mark_held(ctx: &Ctx<'_>, entry: &OutboxEntry, until: i64) -> Result<bool, Err
         &OutboxPhase::ServerHeld { until },
         Some(&OutboxState::Queued),
     )?;
-    announce_outbox(&ctx.lock()?)?;
     Ok(false)
 }
 
@@ -1072,7 +1075,7 @@ fn hold_locally(
         return Ok(false);
     };
     if waiting {
-        announce_outbox(&storage)?;
+        storage.publish(Event::OutboxUpserted(Box::new(current.item)));
         return Ok(false);
     }
     drop(storage);
@@ -1266,7 +1269,8 @@ fn reconcile_submission(
             Err(error) if cannot_unsend(&error) => {
                 let mut storage = ctx.lock()?;
                 // The server can still report Pending after it refuses to unsend.
-                storage.set_outbox_progress(
+                announce_progress(
+                    &mut storage,
                     entry.item.id,
                     Some(&OutboxState::Failed(Failure::new(
                         FailureKind::Conflict,
@@ -1279,7 +1283,6 @@ fn reconcile_submission(
                         return_to_editor: false,
                     }),
                 )?;
-                announce_outbox(&storage)?;
             }
             Err(error) => return Err(error.into()),
         }
@@ -1341,12 +1344,12 @@ fn settle_submission(
                     ..
                 }
             ) {
-                storage.set_outbox_progress(
+                announce_progress(
+                    &mut storage,
                     entry.item.id,
                     Some(&OutboxState::Returned),
                     Some(&OutboxPhase::Ready),
                 )?;
-                announce_outbox(&storage)?;
             } else {
                 finish_cancel(&mut storage, &current)?;
             }
@@ -2473,6 +2476,9 @@ fn mark_submitted(
         ctx.shared
             .send(ctx.account, crate::shared::Control::PushFlags);
     }
+    if state.is_some() {
+        storage.publish(Event::OutboxUpserted(Box::new(current.item.clone())));
+    }
     drop(storage);
     remember_sent_invitation(ctx, &current)
 }
@@ -2563,8 +2569,7 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
     let Some(current) = storage.outbox_entry(id)? else {
         return Ok(()); // Concurrent cancellation or account removal.
     };
-    // A failure publishing the new outbox must never requeue mail that
-    // was already given back by its server.
+    // Never requeue mail that was already given back by its server.
     if current.item.state == OutboxState::Returned {
         return Ok(());
     }
@@ -2599,15 +2604,13 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
             "account {}: the server put off holding a scheduled message: {error}",
             ctx.account
         );
-        storage.set_outbox_progress(id, Some(&OutboxState::Queued), hold.as_ref())?;
-        return announce_outbox(&storage);
+        return announce_progress(&mut storage, id, Some(&OutboxState::Queued), hold.as_ref());
     }
     if (hold.is_some() || copy_limited.is_some())
         && limited <= SILENT_RATE_LIMITS
         && wait.is_some_and(|wait| wait <= SILENT_WAIT)
     {
-        storage.set_outbox_progress(id, Some(&OutboxState::Queued), hold.as_ref())?;
-        return announce_outbox(&storage);
+        return announce_progress(&mut storage, id, Some(&OutboxState::Queued), hold.as_ref());
     }
     let status = match &error {
         Error::Remote(remote) => remote.status.clone(),
@@ -2658,8 +2661,12 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
         Some(status) if failure.status.is_none() => failure.with_status(status),
         _ => failure,
     };
-    storage.set_outbox_progress(id, Some(&OutboxState::Failed(failure)), hold.as_ref())?;
-    announce_outbox(&storage)
+    announce_progress(
+        &mut storage,
+        id,
+        Some(&OutboxState::Failed(failure)),
+        hold.as_ref(),
+    )
 }
 
 /// Lists the stored copy here without waiting for a sync. `None` when the
@@ -2824,8 +2831,7 @@ fn finish(
             message: saved.ok_or_else(|| protocol("the draft was not cached"))?,
         },
     };
-    storage.delete_outbox(id)?;
-    announce_outbox(storage)?;
+    super::remove_entry(storage, entry, super::Removal::Sent)?;
     storage.publish(event);
     Ok(())
 }

@@ -60,6 +60,42 @@ impl Store {
         }
     }
 
+    pub(crate) async fn local_attachment_previews(
+        self,
+        message: MessageId,
+        generation: u64,
+        parts: Vec<PartId>,
+        remaining: u64,
+    ) -> Result<Vec<fluxmail_proto::LocalAttachmentPreview>, super::Message> {
+        if let [part] = parts.as_slice() {
+            let source = fluxmail_proto::AttachmentRef {
+                message,
+                generation,
+                part: part.clone(),
+            };
+            return self
+                .local_attachment_preview(source, remaining)
+                .await
+                .map(|preview| vec![preview]);
+        }
+        let count = parts.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        match self
+            .request(Query::LocalAttachmentPreviews {
+                message,
+                generation,
+                parts,
+                remaining,
+            })
+            .await?
+        {
+            Response::LocalAttachmentPreviews(reads) if reads.len() == count => Ok(reads),
+            _ => Err(super::Message::MailOperation),
+        }
+    }
+
     pub(crate) async fn attachment_selection_current(
         self,
         files: Vec<fluxmail_proto::AttachmentRef>,

@@ -118,9 +118,9 @@ pub use storage::{
     MailboxSwitched, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
     NetworkOptions, NewCopy, NewKey, NewMessage, NewOp, NewOutbox, ObjectRef, OpId, OpKind,
     OutboxCopy, OutboxEntry, OutboxPhase, QueueImport, QueuedOp, RecordChange, RecordSource,
-    Relocated, Relocation, Schedule, SenderLogoRecord, SiteIconRecord, Storage, StorageError,
-    StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, partial,
-    undelivered,
+    Relocated, Relocation, Schedule, SearchCopies, SenderLogoRecord, SiteIconRecord, Storage,
+    StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts,
+    accepted, partial, undelivered,
 };
 pub use store_remote::{
     ArchivePage, BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem,

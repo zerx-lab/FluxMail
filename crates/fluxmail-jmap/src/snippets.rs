@@ -61,11 +61,12 @@ impl JmapSession {
         folder: Option<&str>,
         criteria: &SearchCriteria,
         limit: u32,
+        waiting: &dyn Fn() -> bool,
     ) -> Result<SearchHits, RemoteError> {
-        let items = self.search(folder, criteria, limit)?;
-        let snippets = if wants_snippets(criteria) && !items.is_empty() {
+        let items = self.search_while(folder, criteria, limit, waiting)?;
+        let snippets = if wants_snippets(criteria) && !items.is_empty() && waiting() {
             let filter = self.search_filter(folder, criteria)?;
-            match self.snippets(&filter, &items) {
+            match self.snippets(&filter, &items, waiting) {
                 Ok(snippets) => snippets,
                 Err(error) => {
                     log::warn!("JMAP: SearchSnippet/get failed, listing without excerpts: {error}");
@@ -83,10 +84,14 @@ impl JmapSession {
         &mut self,
         filter: &Value,
         items: &[RemoteItem],
+        waiting: &dyn Fn() -> bool,
     ) -> Result<Vec<(String, String)>, RemoteError> {
         let account = self.account();
         let mut found = Vec::new();
         for ids in items.chunks(self.chunk()) {
+            if !waiting() {
+                break;
+            }
             let ids: Vec<&str> = ids.iter().map(|item| item.id.as_str()).collect();
             let mut batch = Batch::new();
             let get = batch.call(

@@ -2378,17 +2378,7 @@ impl Storage for MemoryStorage {
         offset: u32,
         limit: u32,
     ) -> Result<fluxmail_proto::AttachmentResults, StorageError> {
-        Ok(locked(&self.0).results(filter, offset, limit, None))
-    }
-
-    fn message_files(
-        &self,
-        message: MessageId,
-    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError> {
-        Ok(locked(&self.0)
-            .results(&Default::default(), 0, 1, Some(message))
-            .groups
-            .pop())
+        Ok(locked(&self.0).results(filter, offset, limit))
     }
 
     fn attachment_revision(&self) -> Result<u64, StorageError> {

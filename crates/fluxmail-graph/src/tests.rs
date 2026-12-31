@@ -2119,6 +2119,25 @@ fn searchable(fake: &FakeGraph) -> (String, String, String) {
 }
 
 #[test]
+fn abandoning_a_graph_search_skips_the_next_link() {
+    let fake = FakeGraph::start();
+    searchable(&fake);
+    let mut session = open(&fake);
+    fake.state().page_cap = 1;
+    let criteria = SearchCriteria {
+        text: Some("plan".into()),
+        ..SearchCriteria::default()
+    };
+    let before = mark(&fake);
+    session
+        .search_hits_while(None, &criteria, 10, &|| mark(&fake) == before)
+        .unwrap();
+    assert_eq!(mark(&fake) - before, 1);
+    assert_eq!(session.search(None, &criteria, 10).unwrap().len(), 3);
+    assert_clean(&fake);
+}
+
+#[test]
 fn a_text_search_goes_through_search_and_stays_in_its_folder() {
     let fake = FakeGraph::start();
     let (a, b, c) = searchable(&fake);

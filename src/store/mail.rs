@@ -17,6 +17,8 @@ use super::{BodyResult, Message, MoveReceipt, PendingBody, Store, describe, tran
 /// The most messages one undo command names, as the moves do.
 const UNDO_BATCH: usize = 500;
 
+const PREFETCH_MAX_BYTES: u32 = 4 * 1024 * 1024;
+
 /// How long an undo waits before it asks again about a message that no
 /// listed change names any more.
 const UNDO_RETRY: Duration = Duration::from_millis(500);
@@ -65,7 +67,7 @@ impl Store {
 
     /// The current outgoing queue (tracked where read).
     pub(crate) fn outbox(self) -> Vec<OutboxItem> {
-        self.outbox.get()
+        self.outbox.get().into()
     }
 
     /// Changes when the engine invalidates a mail query (tracked where read).
@@ -229,19 +231,37 @@ impl Store {
                 PendingBody {
                     token: Rc::clone(&token),
                     readers: vec![tx],
+                    removed_accounts: Vec::new(),
                 },
             );
             Some(token)
         });
         if let Some(token) = start {
             self.run_operation(async move {
-                let result = match self.request(Query::ReaderBody { id, local_only }).await {
+                let mut result = match self.request(Query::ReaderBody { id, local_only }).await {
                     Ok(Response::ReaderBody(Some(body))) if body.id == id => {
                         Ok(Some(Rc::new(body)))
                     }
                     Ok(Response::ReaderBody(None)) if local_only => Ok(None),
                     Ok(_) => Err(Message::MailOperation),
                     Err(error) => Err(mail_failure(error)),
+                };
+                // A body has no account ID. Only reads that crossed an account
+                // removal need a local summary lookup to verify ownership.
+                let verify_owner = matches!(result, Ok(Some(_)))
+                    && self.body_cache.with(|cache| {
+                        cache.pending.get(&id).is_some_and(|p| {
+                            Rc::ptr_eq(&p.token, &token) && !p.removed_accounts.is_empty()
+                        })
+                    });
+                let owner = if verify_owner {
+                    self.message_summary(id)
+                        .await
+                        .ok()
+                        .filter(|m| m.id == id)
+                        .map(|m| m.account)
+                } else {
+                    None
                 };
                 self.body_cache.with(|cache| {
                     // Removal, a new invitation response or a privacy change
@@ -254,6 +274,11 @@ impl Store {
                         return;
                     }
                     if let Some(pending) = cache.pending.remove(&id) {
+                        if verify_owner
+                            && owner.is_none_or(|id| pending.removed_accounts.contains(&id))
+                        {
+                            result = Err(Message::NotFound);
+                        }
                         if let Ok(Some(body)) = &result
                             && body.invitation.is_none()
                             && body.security.is_none()
@@ -271,14 +296,17 @@ impl Store {
         rx.recv().await.map_err(|_| Message::NotFound)?
     }
 
-    /// Queues message IDs to warm in the in-memory body cache using a single
-    /// background worker so prefetching never contends with interactive loads.
-    pub(crate) fn prefetch_bodies(self, ids: Vec<MessageId>) {
+    /// Only warm known small messages. Some providers report zero when the
+    /// size is missing, even for an original larger than the entire cache.
+    pub(crate) fn prefetch_bodies(self, targets: Vec<(MessageId, u32)>) {
         let revision = self.remote_rules_revision.get_untracked();
         let start_worker = self.body_cache.with(|cache| {
             cache.prefetch_queue.clear();
-            for id in ids {
-                if cache.get(id, revision).is_none() && !cache.prefetch_queue.contains(&id) {
+            for (id, size) in targets {
+                if (1..=PREFETCH_MAX_BYTES).contains(&size)
+                    && cache.get(id, revision).is_none()
+                    && !cache.prefetch_queue.contains(&id)
+                {
                     cache.prefetch_queue.push_back(id);
                 }
             }

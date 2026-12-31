@@ -30,21 +30,28 @@ fn filter_server(settings: &mut ServerSettings) -> Option<(&Endpoint, &mut Optio
 }
 
 impl Store {
+    /// Keep every removal control for this account disabled through the
+    /// final release of downloads, including after the person cancels.
+    pub(crate) fn removal_pending(self, id: AccountId) -> bool {
+        self.removals.with(|removals| removals.contains(&id))
+    }
+
     /// Whether to ask about removing the account `id`: `false` while an
     /// earlier request is still under way. [`Self::end_removal`] ends one.
     pub(crate) fn begin_removal(self, id: AccountId) -> bool {
-        self.removals.with(|removals| {
-            let begins = !removals.contains(&id);
-            if begins {
-                removals.push(id);
-            }
-            begins
-        })
+        if self
+            .removals
+            .with_untracked(|removals| removals.contains(&id))
+        {
+            return false;
+        }
+        self.removals.update(|removals| removals.push(id));
+        true
     }
 
     pub(crate) fn end_removal(self, id: AccountId) {
         self.removals
-            .with(|removals| removals.retain(|known| *known != id));
+            .update(|removals| removals.retain(|known| *known != id));
     }
 
     /// Holds what the account would download while its removal is asked
@@ -57,7 +64,7 @@ impl Store {
     /// hidden window may wait for days. An answer given after new mail came
     /// is refused, and can be asked again.
     pub(crate) fn release_held_downloads(self) {
-        for id in self.removals.with(|removals| removals.clone()) {
+        for id in self.removals.get_untracked() {
             self.run_operation(async move {
                 if let Err(message) = self.hold_downloads(id, false).await {
                     self.report("notifications.remove_account", message);

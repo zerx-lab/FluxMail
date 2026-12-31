@@ -444,6 +444,7 @@ pub(super) fn account_actions(
         danger_menu_item(Some(Icon::Trash), tr("accounts.list.remove"), move || {
             confirm_remove_account(store, account.get_untracked())
         })
+        .disabled(move || store.removal_pending(account_id))
         .into_element(),
     ]
 }

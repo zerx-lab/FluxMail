@@ -485,8 +485,8 @@ impl Store {
                     Err(Message::Label("compose.outbox.gone"))
                 }
                 Event::AccountRemoved { id: gone } if *gone == account => Err(Message::NotFound),
-                Event::OutboxChanged(items) => {
-                    let Some(item) = items.iter().find(|item| {
+                Event::OutboxChanged(_) | Event::OutboxUpserted(_) => {
+                    let Some(item) = event.outbox_items().iter().find(|item| {
                         item.id == id
                             && item.account == account
                             && item.compose == compose
@@ -556,7 +556,8 @@ impl Store {
         let (changed, changes) = async_channel::bounded(1);
         let account = sender.account;
         let subscription = self.subscribe_events(move |event| {
-            if matches!(event, Event::OutboxChanged(_))
+            if matches!(event, Event::OutboxChanged(_) | Event::OutboxRemoved { .. })
+                || matches!(event, Event::OutboxUpserted(item) if item.compose == compose && item.kind == OutboxKind::SaveDraft)
                 || matches!(event, Event::AccountRemoved { id } if *id == account)
                 || matches!(event, Event::AccountUpdated(a) | Event::AccountAdded(a) if a.id == account)
             {

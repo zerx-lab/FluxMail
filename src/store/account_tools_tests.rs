@@ -790,7 +790,11 @@ impl Backend for Connection {
                 Err(Failure::new(FailureKind::Unavailable, "history timed out"))
             });
         }
-        let held = self.0.holding.get() && matches!(command, Command::DeleteMailboxAcl { .. });
+        let held = self.0.holding.get()
+            && matches!(
+                command,
+                Command::DeleteMailboxAcl { .. } | Command::HoldDownloads { hold: false, .. }
+            );
         let answer = self.0.execute(command);
         if !held {
             return Box::pin(ready(answer));
@@ -2248,14 +2252,22 @@ fn pressing_remove_again_before_the_question_shows_asks_once() -> Outcome {
         app.answer_dialogs_myself();
         send(&mut app, "hold")?;
         app.press(REMOVE)?;
-        app.press(REMOVE)?;
+        same(app.screen().enabled(REMOVE)?, false)?;
+        same(app.press(REMOVE).is_err(), true)?;
         same(app.screen().dialogs().len(), 0)?;
         send(&mut app, "release")?;
         app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())?;
+        send(&mut app, "hold")?;
         app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
         same(app.screen().dialogs().len(), 1)?;
 
-        // Once answered, it can be asked again.
+        // A second review must wait for the first to release downloads.
+        logged(&mut app, "hold downloads false")?;
+        same(app.screen().enabled(REMOVE)?, false)?;
+        send(&mut app, "release")?;
+        app.wait_until("ready to remove again", GONE, |screen| {
+            screen.enabled(REMOVE) == Ok(true)
+        })?;
         app.press(REMOVE)?;
         app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 2)?;
         app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;

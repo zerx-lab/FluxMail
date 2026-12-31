@@ -678,10 +678,8 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
     // what its announcements said when each message was queued.
     let mut queued: BTreeMap<u64, OutboxItem> = BTreeMap::new();
     for event in rig.drain() {
-        if let Event::OutboxChanged(items) = event {
-            for item in items {
-                queued.entry(item.compose.0).or_insert(item);
-            }
+        for item in event.outbox_items() {
+            queued.entry(item.compose.0).or_insert_with(|| item.clone());
         }
     }
     assert_eq!(queued.keys().copied().collect::<Vec<_>>(), [100, 101, 102]);
@@ -719,11 +717,23 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
 
 #[test]
 fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
-    const ROWS: usize = 6;
-    let (rig, _) = Rig::sending(rig::server());
+    const ROWS: usize = 100;
+    let (rig, sent) = Rig::sending(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();
     let template = templates(&rig)[0].id;
-    rig.drain();
+    // Hold the worker until all rows are queued. A late subscriber starts
+    // with a query and must see the same progress as the first one.
+    let release = rig.fx.server.hold_next_list();
+    rig.fx.server.clear_calls();
+    rig.engine
+        .execute(Command::Sync {
+            account: Some(rig.account),
+        })
+        .unwrap();
+    rig.fx.server.wait_for_calls("the listing", |calls| {
+        calls.contains(&crate::testing::Call::List)
+    });
+    let first = rig.engine.subscribe();
 
     rig.engine
         .execute(Command::SendMerge {
@@ -743,12 +753,61 @@ fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
         })
         .unwrap();
 
-    // The worker announces what it does with the messages after that.
-    let first = rig.drain().into_iter().find_map(|event| match event {
-        Event::OutboxChanged(items) => Some(items.len()),
-        _ => None,
-    });
-    assert_eq!(first, Some(ROWS));
+    let late = rig.engine.subscribe();
+    let queued = outbox(&rig);
+    let (seeded, snapshot) = rig.engine.subscribe_with_outbox().unwrap();
+    assert_eq!(snapshot, queued);
+    assert_eq!(queued.len(), ROWS);
+    assert_eq!(
+        first.try_recv().unwrap(),
+        Event::OutboxChanged(queued.clone())
+    );
+
+    // A failed full read must not interrupt a delivery or lose its outcome.
+    rig.fx.storage.fail_next_outbox_read();
+    release.send(()).unwrap();
+    rig.sync();
+    assert!(matches!(
+        rig.engine.query(Query::Outbox),
+        Err(Error::Storage(_))
+    ));
+    assert!(outbox(&rig).is_empty());
+    let delivered = sent.all();
+    assert_eq!(delivered.len(), ROWS);
+    for (at, (envelope, _)) in delivered.iter().enumerate() {
+        assert_eq!(envelope.recipients, [format!("reader{at}@example.org")]);
+    }
+
+    for events in [first, late, seeded] {
+        let mut changes = std::iter::from_fn(|| events.try_recv().ok()).filter(|event| {
+            matches!(
+                event,
+                Event::OutboxChanged(_)
+                    | Event::OutboxUpserted(_)
+                    | Event::OutboxRemoved { .. }
+                    | Event::MessageSent { .. }
+            )
+        });
+        for item in &queued {
+            let id = item.id;
+            assert_eq!(
+                changes.next(),
+                Some(Event::OutboxUpserted(Box::new(OutboxItem {
+                    state: fluxmail_proto::OutboxState::Working,
+                    ..item.clone()
+                })))
+            );
+            assert_eq!(changes.next(), Some(Event::OutboxRemoved { id }));
+            assert_eq!(
+                changes.next(),
+                Some(Event::MessageSent {
+                    id,
+                    account: rig.account
+                })
+            );
+        }
+        assert_eq!(changes.next(), None);
+    }
 }
 
 #[test]

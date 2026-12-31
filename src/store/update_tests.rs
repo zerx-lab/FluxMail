@@ -31,6 +31,8 @@ const NOTICE: &str = "Update ready";
 const NOTHING_YET: &str = "Log: nothing";
 /// Past the first automatic check, which waits for the launch to settle.
 const LAUNCHED: Duration = Duration::from_secs(16);
+// Move one check interval at a time. The hourly timer must fire, but
+// rendering every display frame between checks obscures what is tested.
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
 type Found = Result<Option<Release>, UpdateFailure>;
@@ -324,7 +326,7 @@ fn a_newer_version_is_fetched_quietly_then_offered_once_and_kept_in_the_title_ba
 
     // The notice goes, the pill stays; later checks repeat neither.
     app.wait_for_gone(NOTICE, Duration::from_secs(20)).unwrap();
-    app.run_for(HOUR).unwrap();
+    app.fast_forward(HOUR).unwrap();
     assert!(has(&app, PILL));
     assert!(!app.shows(NOTICE));
     assert!(app.shows(NOTHING_YET));
@@ -360,7 +362,7 @@ fn quitting_installs_what_is_ready_only_while_updates_are_automatic() {
     tell(&mut app, "about");
     app.wait_for("Not checked yet").unwrap();
     app.press("role:switch[Update automatically]").unwrap();
-    app.run_for(HOUR).unwrap();
+    app.fast_forward(HOUR).unwrap();
     assert!(app.shows("Not checked yet"));
     assert!(!has(&app, PILL));
 
@@ -411,18 +413,22 @@ fn a_ready_version_outlives_a_failed_check_but_not_its_withdrawal() {
     app.run_for(LAUNCHED).unwrap();
     app.wait_for(PILL).unwrap();
     offer(&mut app, "offline");
-    app.run_for(HOUR).unwrap();
+    app.fast_forward(HOUR).unwrap();
     assert!(has(&app, PILL));
+    tell(&mut app, "count");
+    app.wait_for("Log: 2 checks").unwrap();
 
     offer(&mut app, "1.3.0");
-    app.run_for(HOUR).unwrap();
+    app.fast_forward(HOUR).unwrap();
     app.wait_for("FluxMail 1.3.0 installs when you quit")
         .unwrap();
 
     app.send_host_event("offer", nsh_core::JsonValue::Null)
         .unwrap();
-    app.run_for(HOUR).unwrap();
+    app.fast_forward(HOUR).unwrap();
     app.wait_for_gone(PILL, Duration::from_secs(1)).unwrap();
+    tell(&mut app, "count");
+    app.wait_for("Log: 2 checks, 4 checks").unwrap();
 }
 
 #[test]
@@ -449,7 +455,7 @@ fn restarting_asks_first_about_a_message_on_its_way() {
 fn a_system_package_only_points_to_the_download() {
     let mut app = start(Root::of::<SystemPackage>());
     tell(&mut app, "about");
-    app.run_for(HOUR).unwrap();
+    app.fast_forward(HOUR).unwrap();
     tell(&mut app, "count");
     app.wait_for("Log: 0 checks").unwrap();
     assert!(!has(&app, "role:switch[Update automatically]"));

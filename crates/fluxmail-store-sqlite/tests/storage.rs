@@ -7325,6 +7325,56 @@ fn an_html_signature_is_kept_replaced_and_cleared() {
 }
 
 #[test]
+fn search_copy_positions_keep_accounts_drafts_and_id_kinds_separate() {
+    let (mut storage, ada, inbox) = with_inbox();
+    let archive = add_mailbox(&mut storage, ada.id, "Archive", MailboxRole::Archive);
+    let drafts = add_mailbox(&mut storage, ada.id, "Drafts", MailboxRole::Drafts);
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.org"))
+        .unwrap();
+    let other = add_mailbox(&mut storage, bob.id, "Archive", MailboxRole::Archive);
+    let rows = |date, draft| {
+        let flags = MessageFlags {
+            draft,
+            ..MessageFlags::default()
+        };
+        vec![
+            NewMessage {
+                flags,
+                email_id: Some("x".into()),
+                ..message(2, date)
+            },
+            NewMessage {
+                flags,
+                ..remote_message("x", date + 1)
+            },
+            NewMessage {
+                flags,
+                ..message(3, date + 2)
+            },
+        ]
+    };
+    let received = ids(&storage
+        .insert_messages(inbox, rows(10, false))
+        .unwrap()
+        .added);
+    let filed = ids(&storage
+        .insert_messages(archive, rows(20, false))
+        .unwrap()
+        .added);
+    storage.insert_messages(other, rows(30, false)).unwrap();
+    storage.insert_messages(drafts, rows(40, true)).unwrap();
+    let &[a, b, c]: &[_; 3] = received.as_slice().try_into().unwrap();
+    let &[d, e, _]: &[_; 3] = filed.as_slice().try_into().unwrap();
+    let hits = [a, b, a, c, d, MessageId::new(9000)];
+    assert_eq!(
+        storage.search_copies(&hits).unwrap(),
+        HashMap::from([(a, vec![(20, d)]), (b, vec![(21, e)]), (d, vec![(10, a)])])
+    );
+    assert!(storage.search_copies(&[]).unwrap().is_empty());
+}
+
+#[test]
 fn object_ids_find_the_accounts_settled_messages_in_any_mailbox() {
     let (mut storage, account, inbox) = with_inbox();
     let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);
@@ -9837,6 +9887,39 @@ fn a_search_across_folders_lists_one_copy_of_a_message_on_every_page() {
 }
 
 #[test]
+fn short_search_chooses_a_matching_copy_before_paging_across_labels() {
+    let (mut storage, ada, inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, ada.id, "All Mail", MailboxRole::All);
+    let rows = |subject: &str| {
+        [("g1", "a发票"), ("g2", subject), ("g3", "发函")]
+            .map(|(id, subject)| NewMessage {
+                subject: subject.to_owned(),
+                ..remote_message(id, 900)
+            })
+            .to_vec()
+    };
+    let archived = storage.insert_messages(all, rows("A发票")).unwrap().added;
+    let received = storage.insert_messages(inbox, rows("收据")).unwrap().added;
+    let [_, only, _]: &[_; 3] = archived.as_slice().try_into().unwrap();
+    let [both, _, letter]: &[_; 3] = received.as_slice().try_into().unwrap();
+    for scope in [SearchScope::All, SearchScope::Account(ada.id)] {
+        for needle in ["发票", "a发", "A发"] {
+            let expected = [both.id, only.id];
+            assert_eq!(paged(&storage, scope, &text(needle), 1).concat(), expected);
+            assert_eq!(storage.search_ids(scope, &text(needle)).unwrap(), expected);
+        }
+        assert_eq!(
+            find(&storage, scope, text("发")),
+            [letter.id, both.id, only.id]
+        );
+    }
+    assert_eq!(
+        find(&storage, SearchScope::Mailbox(inbox), text("发票")),
+        [both.id]
+    );
+}
+
+#[test]
 fn search_checks_originals_before_selecting_a_copy_and_applying_page_limits() {
     let (mut db, ada, inbox) = with_inbox();
     let archived = add_mailbox(&mut db, ada.id, "All Mail", MailboxRole::All);
@@ -10597,6 +10680,32 @@ fn sender_logos_are_kept_by_domain_and_replaced() {
         Some(shown.clone())
     );
     assert_eq!(storage.sender_logo("example.com").unwrap(), None);
+
+    let icon = fluxmail_proto::SiteIcon {
+        media_type: "image/png".to_owned(),
+        data: b"sample".to_vec().into(),
+    };
+    storage
+        .put_site_icon(&engine::SiteIconRecord {
+            domain: shown.domain.clone(),
+            icon: Some(icon.clone()),
+            checked_at: 10,
+        })
+        .unwrap();
+    let domains = vec![
+        shown.domain.clone(),
+        "absent.org".into(),
+        none.domain.clone(),
+    ];
+    let cached = storage.domain_pictures(&domains).unwrap();
+    let [known, absent, missing]: &[_; 3] = cached.as_slice().try_into().unwrap();
+    assert_eq!(known.logo, shown.logo);
+    assert_eq!(known.icon, Some(icon));
+    assert_eq!(absent.domain, "absent.org");
+    assert_eq!(missing.domain, none.domain);
+    assert!(absent.logo.is_none() && absent.icon.is_none());
+    assert!(missing.logo.is_none() && missing.icon.is_none());
+    assert!(storage.domain_pictures(&[]).unwrap().is_empty());
 
     let gone = engine::SenderLogoRecord {
         logo: None,

@@ -51,7 +51,7 @@ struct Text {
 impl Text {
     /// Adds a criterion that looks in `columns`.
     fn add(&mut self, needle: &str, columns: &[&str]) {
-        if needle.chars().count() >= 3 {
+        if needle.chars().nth(2).is_some() {
             let phrase = phrase(needle);
             // Without a filter a phrase would look in the file columns too.
             self.matches.push(if let [only] = columns {
@@ -60,10 +60,17 @@ impl Text {
                 format!("({{{}}} : {phrase})", columns.join(" "))
             });
         } else {
+            let fold = needle.bytes().any(|byte| byte.is_ascii_alphabetic());
             let lowered = needle.to_ascii_lowercase();
             let tests: Vec<String> = columns
                 .iter()
-                .map(|column| format!("instr(lower(message_search.{column}), ?) > 0"))
+                .map(|column| {
+                    if fold {
+                        format!("instr(lower(message_search.{column}), ?) > 0")
+                    } else {
+                        format!("instr(message_search.{column}, ?) > 0")
+                    }
+                })
                 .collect();
             self.scans.push((
                 format!("({})", tests.join(" OR ")),
@@ -75,8 +82,18 @@ impl Text {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.matches.is_empty() && self.scans.is_empty()
+    fn conditions(self) -> (Vec<String>, Vec<Value>) {
+        let mut tests = Vec::new();
+        let mut values = Vec::new();
+        if !self.matches.is_empty() {
+            tests.push("message_search MATCH ?".to_owned());
+            values.push(self.matches.join(" AND ").into());
+        }
+        for (condition, scan_values) in self.scans {
+            tests.push(condition);
+            values.extend(scan_values);
+        }
+        (tests, values)
     }
 }
 
@@ -116,22 +133,24 @@ fn matching_ids(
     after: Option<(i64, MessageId)>,
     limit: i64,
 ) -> Result<Vec<i64>, StorageError> {
+    let across = matches!(scope, SearchScope::All | SearchScope::Account(_));
     let text = text_of(criteria, true);
-
+    let indexed = !text.matches.is_empty();
+    let (mut conditions, mut values) = text.conditions();
     let mut joins = String::new();
-    let mut conditions: Vec<String> = Vec::new();
-    let mut values: Vec<Value> = Vec::new();
 
-    if !text.is_empty() {
+    let mut twin_text = None;
+    if !conditions.is_empty() {
         joins.push_str(" JOIN message_search ON message_search.rowid = m.id");
-    }
-    if !text.matches.is_empty() {
-        conditions.push("message_search MATCH ?".to_owned());
-        values.push(text.matches.join(" AND ").into());
-    }
-    for (condition, scan_values) in text.scans {
-        conditions.push(condition);
-        values.extend(scan_values);
+        if across {
+            let tests = conditions.join(" AND ");
+            let predicate = if indexed {
+                format!("+twin.id IN (SELECT rowid FROM message_search WHERE {tests})")
+            } else {
+                format!("EXISTS (SELECT 1 FROM message_search WHERE rowid = twin.id AND {tests})")
+            };
+            twin_text = Some((predicate, values.clone()));
+        }
     }
 
     match scope {
@@ -169,26 +188,13 @@ fn matching_ids(
         .transpose()?;
     let tag_sql = |alias: &str| tag.as_ref().map(|sql| sql(alias));
     column_conditions(criteria, "m", tag_sql("m"), &mut conditions, &mut values);
-    if matches!(scope, SearchScope::All | SearchScope::Account(_)) {
+    if across {
         // The page's own bounds stay out of this: they would let another
         // copy stand in on the next page.
         let mut twin = Vec::new();
-        let text = text_of(criteria, true);
-        if !text.is_empty() {
-            let mut tests = Vec::new();
-            if !text.matches.is_empty() {
-                tests.push("message_search MATCH ?".to_owned());
-                values.push(text.matches.join(" AND ").into());
-            }
-            for (condition, scan_values) in text.scans {
-                tests.push(condition);
-                values.extend(scan_values);
-            }
-            // The unary plus leaves the twins to be found by their ids.
-            twin.push(format!(
-                "+twin.id IN (SELECT rowid FROM message_search WHERE {})",
-                tests.join(" AND ")
-            ));
+        if let Some((condition, params)) = twin_text {
+            twin.push(condition);
+            values.extend(params);
         }
         column_conditions(criteria, "twin", tag_sql("twin"), &mut twin, &mut values);
         if twin.is_empty() {

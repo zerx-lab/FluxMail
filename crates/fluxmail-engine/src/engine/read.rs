@@ -1,6 +1,6 @@
 //! Queries on mail: lists, threads, message content, search and quotas.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use fluxmail_proto::{
@@ -539,7 +539,9 @@ impl Engine {
         &self,
         search: Search,
         approved: Option<(EmailAddress, ServerSettings)>,
+        abandon: &Abandon,
     ) -> Result<SearchResult, Error> {
+        searching(abandon)?;
         let target = if let Some((address, settings)) = approved {
             let SearchScope::Account(account) = search.scope else {
                 return Err(Error::InvalidSearch(
@@ -586,8 +588,11 @@ impl Engine {
         let criteria = search.criteria.resolve_relative(self.shared.clock.now());
         let (mut hits, servers) = {
             let storage = self.shared.lock()?;
+            // The search box can change while this request waits behind another scan.
+            searching(abandon)?;
             // One more than the page tells whether another page follows.
             let hits = storage.search(search.scope, &criteria, after, limit.saturating_add(1))?;
+            searching(abandon)?;
             let approved = match &target {
                 Some(target) if asks_servers => target.current(&self.shared, &*storage)?,
                 _ => asks_servers,
@@ -600,21 +605,31 @@ impl Engine {
             (hits, servers)
         };
         let mut more = hits.len() > page;
+        let request = SearchPage {
+            scope: search.scope,
+            criteria: &criteria,
+            after,
+            newest_local: hits.first().map(|hit| (hit.date, hit.id)),
+            limit,
+            abandon,
+        };
         if servers.is_empty() {
             hits.truncate(page);
             return self.with_snippets(
                 hits,
                 more,
                 RemoteSearch::NotRequested,
-                &criteria,
+                &request,
                 Vec::new(),
             );
         }
         let mut remote = RemoteSearch::Complete;
         let mut snippets = Vec::new();
+        let mut seen: HashSet<_> = hits.iter().map(|hit| hit.id).collect();
         // How far back every server that may hold more has been searched.
         let mut reached: Option<(i64, MessageId)> = None;
         for (account, mailboxes) in servers {
+            searching(abandon)?;
             let asks_imap = self
                 .shared
                 .lock()?
@@ -629,34 +644,19 @@ impl Engine {
                 },
                 after,
             );
-            let page = SearchPage {
-                scope: search.scope,
-                criteria: &criteria,
-                after,
-                limit,
-            };
-            match self.server_hits(account, &mailboxes, &narrowed, &page, target.as_ref()) {
+            match self.server_hits(
+                account,
+                &mailboxes,
+                &narrowed,
+                &request,
+                target.as_ref(),
+                &mut seen,
+            ) {
                 Ok(found) => {
                     snippets.extend(found.snippets);
                     more |= found.reached.is_some();
                     reached = reached.max(found.reached);
-                    let across = lists_one_copy(search.scope);
-                    let storage = self.shared.lock()?;
-                    for summary in found.hits {
-                        if hits.iter().any(|known| known.id == summary.id) {
-                            continue;
-                        }
-                        // A search across folders lists one copy of a message.
-                        if across
-                            && storage
-                                .message_copies(summary.id)?
-                                .iter()
-                                .any(|copy| hits.iter().any(|known| known.id == copy.id))
-                        {
-                            continue;
-                        }
-                        hits.push(summary);
-                    }
+                    hits.extend(found.hits);
                 }
                 Err(Error::SearchTargetChanged | Error::SyncStopped) if target.is_some() => {
                     // A connection may already have searched the approved
@@ -691,7 +691,7 @@ impl Engine {
         hits.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
         more |= hits.len() > page;
         hits.truncate(page);
-        self.with_snippets(hits, more, remote, &criteria, snippets)
+        self.with_snippets(hits, more, remote, &request, snippets)
     }
 
     /// The newest hits of an account's server past the cursor of `page`.
@@ -708,31 +708,63 @@ impl Engine {
         narrowed: &SearchCriteria,
         page: &SearchPage<'_>,
         target: Option<&Arc<SearchTarget>>,
+        seen: &mut HashSet<MessageId>,
     ) -> Result<ServerHits, Error> {
         let mut limit = page.limit;
         loop {
+            searching(page.abandon)?;
             let request = Request::Search {
                 mailboxes: mailboxes.to_vec(),
                 criteria: narrowed.clone(),
-                approval: target.cloned().map(SearchApproval::new),
+                approval: Some(SearchApproval {
+                    target: target.cloned(),
+                    abandon: page.abandon.clone(),
+                    expired: Abandon::default(),
+                }),
                 limit,
             };
-            let (mut hits, snippets) = self.shared.ask(account, request).and_then(Reply::hits)?;
+            let reply = self.shared.ask(account, request);
+            searching(page.abandon)?;
+            let (mut hits, snippets) = reply?.hits()?;
             // A server that filled its page may hold more.
             let full = hits.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
             let oldest = hits.iter().map(|hit| (hit.date, hit.id)).min();
             hits.retain(|hit| page.after.is_none_or(|after| (hit.date, hit.id) < after));
-            {
+            let copies = {
                 let storage = self.shared.lock()?;
+                searching(page.abandon)?;
                 if let Some(target) = target
                     && !target.current(&self.shared, &*storage)?
                 {
                     return Err(Error::SearchTargetChanged);
                 }
-                leave_out_other_dates(&*storage, page.criteria, &mut hits)?;
-                leave_out_shown_copies(&*storage, page, &mut hits)?;
-            }
-            if full && hits.is_empty() {
+                leave_out_other_dates(&*storage, page, &mut hits)?;
+                let mut copies = crate::SearchCopies::new();
+                if lists_one_copy(page.scope) {
+                    let ids: Vec<_> = hits
+                        .iter()
+                        .filter(|hit| page.after.is_some() || !seen.contains(&hit.id))
+                        .map(|hit| hit.id)
+                        .collect();
+                    if !ids.is_empty() {
+                        searching(page.abandon)?;
+                        copies = storage.search_copies(&ids)?;
+                        leave_out_shown_copies(&*storage, page, &mut hits, &copies)?;
+                    }
+                }
+                copies
+            };
+            let matched = !hits.is_empty();
+            hits.retain(|hit| {
+                !copies
+                    .get(&hit.id)
+                    .is_some_and(|others| others.iter().any(|(_, id)| seen.contains(id)))
+                    && seen.insert(hit.id)
+            });
+            // A newer server copy can disappear behind its older local
+            // representative. Search far enough to return at least one hit
+            // without skipping messages between those two copies.
+            if full && hits.is_empty() && (!matched || page.newest_local < oldest) {
                 limit = limit.saturating_mul(2);
                 continue;
             }
@@ -753,23 +785,30 @@ impl Engine {
         hits: Vec<MessageSummary>,
         more: bool,
         remote: RemoteSearch,
-        criteria: &SearchCriteria,
+        page: &SearchPage<'_>,
         mut snippets: Vec<SearchSnippet>,
     ) -> Result<SearchResult, Error> {
-        snippets.retain(|snippet| hits.iter().any(|hit| hit.id == snippet.message));
+        let listed: HashSet<_> = hits.iter().map(|hit| hit.id).collect();
+        snippets.retain(|snippet| listed.contains(&snippet.message));
+        let annotated: HashSet<_> = snippets.iter().map(|snippet| snippet.message).collect();
         let missing: Vec<MessageId> = hits
             .iter()
             .map(|hit| hit.id)
-            .filter(|id| !snippets.iter().any(|snippet| snippet.message == *id))
+            .filter(|id| !annotated.contains(id))
             .collect();
         if !missing.is_empty() {
-            let local = self.shared.lock()?.search_snippets(criteria, &missing)?;
+            let local = {
+                let storage = self.shared.lock()?;
+                searching(page.abandon)?;
+                storage.search_snippets(page.criteria, &missing)?
+            };
             snippets.extend(
                 local
                     .into_iter()
                     .map(|(message, text)| SearchSnippet { message, text }),
             );
         }
+        searching(page.abandon)?;
         let next = hits.last().filter(|_| more).map(SearchCursor::after);
         Ok(SearchResult {
             messages: hits,
@@ -840,9 +879,20 @@ impl Engine {
 struct SearchPage<'a> {
     scope: SearchScope,
     criteria: &'a SearchCriteria,
+    abandon: &'a Abandon,
     /// The last message of the page before.
     after: Option<(i64, MessageId)>,
+    /// The first local match on this page before adding any server hits.
+    newest_local: Option<(i64, MessageId)>,
     limit: u32,
+}
+
+fn searching(abandon: &Abandon) -> Result<(), Error> {
+    if abandon.is_abandoned() {
+        Err(Error::SearchStopped)
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether a search of `scope` goes across folders, and lists one of the
@@ -856,13 +906,19 @@ fn leave_out_shown_copies(
     storage: &dyn crate::Storage,
     page: &SearchPage<'_>,
     hits: &mut Vec<MessageSummary>,
+    copies: &crate::SearchCopies,
 ) -> Result<(), Error> {
-    let Some(after) = page.after.filter(|_| lists_one_copy(page.scope)) else {
+    let Some(after) = page.after else {
         return Ok(());
     };
     let mut kept = Vec::with_capacity(hits.len());
     for hit in hits.drain(..) {
-        if !shown_by_a_copy(storage, page, after, hit.id)? {
+        if !shown_by_a_copy(
+            storage,
+            page,
+            after,
+            copies.get(&hit.id).map_or(&[], Vec::as_slice),
+        )? {
             kept.push(hit);
         }
     }
@@ -870,26 +926,27 @@ fn leave_out_shown_copies(
     Ok(())
 }
 
-/// Whether a copy of the message `id` was listed up to the cursor `after`.
+/// Whether one of the copies was listed up to the cursor `after`.
 /// A copy that stands there but that the search does not list, as when only
 /// the server knows that its text matches, was not shown.
 fn shown_by_a_copy(
     storage: &dyn crate::Storage,
     page: &SearchPage<'_>,
     after: (i64, MessageId),
-    id: MessageId,
+    copies: &[(i64, MessageId)],
 ) -> Result<bool, Error> {
-    for copy in storage.message_copies(id)? {
-        let place = (copy.date, copy.id);
+    for &(date, id) in copies {
+        let place = (date, id);
         if place < after {
             continue;
         }
         if place == after {
             return Ok(true);
         }
-        let from = (copy.date, MessageId::new(copy.id.get().saturating_add(1)));
+        let from = (date, MessageId::new(id.get().saturating_add(1)));
+        searching(page.abandon)?;
         let first = storage.search(page.scope, page.criteria, Some(from), 1)?;
-        if first.first().is_some_and(|found| found.id == copy.id) {
+        if first.first().is_some_and(|found| found.id == id) {
             return Ok(true);
         }
     }
@@ -908,9 +965,10 @@ struct ServerHits {
 /// it does its own hits: a summary does not tell the save date.
 fn leave_out_other_dates(
     storage: &dyn crate::Storage,
-    criteria: &SearchCriteria,
+    page: &SearchPage<'_>,
     hits: &mut Vec<MessageSummary>,
 ) -> Result<(), Error> {
+    let criteria = page.criteria;
     let dates = SearchCriteria {
         since: criteria.since,
         before: criteria.before,
@@ -926,6 +984,7 @@ fn leave_out_other_dates(
         // The first message from this one on is the message itself, unless
         // its dates rule it out.
         let from = (hit.date, MessageId::new(hit.id.get().saturating_add(1)));
+        searching(page.abandon)?;
         let first = storage.search(SearchScope::Mailbox(hit.mailbox), &dates, Some(from), 1)?;
         if first.first().is_some_and(|found| found.id == hit.id) {
             kept.push(hit);

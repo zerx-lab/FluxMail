@@ -127,10 +127,23 @@ fn a_refused_copy_is_told_by_recipient_and_only_it_is_sent_again() {
     // Nothing goes by itself, and a retry reaches Carol alone.
     sync(&engine, &events, account);
     assert_eq!(sends(&smtp).len(), 3);
+    let changes = engine.subscribe();
     engine.execute(Command::RetryOutgoing { id }).unwrap();
     until(
         &events,
         |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+    );
+    let progress = changes.try_recv().unwrap();
+    assert!(matches!(progress, Event::OutboxUpserted(_)));
+    let retry = progress.outbox_items().first().unwrap();
+    assert_eq!(retry.id, id);
+    assert!(retry.accepted);
+    assert_eq!(
+        retry.undelivered,
+        [BlindCopy {
+            address: CAROL.to_owned(),
+            state: BlindCopyState::Waiting,
+        }]
     );
     assert_eq!(sends(&smtp).get(3..), Some(&[to(CAROL, CAROL)][..]));
     assert_eq!(fixture.server.uids_of("Sent"), [1]);

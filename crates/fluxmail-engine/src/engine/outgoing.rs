@@ -277,6 +277,18 @@ impl Engine {
         outbox_items(&*self.shared.lock()?)
     }
 
+    /// Subscribe to all events and take the outbox at the same point. Readers
+    /// that reconstruct snapshots can then apply each change exactly once.
+    pub fn subscribe_with_outbox(
+        &self,
+    ) -> Result<(async_channel::Receiver<Event>, Vec<OutboxItem>), Error> {
+        let storage = self.shared.lock()?;
+        let items = outbox_items(&*storage)?;
+        let events = self.subscribe();
+        drop(storage);
+        Ok((events, items))
+    }
+
     /// Adds an identity. A server that keeps its identities (JMAP) is asked
     /// to make it first, so that an address the person may not send as is
     /// refused here rather than at the first send; the identity is then
@@ -450,10 +462,11 @@ impl Engine {
         queued: &mut Vec<OutboxId>,
     ) -> Result<(), Error> {
         let result = drafts.into_iter().try_for_each(|draft| {
-            let id = self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
+            let (item, _) =
+                self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
             // Record the committed prefix even when the final announcement
             // fails, or a worker has already filed and removed this entry.
-            queued.push(id);
+            queued.push(item.id);
             Ok(())
         });
         if !queued.is_empty() {
@@ -547,12 +560,18 @@ impl Engine {
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
     ) -> Result<(), Error> {
-        let account = draft.account;
-        self.store_draft(draft, replaces, kind, hold, engine_header, None)?;
-        announce_queued(&self.shared, account)
+        let (item, storage) = self.store_draft(draft, replaces, kind, hold, engine_header, None)?;
+        // A failed read after this commit would invite a second submission.
+        // Publish the write itself before an active worker can claim it.
+        let account = item.account;
+        storage.publish(Event::OutboxUpserted(Box::new(item)));
+        drop(storage);
+        self.shared.wake_outbox(account);
+        Ok(())
     }
 
-    /// Puts `draft` in the outbox; [`announce_queued`] has to follow.
+    /// Returns the committed item and its lock so the caller can announce it
+    /// before a worker claims it, or release the lock and announce a batch.
     fn store_draft(
         &self,
         draft: Draft,
@@ -561,7 +580,7 @@ impl Engine {
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
         merge: Option<&mut super::contacts::MergeCheck>,
-    ) -> Result<OutboxId, Error> {
+    ) -> Result<(OutboxItem, Locked<'_>), Error> {
         let sending = kind == OutboxKind::Send;
         let known = self
             .shared
@@ -856,7 +875,7 @@ impl Engine {
         } else {
             None
         };
-        let (id, storage) = store_copies(
+        let (item, storage) = store_copies(
             &self.shared,
             NewOutbox {
                 compose: draft.compose,
@@ -919,7 +938,7 @@ impl Engine {
         if let Some(check) = merge {
             check.queued(&storage);
         }
-        Ok(id)
+        Ok((item, storage))
     }
 
     /// What the server holds of an account whose mailbox is gone.
@@ -990,9 +1009,9 @@ impl Engine {
         }
         *cancel = true;
         *return_to_editor = true;
-        storage.set_outbox_progress(id, None, Some(&entry.phase))?;
+        announce_progress(&mut storage, id, None, Some(&entry.phase))?;
         self.shared.wake_outbox(account);
-        announce_outbox(&storage)
+        Ok(())
     }
 
     fn cancel_entry(&self, storage: &mut Locked<'_>, entry: OutboxEntry) -> Result<(), Error> {
@@ -1033,7 +1052,7 @@ impl Engine {
                 if let OutboxPhase::ServerPending { cancel, .. } = &mut phase {
                     *cancel = true;
                 }
-                storage.set_outbox_progress(id, None, Some(&phase))?;
+                announce_progress(storage, id, None, Some(&phase))?;
                 self.shared.wake_outbox(entry.item.account);
                 Ok(())
             }
@@ -1044,8 +1063,7 @@ impl Engine {
                     }
                 }
                 let phase = partial.then(|| settled(&entry.phase));
-                storage.set_outbox_progress(id, Some(&OutboxState::Queued), phase.as_ref())?;
-                announce_outbox(storage)?;
+                announce_progress(storage, id, Some(&OutboxState::Queued), phase.as_ref())?;
                 self.shared.wake_outbox(entry.item.account);
                 Ok(())
             }
@@ -1057,8 +1075,7 @@ impl Engine {
             Cancellation::Undo | Cancellation::Discard => {
                 give_up_filing(storage, &entry)?;
                 reopen_receipt(storage, &entry)?;
-                storage.delete_outbox(id)?;
-                announce_outbox(storage)
+                remove_entry(storage, &entry, Removal::Discard)
             }
         }
     }
@@ -1127,8 +1144,7 @@ impl Engine {
                 storage.set_outbox_copy(id, &copy.recipient, &CopyState::Waiting)?;
             }
         }
-        storage.set_outbox_progress(id, Some(&OutboxState::Queued), phase.as_ref())?;
-        announce_outbox(&storage)?;
+        announce_progress(&mut storage, id, Some(&OutboxState::Queued), phase.as_ref())?;
         self.shared.wake_outbox(entry.item.account);
         Ok(())
     }
@@ -1415,9 +1431,9 @@ pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error>
 /// [`enqueue`], for a caller that has more to do with the entry.
 pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
     let account = new.account;
-    let (id, _) = store_copies(shared, new, Vec::new(), &[], None, |_| Ok(None))?;
+    let (item, _) = store_copies(shared, new, Vec::new(), &[], None, |_| Ok(None))?;
     announce_queued(shared, account)?;
-    Ok(id)
+    Ok(item.id)
 }
 
 /// Tells what the outbox holds now, and has the account's worker see to it.
@@ -1438,7 +1454,7 @@ fn store_copies<'a>(
     sources: &[fluxmail_proto::AttachmentRef],
     meeting: Option<crate::InvitationProof>,
     check: impl FnOnce(&Locked<'_>) -> Result<Option<crate::InvitationDispatch>, Error>,
-) -> Result<(OutboxId, Locked<'a>), Error> {
+) -> Result<(OutboxItem, Locked<'a>), Error> {
     let account = new.account;
     // The message is final here, protection included: sign last.
     if new.kind == OutboxKind::Send {
@@ -1510,7 +1526,7 @@ fn store_copies<'a>(
     if let Some(id) = receipt_for {
         storage.set_receipt_answered(id, true)?;
     }
-    Ok((entry.item.id, storage))
+    Ok((entry.item, storage))
 }
 
 /// Whether the server holds the entry's message and says what becomes of it.
@@ -1520,6 +1536,20 @@ pub(super) fn is_server_pending(entry: &OutboxEntry) -> bool {
 
 pub(super) fn announce_outbox(storage: &Locked<'_>) -> Result<(), Error> {
     storage.publish(Event::OutboxChanged(outbox_items(&**storage)?));
+    Ok(())
+}
+
+/// The write returns the public item with its current copies and hold. Publish
+/// it under the same lock, without reading other entries or their envelopes.
+fn announce_progress(
+    storage: &mut Locked<'_>,
+    id: OutboxId,
+    state: Option<&OutboxState>,
+    phase: Option<&OutboxPhase>,
+) -> Result<(), Error> {
+    if let Some(entry) = storage.set_outbox_progress(id, state, phase)? {
+        storage.publish(Event::OutboxUpserted(Box::new(entry.item)));
+    }
     Ok(())
 }
 
@@ -1594,22 +1624,34 @@ fn reopen_receipt(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), E
 /// Removes an entry whose last attempt reached nobody. It is announced as
 /// taken back unless an earlier one may have reached someone.
 fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
-    let id = entry.item.id;
     give_up_filing(storage, entry)?;
     reopen_receipt(storage, entry)?;
-    // A failed read after deletion would lose the writer's only copy and
-    // leave a caller thinking the cancellation failed. The lock keeps the
-    // rest of the snapshot current through deletion and publication.
-    let mut items = outbox_items(&**storage)?;
-    items.retain(|item| item.id != id);
-    if storage.delete_outbox(id)? {
-        storage.publish(Event::OutboxChanged(items));
-        if !entry.uncertain {
-            storage.publish(Event::OutgoingCanceled {
-                id,
-                account: entry.item.account,
-            });
-        }
+    remove_entry(storage, entry, Removal::Cancel)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Sent,
+    Discard,
+    Cancel,
+}
+
+fn remove_entry(
+    storage: &mut Locked<'_>,
+    entry: &OutboxEntry,
+    reason: Removal,
+) -> Result<(), Error> {
+    let id = entry.item.id;
+    let undone = reason == Removal::Cancel && !entry.uncertain;
+    if !storage.delete_outbox(id)? {
+        return Ok(());
+    }
+    storage.publish(Event::OutboxRemoved { id });
+    if undone {
+        storage.publish(Event::OutgoingCanceled {
+            id,
+            account: entry.item.account,
+        });
     }
     Ok(())
 }

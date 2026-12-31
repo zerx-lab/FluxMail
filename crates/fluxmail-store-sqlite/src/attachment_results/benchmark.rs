@@ -114,7 +114,7 @@ fn check(page: &AttachmentResults, rows: u32, filter: &AttachmentFilter, offset:
 fn plan(store: &SqliteStorage, filter: &AttachmentFilter, offset: u32) -> String {
     let Statements {
         page: sql, values, ..
-    } = page_statement(filter, offset, PAGE, None).unwrap();
+    } = page_statement(filter, offset, PAGE).unwrap();
     store
         .worker
         .run(move |db| {

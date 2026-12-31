@@ -719,7 +719,9 @@ fn search(
                     Some(messages) => messages.iter().map(|message| message.uid).collect(),
                     None => {
                         confirm()?;
-                        session.search_newest(&criteria, limit)?
+                        session.search_newest_while(&criteria, limit, &|| {
+                            approval.is_none_or(|approval| approval.check_waiting().is_ok())
+                        })?
                     }
                 };
                 Hits {

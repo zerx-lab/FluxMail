@@ -380,6 +380,7 @@ impl MailAlerts {
                 self.settings.set(Some(settings.clone()));
             }
             Event::OutboxChanged(_)
+            | Event::OutboxUpserted(_)
             | Event::MessageSent { .. }
             | Event::OutgoingCanceled { .. } => self.follow_reply(event),
             _ => {}

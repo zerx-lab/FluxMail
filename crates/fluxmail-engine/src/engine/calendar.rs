@@ -81,18 +81,18 @@ impl Engine {
             .as_deref()
             .and_then(|name| TimeZone::get(name).ok())
             .unwrap_or(TimeZone::UTC);
-        let storage = self.shared.lock()?;
-        let calendars = storage.calendars()?;
-        let events = storage.calendar_events(from, to)?;
+        let (calendars, events) = {
+            let storage = self.shared.lock()?;
+            (storage.calendars()?, storage.calendar_events(from, to)?)
+        };
+        let enabled: HashSet<_> = calendars
+            .into_iter()
+            .filter(|calendar| calendar.enabled)
+            .map(|calendar| calendar.id)
+            .collect();
         let mut occurrences = Vec::new();
         for event in events {
-            let Some(calendar) = calendars
-                .iter()
-                .find(|calendar| calendar.id == event.calendar)
-            else {
-                continue;
-            };
-            if !calendar.enabled || event.status == EventStatus::Cancelled {
+            if !enabled.contains(&event.calendar) || event.status == EventStatus::Cancelled {
                 continue;
             }
             occurrences.extend(

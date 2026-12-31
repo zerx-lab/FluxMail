@@ -552,23 +552,7 @@ impl Storage for SqliteStorage {
     ) -> Result<AttachmentResults, StorageError> {
         let filter = filter.clone();
         self.worker
-            .run(move |db| attachment_results::attachment_results(db, &filter, offset, limit, None))
-    }
-
-    fn message_files(
-        &self,
-        message: MessageId,
-    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError> {
-        self.worker.run(move |db| {
-            let mut page = attachment_results::attachment_results(
-                db,
-                &AttachmentFilter::default(),
-                0,
-                1,
-                Some(message),
-            )?;
-            Ok(page.groups.pop())
-        })
+            .run(move |db| attachment_results::attachment_results(db, &filter, offset, limit))
     }
 
     fn attachment_revision(&self) -> Result<u64, StorageError> {
@@ -1563,6 +1547,14 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::copies_of(db, id))
     }
 
+    fn search_copies(
+        &self,
+        ids: &[MessageId],
+    ) -> Result<fluxmail_engine::SearchCopies, StorageError> {
+        let ids: Vec<_> = ids.iter().map(|id| id.get()).collect();
+        self.worker.run(move |db| messages::search_copies(db, &ids))
+    }
+
     // Junk filter
 
     fn junk_filter(
@@ -2515,6 +2507,15 @@ impl Storage for SqliteStorage {
 
     fn site_icons(&self) -> Result<Vec<SiteIconRecord>, StorageError> {
         self.worker.run(site_icons::list)
+    }
+
+    fn domain_pictures(
+        &self,
+        domains: &[String],
+    ) -> Result<Vec<fluxmail_proto::DomainPictures>, StorageError> {
+        let domains = domains.to_vec();
+        self.worker
+            .run(move |db| site_icons::pictures(db, &domains))
     }
 
     fn site_icon(&self, domain: &str) -> Result<Option<SiteIconRecord>, StorageError> {

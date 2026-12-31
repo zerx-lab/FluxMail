@@ -1305,10 +1305,10 @@ impl MailList {
         // of the selected message via a single background queue.
         effect(move || {
             let selected_id = selection.get();
-            let targets: Vec<MessageId> = visible.with(|rows| {
+            let targets = visible.with(|rows| {
                 let mut ids = Vec::new();
                 for row in rows.iter().take(3) {
-                    ids.push(row.id);
+                    ids.push((row.id, row.size));
                 }
                 if let Some(id) = selected_id
                     && let Some(idx) = rows.iter().position(|row| row.id == id)
@@ -1316,8 +1316,8 @@ impl MailList {
                     let start = idx.saturating_sub(1);
                     let end = idx.saturating_add(3).min(rows.len());
                     for row in rows.get(start..end).into_iter().flatten() {
-                        if !ids.contains(&row.id) {
-                            ids.push(row.id);
+                        if !ids.iter().any(|(id, _)| *id == row.id) {
+                            ids.push((row.id, row.size));
                         }
                     }
                 }

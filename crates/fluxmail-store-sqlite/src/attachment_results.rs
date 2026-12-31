@@ -21,7 +21,6 @@ pub(crate) fn attachment_results(
     filter: &AttachmentFilter,
     offset: u32,
     limit: u32,
-    only: Option<MessageId>,
 ) -> Result<AttachmentResults, StorageError> {
     // Keep the summaries and the versioned page in the same read snapshot.
     let tx = db.begin_with_options(Default::default()).map_err(backend)?;
@@ -29,7 +28,7 @@ pub(crate) fn attachment_results(
         page,
         archived,
         values,
-    } = page_statement(filter, offset, limit, only)?;
+    } = page_statement(filter, offset, limit)?;
     let rows = query(&tx, &page, values.clone())?;
     let stats = rows
         .first()
@@ -125,7 +124,6 @@ fn page_statement(
     filter: &AttachmentFilter,
     offset: u32,
     limit: u32,
-    only: Option<MessageId>,
 ) -> Result<Statements, StorageError> {
     // Number the bindings so the same predicates can both select groups and
     // mark their matching files without duplicating the search text.
@@ -140,7 +138,7 @@ fn page_statement(
         .map(|account| format!(" AND i.account_id = {}", bind(account.get().into())))
         .unwrap_or_default();
     let mut scope = format!("i.eligible = 1 AND i.pending = 0{account}");
-    if let Some(message) = only {
+    if let Some(message) = filter.message {
         scope.push_str(" AND i.message_id = ");
         scope.push_str(&bind(message.get().into()));
     }
@@ -269,7 +267,7 @@ fn page_statement(
     // have the size the server told.
     let old_matched = matched.replace(SIZE, "f.size");
     let old_rank = rank.replace(SIZE, "f.size");
-    let old_hits = if only.is_some() || filter.recent || filter.local_only {
+    let old_hits = if filter.message.is_some() || filter.recent || filter.local_only {
         String::new()
     } else if matched.is_empty() && rank.is_empty() {
         format!(

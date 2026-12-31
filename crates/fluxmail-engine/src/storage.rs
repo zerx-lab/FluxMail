@@ -28,6 +28,10 @@ mod edits;
 
 pub use edits::FlagEdits;
 
+/// Other copies of each search hit in its account, by (date, id).
+/// A hit with no other copies has no entry.
+pub type SearchCopies = HashMap<MessageId, Vec<(i64, MessageId)>>;
+
 /// Where an [`Engine`](crate::Engine) keeps its state.
 ///
 /// Calls block on I/O and run on the caller's thread: hosts call the engine
@@ -414,7 +418,17 @@ pub trait Storage: Send {
     fn message_files(
         &self,
         message: MessageId,
-    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError>;
+    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError> {
+        let filter = fluxmail_proto::AttachmentFilter {
+            message: Some(message),
+            ..Default::default()
+        };
+        Ok(self
+            .attachment_results(&filter, 0, 1)?
+            .groups
+            .pop()
+            .filter(|hit| hit.group.message.id == message))
+    }
 
     /// Message changes only. Filling a derived entry, or the caches it is made
     /// from, changes the result revision but must not start another pass.
@@ -1380,6 +1394,22 @@ pub trait Storage: Send {
     /// its draft state, in id order. Empty when there is no such message.
     fn message_copies(&self, id: MessageId) -> Result<Vec<MessageSummary>, StorageError>;
 
+    fn search_copies(&self, ids: &[MessageId]) -> Result<SearchCopies, StorageError> {
+        let mut positions = SearchCopies::new();
+        for &id in ids {
+            let copies: Vec<_> = self
+                .message_copies(id)?
+                .into_iter()
+                .filter(|copy| copy.id != id)
+                .map(|copy| (copy.date, copy.id))
+                .collect();
+            if !copies.is_empty() {
+                positions.insert(id, copies);
+            }
+        }
+        Ok(positions)
+    }
+
     // Junk filter
 
     /// The account's junk filter: its switch, how many messages it learned
@@ -2246,6 +2276,23 @@ pub trait Storage: Send {
 
     /// What was last found of the domain's website icon.
     fn site_icon(&self, domain: &str) -> Result<Option<SiteIconRecord>, StorageError>;
+
+    /// One cached answer per requested domain, in the order given.
+    fn domain_pictures(
+        &self,
+        domains: &[String],
+    ) -> Result<Vec<fluxmail_proto::DomainPictures>, StorageError> {
+        domains
+            .iter()
+            .map(|domain| {
+                Ok(fluxmail_proto::DomainPictures {
+                    domain: domain.clone(),
+                    logo: self.sender_logo(domain)?.and_then(|row| row.logo),
+                    icon: self.site_icon(domain)?.and_then(|row| row.icon),
+                })
+            })
+            .collect()
+    }
 
     /// Keeps what was found of the record's domain, replacing the earlier
     /// record.

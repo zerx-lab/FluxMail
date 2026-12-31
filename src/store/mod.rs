@@ -21,6 +21,7 @@ mod attachments;
 #[cfg(test)]
 mod attachments_tests;
 mod avatars;
+mod body_cache;
 mod calendar;
 mod card_dav;
 mod cloud;
@@ -168,6 +169,7 @@ type Open = fn() -> BoxFuture<Result<SharedBackend, Failure>>;
 type EventListener = Rc<dyn Fn(&Event)>;
 
 const BODY_CACHE_CAPACITY: usize = 64;
+const BODY_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long the mail must stay as it is before views read a burst of
 /// changes, and how many such pauses they wait for at most.
@@ -179,11 +181,13 @@ type BodyResult = Result<Option<Rc<MessageBody>>, Message>;
 struct PendingBody {
     token: Rc<()>,
     readers: Vec<Sender<BodyResult>>,
+    removed_accounts: Vec<AccountId>,
 }
 
 #[derive(Default)]
 struct BodyCache {
-    entries: HashMap<MessageId, (u64, Rc<MessageBody>)>,
+    entries: HashMap<MessageId, (u64, Rc<MessageBody>, usize)>,
+    bytes: usize,
     pending: HashMap<MessageId, PendingBody>,
     /// The laid-out height of each cached body's HTML view, so a message
     /// opened again reserves its final size before its web view is ready.
@@ -198,8 +202,8 @@ impl BodyCache {
         let body = self
             .entries
             .get(&id)
-            .filter(|(rev, _)| *rev == revision)
-            .map(|(_, body)| Rc::clone(body))?;
+            .filter(|(rev, ..)| *rev == revision)
+            .map(|(_, body, _)| Rc::clone(body))?;
         if let Some(pos) = self.order.iter().position(|known| *known == id) {
             self.order.remove(pos);
         }
@@ -208,24 +212,33 @@ impl BodyCache {
     }
 
     fn insert(&mut self, id: MessageId, revision: u64, body: Rc<MessageBody>) {
-        if let Some(pos) = self.order.iter().position(|known| *known == id) {
-            self.order.remove(pos);
+        self.remove(id);
+        let bytes = body_cache::retained_bytes(&body);
+        if bytes > BODY_CACHE_BYTES {
+            return;
+        }
+        while self.order.len() >= BODY_CACHE_CAPACITY || self.bytes > BODY_CACHE_BYTES - bytes {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            self.evict(evicted);
         }
         self.order.push_back(id);
-        self.entries.insert(id, (revision, body));
-        while self.order.len() > BODY_CACHE_CAPACITY {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
-                self.heights.remove(&evicted);
-            }
+        self.entries.insert(id, (revision, body, bytes));
+        self.bytes += bytes;
+    }
+
+    fn evict(&mut self, id: MessageId) {
+        if let Some((_, _, bytes)) = self.entries.remove(&id) {
+            self.bytes -= bytes;
         }
+        self.heights.remove(&id);
     }
 
     fn remove(&mut self, id: MessageId) {
         self.pending.remove(&id);
         self.prefetch_queue.retain(|queued| *queued != id);
-        self.entries.remove(&id);
-        self.heights.remove(&id);
+        self.evict(id);
         if let Some(pos) = self.order.iter().position(|known| *known == id) {
             self.order.remove(pos);
         }
@@ -240,6 +253,7 @@ impl BodyCache {
     fn forget_read(&mut self) {
         self.prefetch_queue.clear();
         self.entries.clear();
+        self.bytes = 0;
         self.heights.clear();
         self.order.clear();
     }
@@ -275,7 +289,7 @@ pub(crate) struct Store {
     sync: Signal<Vec<AccountSync>>,
     /// The accounts that completed a sync since the app opened.
     synced: Signal<HashSet<AccountId>>,
-    outbox: Signal<Vec<OutboxItem>>,
+    outbox: Signal<VecDeque<OutboxItem>>,
     invitation_replies: Memo<calendar::ReplyIndex>,
     known_outbox: Stored<HashMap<OutboxId, (SharedString, SharedString)>>,
     session_drafts: Stored<compose::SessionDrafts>,
@@ -302,9 +316,9 @@ pub(crate) struct Store {
     /// Whether the last save of `contact_prefs` failed.
     contact_prefs_unsaved: Stored<bool>,
     /// The brand logos sender domains earned, by domain.
-    sender_logos: Signal<HashMap<String, nsh_core::element::ImageSrc>>,
+    sender_logos: Signal<HashMap<String, Option<nsh_core::element::ImageSrc>>>,
     /// The website icons of sender domains, by domain.
-    site_icons: Signal<HashMap<String, nsh_core::element::ImageSrc>>,
+    site_icons: Signal<HashMap<String, Option<nsh_core::element::ImageSrc>>>,
     icon_requests: Stored<avatars::IconRequests>,
     /// The contact photo of each address looked at, lowercase; `None`:
     /// its contacts have none.
@@ -327,7 +341,7 @@ pub(crate) struct Store {
     /// The addresses of cancelled setups whose account may still be listed.
     cancelled_setups: Stored<Vec<EmailAddress>>,
     /// The accounts whose removal is being asked about or carried out.
-    removals: Stored<Vec<AccountId>>,
+    removals: Signal<Vec<AccountId>>,
     /// The first account while it is still signing in: the welcome keeps
     /// its form until the account has servers.
     first_setup: Signal<Option<EmailAddress>>,
@@ -357,7 +371,7 @@ impl Store {
     pub(crate) fn start(open: Open) -> Self {
         let (requests, retries) = async_channel::bounded(1);
         let (gmail_requests, gmail_jobs) = async_channel::unbounded();
-        let outbox = signal(Vec::<OutboxItem>::new());
+        let outbox = signal(VecDeque::<OutboxItem>::new());
         let store = Self {
             open,
             owner: Owner::current(),
@@ -420,7 +434,7 @@ impl Store {
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
             cancelled_setups: stored(Vec::new()),
-            removals: stored(Vec::new()),
+            removals: signal(Vec::new()),
             first_setup: signal(None),
             next_listener_id: stored(1),
             event_listeners: stored(Vec::new()),
@@ -453,7 +467,7 @@ impl Store {
     /// server keeps refusing (tracked). A change on its way does not count:
     /// every move would flash the badge.
     pub(crate) fn active_task_count(self) -> usize {
-        self.outbox.with(Vec::len) + self.refused_operations()
+        self.outbox.with(VecDeque::len) + self.refused_operations()
     }
 
     /// How many of [`Self::active_task_count`] have failed (tracked).
@@ -689,10 +703,9 @@ impl Store {
             Ok(backend) => backend,
             Err(failure) => return Err(failure),
         };
-        // Subscribe before the snapshot, so nothing that changes in between
-        // is lost. Events the snapshot already contains replay harmlessly:
-        // `apply` is idempotent and later events win.
-        let events = backend.subscribe();
+        // A send can finish while we load the accounts. Its final event
+        // carries only IDs, so keep the queue at the point of subscription.
+        let (events, outbox) = backend.subscribe_with_outbox().await?;
         match backend.request(Query::Accounts).await {
             Ok(Response::Accounts(accounts)) => {
                 batch(|| {
@@ -722,10 +735,6 @@ impl Store {
             Response::SyncStates(sync) => sync,
             _ => return unexpected_snapshot("sync states"),
         };
-        let outbox = match backend.request(Query::Outbox).await? {
-            Response::Outbox(outbox) => outbox,
-            _ => return unexpected_snapshot("outbox"),
-        };
         let tags = match backend.request(Query::Tags).await? {
             Response::Tags(tags) => tags,
             _ => return unexpected_snapshot("tags"),
@@ -750,17 +759,8 @@ impl Store {
             Response::PendingOperations(operations) => operations,
             _ => return unexpected_snapshot("pending operations"),
         };
-        let logos = match backend.request(Query::SenderLogos).await? {
-            Response::SenderLogos(logos) => logos,
-            _ => return unexpected_snapshot("sender logos"),
-        };
-        let icons = match backend.request(Query::SiteIcons).await? {
-            Response::SiteIcons(icons) => icons,
-            _ => return unexpected_snapshot("site icons"),
-        };
         batch(|| {
-            self.sender_logos.set(avatars::logo_map(&logos));
-            self.reset_icons(&icons);
+            self.reset_pictures();
             self.refresh_photos();
             self.mailboxes.set(mailboxes);
             // A send that already failed is older than the first background
@@ -861,9 +861,14 @@ impl Store {
             }),
             Event::AccountRemoved { id } => batch(|| {
                 self.retire_senders(id);
-                // A message of another account can be loading: the engine
-                // answers for those that went with this one.
-                self.body_cache.with(BodyCache::forget_read);
+                // Removing an account has no per-message removal events.
+                // Leave unrelated reads alive, but check any late answers.
+                self.body_cache.with(|cache| {
+                    cache.forget_read();
+                    for pending in cache.pending.values_mut() {
+                        pending.removed_accounts.push(id);
+                    }
+                });
                 self.drop_reminders(|reminder| reminder.account == id);
                 if self.first_setup.with(|pending| {
                     self.accounts.with(|accounts| {
@@ -946,6 +951,9 @@ impl Store {
                     }
                 });
             }),
+            Event::OutboxUpserted(_) | Event::OutboxRemoved { .. } => {
+                self.apply_outbox_change(event);
+            }
             Event::OutboxChanged(outbox) => self.update_outbox(outbox),
             Event::MergeQueued { .. } => {}
             Event::PendingOperationsChanged {
@@ -1132,9 +1140,50 @@ impl Store {
     }
 
     fn update_outbox(self, items: Vec<OutboxItem>) {
-        compose::pass_compose_ids(&items);
+        let active: HashSet<_> = items
+            .iter()
+            .filter(|item| item.state != OutboxState::Returned)
+            .map(|item| item.id)
+            .collect();
+        self.outbox_failures
+            .with(|known| known.retain(|id, _| active.contains(id)));
+        self.notifications.clear_outbox(|id| !active.contains(&id));
+        self.observe_outbox(&items);
+        self.outbox.set(items.into());
+    }
+
+    fn apply_outbox_change(self, event: Event) {
+        let cleared = match &event {
+            Event::OutboxRemoved { id } => Some(*id),
+            Event::OutboxUpserted(item) if item.state == OutboxState::Returned => Some(item.id),
+            _ => None,
+        };
+        if let Some(id) = cleared {
+            self.outbox_failures.with(|known| known.remove(&id));
+            self.notifications.clear_outbox(|other| other == id);
+        }
+        self.observe_outbox(event.outbox_items());
+        self.outbox.update(|items| event.apply_outbox(items));
+    }
+
+    /// TSX subscribers still expect whole snapshots. Listeners see the queue
+    /// before the event, so replay the same change on a copy only for them.
+    pub(crate) fn extension_outbox(self, event: &Event) -> Option<Event> {
+        if !matches!(
+            event,
+            Event::OutboxUpserted(_) | Event::OutboxRemoved { .. }
+        ) {
+            return None;
+        }
+        let mut items = self.outbox.get_untracked();
+        event.clone().apply_outbox(&mut items);
+        Some(Event::OutboxChanged(items.into()))
+    }
+
+    fn observe_outbox(self, items: &[OutboxItem]) {
+        compose::pass_compose_ids(items);
         self.known_outbox.with(|known| {
-            for item in &items {
+            for item in items {
                 let recipients: String = item
                     .to
                     .iter()
@@ -1150,15 +1199,7 @@ impl Store {
                 );
             }
         });
-        let active = |id| {
-            items
-                .iter()
-                .any(|item| item.id == id && item.state != OutboxState::Returned)
-        };
-        self.outbox_failures
-            .with(|known| known.retain(|id, _| active(*id)));
-        self.notifications.clear_outbox(|id| !active(id));
-        for item in &items {
+        for item in items {
             if let OutboxState::Failed(failure) = &item.state {
                 let reason = if item.invitation_reply.is_some() && !item.accepted {
                     describe(failure).for_invitation_reply()
@@ -1180,7 +1221,6 @@ impl Store {
                 }
             }
         }
-        self.outbox.set(items);
     }
 
     fn report_pending_failures(self, account: AccountId, operations: &[PendingOperation]) {
