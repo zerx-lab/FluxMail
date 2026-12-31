@@ -21,6 +21,17 @@ pub enum ReplySource {
     SavedDraft(MessageId),
 }
 
+/// A known gap in the local Sent history. Direct copies already held in
+/// readable folders can still be shown while the history is incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyHistoryGap {
+    NoSent,
+    Unreadable,
+    NotSynced,
+    OlderMessages,
+}
+
 /// Only local evidence directly linked to one original. A subject match,
 /// a reply to a different branch, and saving a draft do not count.
 #[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,9 +43,13 @@ pub struct ReplyActivity {
     pub account: AccountId,
     pub sent: Vec<SentReply>,
     pub queued: Vec<OutboxId>,
-    /// The original is held here with its Message-ID and there is a Sent folder.
-    /// This makes a local comparison possible, not a claim about server state.
+    /// The original and its Message-ID are held here, and all Sent folders
+    /// are readable with no known gaps in their synchronized headers.
+    /// Callers still check the account's current sync state separately.
     pub comparable: bool,
+    /// Absent on older snapshots and when there is no known Sent gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_gap: Option<ReplyHistoryGap>,
 }
 
 impl ReplyActivity {

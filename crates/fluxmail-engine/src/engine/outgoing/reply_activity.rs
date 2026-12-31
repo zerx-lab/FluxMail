@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    Draft, MailboxRole, MessageId, OutboxKind, OutboxState, ReplyActivity, ReplySource,
-    ReplyTiming, SentReply,
+    Draft, MailboxRole, MessageId, OutboxKind, OutboxState, ReplyActivity, ReplyHistoryGap,
+    ReplySource, ReplyTiming, SentReply,
 };
 
 use super::{DraftCheck, Engine, Hold, Schedule, announce_queued, invalid};
@@ -39,18 +39,39 @@ pub(super) fn read(storage: &dyn Storage, source: ReplySource) -> Result<ReplyAc
         sent: Vec::new(),
         queued: Vec::new(),
         comparable: false,
+        history_gap: None,
     };
     if !review.is_reply() {
         return Ok(review);
     }
     if let Some(key) = review.parent.as_deref() {
-        let folders: HashSet<_> = storage
-            .mailboxes(Some(account))?
-            .into_iter()
-            .filter(|folder| folder.mailbox.role == MailboxRole::Sent)
-            .map(|folder| folder.mailbox.id)
-            .collect();
-        review.comparable = !folders.is_empty()
+        let mut folders = HashSet::new();
+        for stored in storage.mailboxes(Some(account))? {
+            let folder = stored.mailbox;
+            if folder.role != MailboxRole::Sent {
+                continue;
+            }
+            if !folder.selectable || folder.rights.is_some_and(|rights| !rights.read) {
+                review.history_gap = Some(ReplyHistoryGap::Unreadable);
+                continue;
+            }
+            folders.insert(folder.id);
+            // The history boundary is a server checkpoint, not a date.
+            // An old reply cannot be excluded by comparing Date headers.
+            if folder.has_older {
+                review
+                    .history_gap
+                    .get_or_insert(ReplyHistoryGap::OlderMessages);
+            } else if !stored.local && stored.status.is_none() && stored.sync_state.is_none() {
+                // IMAP records a status and delta stores a checkpoint even
+                // for an empty folder. POP3's local Sent never needs either.
+                review.history_gap.get_or_insert(ReplyHistoryGap::NotSynced);
+            }
+        }
+        if folders.is_empty() {
+            review.history_gap.get_or_insert(ReplyHistoryGap::NoSent);
+        }
+        review.comparable = review.history_gap.is_none()
             && (matches!(source, ReplySource::Original(_))
                 || crate::engine::editable::with_message_id(storage, account, key)?
                     .is_some_and(|held| held != id));
@@ -70,12 +91,23 @@ pub(super) fn read(storage: &dyn Storage, source: ReplySource) -> Result<ReplyAc
         }
     }
     review.sent.sort_by_key(|row| (row.date, row.id));
-    for entry in storage.outbox(Some(account))? {
+    // An explicit reply can use another account's sending identity.
+    // A replacement draft, in contrast, belongs to its own account.
+    let scope = matches!(source, ReplySource::SavedDraft(_)).then_some(account);
+    for entry in storage.outbox(scope)? {
         if entry.item.kind != OutboxKind::Send
             || entry.item.state == OutboxState::Returned
             || entry.receipt_for.is_some()
             || entry.dispatch.is_some()
         {
+            continue;
+        }
+        if entry.item.account != account {
+            // Only a direct link to this local row crosses accounts.
+            // Message-IDs and their copies are never compared across them.
+            if source == ReplySource::Original(id) && entry.reply_of == Some(id) {
+                review.queued.push(entry.item.id);
+            }
             continue;
         }
         // Mirror store_draft: a restored answer can have no local reply_of

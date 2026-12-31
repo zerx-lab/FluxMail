@@ -4,7 +4,8 @@
 use crate::engine::outgoing::validate_address;
 use crate::{Error, Storage, parse};
 use fluxmail_proto::{
-    JunkState, MailboxRole, MessageId, MessageSummary, ReplyAudience, ReplyEvidence, ReplyRecipient,
+    JunkState, MailboxRole, MessageId, MessageSummary, ReplyAudience, ReplyEvidence,
+    ReplyRecipient, ReplyReminder,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -120,7 +121,7 @@ pub(in crate::engine) fn audience(
         .into_iter()
         .next()
         .ok_or(Error::MessageNotFound(message))?;
-    let mut data = inspect(storage, &sent)?;
+    let mut data = with_evidence(storage, &sent, None)?;
     data.reminder = storage
         .reply_reminders()?
         .into_iter()
@@ -129,16 +130,41 @@ pub(in crate::engine) fn audience(
     Ok(data)
 }
 
-pub(in crate::engine) fn inspect(
-    storage: &dyn Storage,
-    sent: &MessageSummary,
-) -> Result<ReplyAudience, Error> {
-    with_evidence(storage, sent, None)
+fn regular_folder(role: MailboxRole) -> bool {
+    matches!(
+        role,
+        MailboxRole::Inbox
+            | MailboxRole::Archive
+            | MailboxRole::All
+            | MailboxRole::Other
+            | MailboxRole::Snoozed
+            | MailboxRole::Important
+            | MailboxRole::Flagged
+    )
 }
 
 pub(in crate::engine) fn with_evidence(
     storage: &dyn Storage,
     sent: &MessageSummary,
+    evidence: Option<&mut Vec<fluxmail_proto::ReviewMail>>,
+) -> Result<ReplyAudience, Error> {
+    inspect(storage, sent, None, evidence)
+}
+
+/// A named reminder was already checked in Sent. It stays bound to the
+/// original local row even if the user files that message elsewhere.
+pub(super) fn for_reminder(
+    storage: &dyn Storage,
+    sent: &MessageSummary,
+    reminder: &ReplyReminder,
+) -> Result<ReplyAudience, Error> {
+    inspect(storage, sent, Some(reminder), None)
+}
+
+fn inspect(
+    storage: &dyn Storage,
+    sent: &MessageSummary,
+    reminder: Option<&ReplyReminder>,
     mut evidence: Option<&mut Vec<fluxmail_proto::ReviewMail>>,
 ) -> Result<ReplyAudience, Error> {
     use sha2::{Digest, Sha256};
@@ -152,9 +178,12 @@ pub(in crate::engine) fn with_evidence(
     if sent.flags.draft
         || sent.phishing()
         || sent.junk_state() == JunkState::Junk
-        || !storage
-            .mailbox(sent.mailbox)?
-            .is_some_and(|b| b.mailbox.role == MailboxRole::Sent)
+        || reminder.is_some_and(|r| r.message != sent.id || r.account != sent.account)
+        || !storage.mailbox(sent.mailbox)?.is_some_and(|b| {
+            b.mailbox.account == sent.account
+                && (b.mailbox.role == MailboxRole::Sent
+                    || (reminder.is_some() && regular_folder(b.mailbox.role)))
+        })
     {
         return Ok(data);
     }
@@ -223,18 +252,10 @@ pub(in crate::engine) fn with_evidence(
         else {
             continue;
         };
-        if !storage.mailbox(mail.mailbox)?.is_some_and(|b| {
-            matches!(
-                b.mailbox.role,
-                MailboxRole::Inbox
-                    | MailboxRole::Archive
-                    | MailboxRole::All
-                    | MailboxRole::Other
-                    | MailboxRole::Snoozed
-                    | MailboxRole::Important
-                    | MailboxRole::Flagged
-            )
-        }) {
+        if !storage
+            .mailbox(mail.mailbox)?
+            .is_some_and(|b| regular_folder(b.mailbox.role))
+        {
             continue;
         }
         if let Some(id) = &original

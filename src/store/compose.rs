@@ -310,6 +310,7 @@ impl Store {
     /// Both the composer and a notification must treat that gap as unknown.
     pub(crate) fn can_compare_replies(self, activity: &fluxmail_proto::ReplyActivity) -> bool {
         activity.comparable
+            && activity.history_gap.is_none()
             && self
                 .account_sync(activity.account)
                 .is_some_and(|sync| sync.state == fluxmail_proto::SyncState::Idle)

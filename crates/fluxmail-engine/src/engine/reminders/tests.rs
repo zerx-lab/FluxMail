@@ -111,6 +111,19 @@ fn sync_events(rig: &Rig) -> Vec<Event> {
 #[test]
 fn named_replies_ignore_cc_automatic_and_ambiguous_answers_and_keep_only_the_people_still_waiting()
 {
+    named_replies(None);
+}
+
+#[test]
+fn review_probe_named_archive_confirmation() {
+    for folder in [MailboxRole::Sent, MailboxRole::Archive, MailboxRole::Other] {
+        named_replies(Some(folder));
+    }
+}
+
+/// With a destination, file the original before all the replies arrive.
+/// Otherwise let the reminder fire once before receiving the last answer.
+fn named_replies(destination: Option<MailboxRole>) {
     use crate::{
         Engine, NewMessage, Storage, ThreadLinks,
         testing::{Fixture, manual_sync},
@@ -162,6 +175,16 @@ fn named_replies_ignore_cc_automatic_and_ambiguous_answers_and_keep_only_the_peo
     let required = vec![address("bob").address, address("alice").address];
     set(required.clone()).unwrap();
     assert!(matches!(set(vec![]), Err(Error::RecordChanged)));
+    if let Some(role) = destination.filter(|role| *role != MailboxRole::Sent) {
+        let folder = fx.storage.seed_mailbox(who, "Filed", role, 1);
+        db.move_messages(&[id], folder, false).unwrap();
+        assert!(matches!(
+            set(required.clone()),
+            Err(Error::InvalidReminder(_))
+        ));
+        assert!(audience().recipients.is_empty());
+    }
+    assert_eq!(db.required_replies(id).unwrap(), required);
     let mut add = |uid, from: &str, more: &str| {
         let mail = NewMessage {
             uid,
@@ -190,6 +213,23 @@ fn named_replies_ignore_cc_automatic_and_ambiguous_answers_and_keep_only_the_peo
         "alice",
         "References: <sent@example.org> <3@example.org>\r\n",
     );
+    if let Some(folder) = destination {
+        let reminder = engine.reply_reminders().unwrap().remove(0);
+        assert!(!super::replied(&fx.storage, &reminder, &mut Default::default()).unwrap());
+        add(5, "alice", "");
+        let mut storage = engine.shared.lock().unwrap();
+        let events = engine.subscribe();
+        fx.clock.set(1300);
+        super::check(&engine.shared, &mut storage).unwrap();
+        assert_eq!(
+            needed(&std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>()),
+            Vec::<MessageId>::new(),
+            "Everyone replied but a reminder still fired (folder={folder:?})"
+        );
+        assert!(storage.reply_reminders().unwrap().is_empty());
+        assert!(storage.required_replies(id).unwrap().is_empty());
+        return;
+    }
     let waiting = audience();
     assert_eq!(waiting.required, required);
     assert_eq!(waiting.recipients[0].evidence, ReplyEvidence::Answered(bob));

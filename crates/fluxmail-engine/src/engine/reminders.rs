@@ -191,7 +191,8 @@ pub(super) fn replied(
     };
     let required = storage.required_replies(reminder.message)?;
     if !required.is_empty() {
-        return Ok(confirmed(&audience::inspect(storage, &sent)?, &required));
+        let replies = audience::for_reminder(storage, &sent, reminder)?;
+        return Ok(confirmed(&replies, &required));
     }
     let addresses = own_addresses(storage, sent.account, own)?;
     Ok(storage

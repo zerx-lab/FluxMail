@@ -13,16 +13,7 @@ pub(super) fn parse(text: &str) -> Result<csv::Table, &'static str> {
     if text.len() > MAX_BYTES {
         return Err("office.sheet.large");
     }
-    let table = match csv::parse(text) {
-        Ok(table) => table,
-        Err(csv::TableError::NoRows) => {
-            // A single copied line may be a data row without a heading.
-            let mut table = csv::parse(&format!("{text}\n_")).map_err(|_| "office.sheet.bad")?;
-            table.rows.clear();
-            table
-        }
-        Err(_) => return Err("office.sheet.bad"),
-    };
+    let table = csv::parse_for_mapping(text).map_err(|_| "office.sheet.bad")?;
     if table.rows.len() > MAX_ROWS || table.headers.len() > MAX_COLUMNS {
         return Err("office.sheet.large");
     }
@@ -149,6 +140,18 @@ impl Columns {
             && (self.owner.is_none() || self.owner != self.due)
     }
 
+    pub(super) fn issue(self, table: &csv::Table) -> Option<&'static str> {
+        if !self.header && table.rows.len() >= MAX_ROWS {
+            Some("office.sheet.large")
+        } else if self.header && table.has_unheaded_data() {
+            Some("office.sheet.unnamed")
+        } else if !self.valid() || (self.header && table.rows.is_empty()) {
+            Some("office.sheet.required")
+        } else {
+            None
+        }
+    }
+
     fn read(self, cells: &[String], zone: &TimeZone) -> Result<TaskStep, &'static str> {
         let cell = |at: Option<usize>| {
             at.and_then(|i| cells.get(i))
@@ -181,7 +184,7 @@ impl Columns {
         existing: &[TaskStep],
         zone: &TimeZone,
     ) -> Vec<Row> {
-        if !self.valid() {
+        if self.issue(table).is_some() {
             return Vec::new();
         }
         let mut seen = existing
@@ -304,5 +307,74 @@ mod tests {
         let items = map.rows(&one, &[], &TimeZone::UTC);
         assert!(items[0].step.is_ok());
         assert!(chosen(&items, &[0].into(), &vec![row.clone(); MailTask::MAX_STEPS]).is_none());
+    }
+
+    #[test]
+    fn review_probe_headerless_first_deadline_blank() {
+        let widths = [",", "\t"].map(|delimiter| {
+            let text = "核价,陈,\n签约,李,2030-01-07".replace(',', delimiter);
+            parse(&text).map(|table| table.headers.len())
+        });
+        assert_eq!(
+            widths,
+            [Ok(3), Ok(3)],
+            "CSV and TSV must both preserve the empty first deadline"
+        );
+
+        for delimiter in [",", "\t"] {
+            let text = "核价,陈,\n签约,李,2030-01-07".replace(',', delimiter);
+            let table = parse(&text).unwrap();
+            let mut map = Columns::new(&table.headers);
+            assert!(!map.header);
+            map.owner = Some(1);
+            map.due = Some(2);
+            let rows = map.rows(&table, &[], &TimeZone::UTC);
+            let accepted = chosen(&rows, &[0, 1].into(), &[]).unwrap();
+            let [first, second] = accepted.as_slice() else {
+                panic!("both actions must be available");
+            };
+            assert_eq!(
+                (first.title.as_str(), first.person.as_str(), first.due),
+                ("核价", "陈", None)
+            );
+            assert_eq!(
+                (second.title.as_str(), second.person.as_str()),
+                ("签约", "李")
+            );
+            assert_eq!(
+                second.due,
+                Some(
+                    "2030-01-07T23:59:59Z"
+                        .parse::<Timestamp>()
+                        .unwrap()
+                        .as_second()
+                )
+            );
+            map.header = true;
+            assert_eq!(map.issue(&table), Some("office.sheet.unnamed"));
+            assert!(map.rows(&table, &[], &TimeZone::UTC).is_empty());
+        }
+    }
+
+    #[test]
+    fn mapping_limits_include_the_first_row_when_it_is_data() {
+        let table = parse(&"Meet\n".repeat(MAX_ROWS + 1)).unwrap();
+        let mut columns = Columns::new(&table.headers);
+        assert_eq!(columns.issue(&table), Some("office.sheet.large"));
+        columns.header = true;
+        assert_eq!(columns.issue(&table), None);
+        assert_eq!(
+            parse(&"Meet\n".repeat(MAX_ROWS + 2)),
+            Err("office.sheet.large")
+        );
+        assert_eq!(
+            parse(&format!("Meet{}", ",".repeat(MAX_COLUMNS))),
+            Err("office.sheet.large")
+        );
+        let table = parse("Action,Owner,\nBrief,Lee,2030-01-02").unwrap();
+        assert_eq!(
+            Columns::new(&table.headers).issue(&table),
+            Some("office.sheet.unnamed")
+        );
     }
 }
