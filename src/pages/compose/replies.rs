@@ -21,12 +21,31 @@ pub(super) struct Replies {
 
 #[derive(Default)]
 pub(super) struct History {
+    source: Option<ReplySource>,
     /// Compare with the start of this composition, even after switching
     /// tabs or putting the message on hold. The live banner is never reused.
     first: Option<Rc<ReplyActivity>>,
     was_complete: bool,
     request: u64,
     opening: Option<async_channel::Sender<()>>,
+}
+
+impl History {
+    /// A pending opening check belongs to the composition and original,
+    /// not to the tab body that happened to start it.
+    fn resume(&mut self, source: Option<ReplySource>) -> Option<async_channel::Sender<()>> {
+        if self.source != source {
+            self.source = source;
+            self.request = self.request.wrapping_add(1);
+            self.opening = None;
+            self.first = None;
+            self.was_complete = false;
+        }
+        self.opening
+            .as_ref()
+            .filter(|job| !job.is_closed())
+            .cloned()
+    }
 }
 
 pub(super) enum Review {
@@ -81,6 +100,7 @@ impl Replies {
         compose: ComposeId,
         quote: Signal<Option<Rc<Draft>>>,
         history: Stored<History>,
+        session_owner: Owner,
     ) -> Self {
         let replies = Self {
             nav: ensure_nav(),
@@ -93,17 +113,12 @@ impl Replies {
         });
         effect(move || {
             let original = source.get();
-            replies.history.with(|history| {
-                history.request = history.request.wrapping_add(1);
-                history.opening = None;
-                if history.first.as_ref().map(|first| first.source) != original {
-                    history.first = None;
-                    history.was_complete = false;
-                }
-            });
+            let pending = replies.history.with(|history| history.resume(original));
             replies.seen.set(None);
             let Some(id) = original else { return };
-            let revision = signal(0_u64);
+            // A remounted editor missed events while it was off screen.
+            // Read the latest state *after* the initial comparison is safe.
+            let revision = signal(u64::from(pending.is_some()));
             let watch = store.subscribe_events(move |event| {
                 let first = replies.history.with(|history| history.first.clone());
                 if first.as_ref().is_some_and(|item| !item.is_reply()) {
@@ -120,18 +135,34 @@ impl Replies {
             // A sync can finish while the opening snapshot is in flight.
             // Keep that baseline and coalesce those changes into one refresh.
             let opened = signal(false);
-            let opening = replies.read(store, id);
-            // An immediate Send must not overtake the original snapshot.
-            // Dropping the receiver releases it even on editor teardown.
-            let (waiting, done) = async_channel::bounded(1);
-            replies.history.with(|history| {
-                history.opening = history.first.is_none().then_some(waiting);
-            });
-            spawn(async move {
-                drop(crate::extensions::answer_within(opening, Duration::from_secs(3)).await);
-                opened.try_set(true);
-                drop(done);
-            });
+            if let Some(pending) = pending {
+                spawn(async move {
+                    pending.closed().await;
+                    opened.try_set(true);
+                });
+            } else {
+                let opening = replies.read(store, id);
+                // Only the first read needs to survive switching tabs. Keep
+                // later banner refreshes scoped to the mounted editor.
+                let (waiting, done) = async_channel::bounded(1);
+                let owner = replies.history.with(|history| {
+                    if history.first.is_some() {
+                        Owner::current()
+                    } else {
+                        history.opening = Some(waiting);
+                        session_owner
+                    }
+                });
+                owner.run(|| {
+                    spawn(async move {
+                        drop(
+                            crate::extensions::answer_within(opening, Duration::from_secs(3)).await,
+                        );
+                        opened.try_set(true);
+                        drop(done);
+                    });
+                });
+            }
             effect(move || {
                 if opened.get() && revision.get() != 0 {
                     let read = replies.read(store, id);
@@ -151,10 +182,15 @@ impl Replies {
         store: Store,
         source: ReplySource,
     ) -> impl Future<Output = Result<ReplyActivity, Message>> {
-        let ticket = self.history.try_with(|history| {
-            history.request = history.request.wrapping_add(1);
-            history.request
-        });
+        let ticket = self
+            .history
+            .try_with(|history| {
+                (history.source == Some(source)).then(|| {
+                    history.request = history.request.wrapping_add(1);
+                    history.request
+                })
+            })
+            .flatten();
         async move {
             let result = store.reply_activity(source).await;
             let latest = result.as_ref().ok().cloned().map(Rc::new);

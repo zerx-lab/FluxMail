@@ -108,6 +108,11 @@ fn SlowOpening() -> impl IntoElement {
 }
 
 #[component]
+fn TabOpening() -> impl IntoElement {
+    history_composer_in(Check::Slow, true)
+}
+
+#[component]
 fn FailedOpening() -> impl IntoElement {
     history_composer(Check::Fails)
 }
@@ -118,10 +123,17 @@ fn StuckOpening() -> impl IntoElement {
 }
 
 fn history_composer(opening: Check) -> impl IntoElement {
-    let content = composer(Case {
-        encrypted: false,
-        ..NO_KEY
-    });
+    history_composer_in(opening, false)
+}
+
+fn history_composer_in(opening: Check, workbench: bool) -> impl IntoElement {
+    let content = composer_in(
+        Case {
+            encrypted: false,
+            ..NO_KEY
+        },
+        workbench,
+    );
     let engine = ENGINE.with_borrow(Clone::clone).unwrap();
     engine.replies.checks.set(Some(0));
     engine.replies.next.set(opening);
@@ -244,13 +256,18 @@ fn an_open_reply_follows_another_senders_queue_return_and_delivery() {
 }
 
 fn keep_new_answer(app: &mut Headless) {
+    keep_answer(app, "Another reply appeared while you were writing");
+}
+
+fn keep_answer(app: &mut Headless, expected: &str) {
     app.answer_dialogs_myself();
+    let before = app.screen().dialogs().len();
     app.press(SEND).unwrap();
-    app.wait_until("new answer", LONG, |s| !s.dialogs().is_empty())
+    app.wait_until("new answer", LONG, |s| s.dialogs().len() > before)
         .unwrap();
     assert_eq!(
         app.pending_dialog().unwrap().title.as_deref(),
-        Some("Another reply appeared while you were writing")
+        Some(expected)
     );
     app.answer_dialog(Press("Keep draft".into())).unwrap();
 }
@@ -435,6 +452,77 @@ fn failed_or_stalled_initial_checks_still_allow_a_fresh_manual_reply_review() {
         app.wait_for("text:/check 1, check 2, send plain/").unwrap();
         assert!(app.screen().dialogs().is_empty());
     }
+}
+
+#[test]
+fn the_opening_check_survives_switching_to_mail_during_an_immediate_send() {
+    let mut app = start(Root::of::<TabOpening>());
+    app.wait_for("Told: check 1").unwrap();
+    app.answer_dialogs_myself();
+    change(&mut app, "just-before-send");
+    app.press(SEND).unwrap();
+    app.wait_for(STOP).unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for_gone(SEND, LONG).unwrap();
+    app.run_for(SLOW).unwrap();
+    app.wait_until("review despite switching", LONG, |s| {
+        !s.dialogs().is_empty()
+    })
+    .unwrap();
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("The available reply history changed")
+    );
+    assert!(app.shows("Told: check 1, check 2"));
+    app.answer_dialog(Press("Keep draft".into())).unwrap();
+    app.press("role:tab[Re: Orbit]").unwrap();
+    app.wait_for(LOST).unwrap();
+    app.wait_until("still editable", LONG, |s| s.enabled(SEND) == Ok(true))
+        .unwrap();
+}
+
+#[test]
+fn the_opening_check_survives_remount_before_the_first_result() {
+    let mut app = start(Root::of::<TabOpening>());
+    app.wait_for("Told: check 1").unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for_gone(SEND, LONG).unwrap();
+    change(&mut app, "arrived");
+    app.press("role:tab[Re: Orbit]").unwrap();
+    app.wait_for(SEND).unwrap();
+    assert!(app.shows("Told: check 1"));
+    app.run_for(SLOW).unwrap();
+    app.wait_for("text:/Sent 1 · Outbox 0/").unwrap();
+    keep_new_answer(&mut app);
+    assert!(app.shows("Told: check 1, check 2, check 3"));
+}
+
+#[test]
+fn a_pending_opening_check_stays_with_its_tab_across_new_mail_and_another_original() {
+    let mut app = start(Root::of::<TabOpening>());
+    app.wait_for("Told: check 1").unwrap();
+    app.send_host_event("another-draft", "new".into()).unwrap();
+    app.wait_until("fresh draft", LONG, |s| {
+        s.input_text("label:Subject") == Ok(Some(""))
+    })
+    .unwrap();
+    assert!(!app.screen().matches(UNKNOWN).unwrap());
+    assert!(app.shows("Told: check 1"));
+
+    // The second original already has an answer at the time it opens.
+    change(&mut app, "arrived");
+    app.send_host_event("another-draft", "reply".into())
+        .unwrap();
+    app.wait_for("text:/Sent 1 · Outbox 0/").unwrap();
+    app.run_for(SLOW).unwrap();
+    keep_answer(&mut app, "This message already has a reply");
+    app.wait_until("kept", LONG, |s| s.enabled(SEND) == Ok(true))
+        .unwrap();
+    app.press("role:tab[Re: Orbit] >> nth=0").unwrap();
+    app.wait_for("Told: check 1, check 2, check 3, check 4")
+        .unwrap();
+    app.wait_for("text:/Sent 1 · Outbox 0/").unwrap();
+    keep_new_answer(&mut app);
 }
 
 #[test]
