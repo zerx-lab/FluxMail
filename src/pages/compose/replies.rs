@@ -141,6 +141,18 @@ impl Replies {
             // A remounted editor missed events while it was off screen.
             // Read the latest state *after* the initial comparison is safe.
             let revision = signal(u64::from(pending.is_some()));
+            let mut initial_sends = Vec::new();
+            untracked(|| store.reply_queue_changed(&mut initial_sends));
+            let sends = stored(initial_sends);
+            effect(move || {
+                if sends.with(|ids| store.reply_queue_changed(ids))
+                    && replies
+                        .history
+                        .with(|history| history.first.as_ref().is_none_or(|item| item.is_reply()))
+                {
+                    revision.update(|n| *n = n.wrapping_add(1));
+                }
+            });
             let watch = store.subscribe_events(move |event| {
                 let first = replies.history.with(|history| history.first.clone());
                 if first.as_ref().is_some_and(|item| !item.is_reply()) {

@@ -358,27 +358,29 @@ impl Store {
                 .is_some_and(|sync| sync.state == fluxmail_proto::SyncState::Idle)
     }
 
-    /// Subscribers see the previous folder and outbox lists here. Only
-    /// compare Sent coverage on the original's account, not the sender chosen
-    /// for this reply. A first sync can finish without changing any counts.
+    /// A different sender can reply to the same original. Keep only IDs
+    /// and skip header reads for draft autosaves and delivery progress.
+    pub(crate) fn reply_queue_changed(self, previous: &mut Vec<OutboxId>) -> bool {
+        self.outbox.with(|items| {
+            let active = items.iter().filter_map(|item| {
+                (item.kind == OutboxKind::Send && item.state != OutboxState::Returned)
+                    .then_some(item.id)
+            });
+            if active.clone().eq(previous.iter().copied()) {
+                return false;
+            }
+            previous.clear();
+            previous.extend(active);
+            true
+        })
+    }
+
+    /// Subscribers still see the previous folder list. Compare Sent coverage
+    /// on the original's account, even when replying via another account.
+    /// A first sync can finish without changing any counts.
     pub(crate) fn reply_history_changed(self, event: &Event, owner: Option<AccountId>) -> bool {
         let watches = |id| owner.is_none_or(|account| account == id);
         match event {
-            Event::OutboxChanged(items) => {
-                // Another sender can queue a reply to this exact original.
-                // Recheck membership, never display the other account's data.
-                // Progress updates and autosaved drafts need no header read.
-                let active = |item: &OutboxItem| {
-                    (item.kind == OutboxKind::Send && item.state != OutboxState::Returned)
-                        .then_some(item.id)
-                };
-                self.outbox.with_untracked(|known| {
-                    known
-                        .iter()
-                        .filter_map(active)
-                        .ne(items.iter().filter_map(active))
-                })
-            }
             Event::SyncStateChanged(sync) => {
                 watches(sync.account) && sync.state == fluxmail_proto::SyncState::Idle
             }
