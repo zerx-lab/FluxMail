@@ -450,10 +450,11 @@ impl Engine {
         queued: &mut Vec<OutboxId>,
     ) -> Result<(), Error> {
         let result = drafts.into_iter().try_for_each(|draft| {
-            let id = self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
+            let (item, _) =
+                self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
             // Record the committed prefix even when the final announcement
             // fails, or a worker has already filed and removed this entry.
-            queued.push(id);
+            queued.push(item.id);
             Ok(())
         });
         if !queued.is_empty() {
@@ -552,7 +553,8 @@ impl Engine {
         announce_queued(&self.shared, account)
     }
 
-    /// Puts `draft` in the outbox; [`announce_queued`] has to follow.
+    /// Returns the committed item and its lock so the caller can announce it
+    /// before a worker claims it, or release the lock and announce a batch.
     fn store_draft(
         &self,
         draft: Draft,
@@ -561,7 +563,7 @@ impl Engine {
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
         merge: Option<&mut super::contacts::MergeCheck>,
-    ) -> Result<OutboxId, Error> {
+    ) -> Result<(OutboxItem, Locked<'_>), Error> {
         let sending = kind == OutboxKind::Send;
         let known = self
             .shared
@@ -856,7 +858,7 @@ impl Engine {
         } else {
             None
         };
-        let (id, storage) = store_copies(
+        let (item, storage) = store_copies(
             &self.shared,
             NewOutbox {
                 compose: draft.compose,
@@ -919,7 +921,7 @@ impl Engine {
         if let Some(check) = merge {
             check.queued(&storage);
         }
-        Ok(id)
+        Ok((item, storage))
     }
 
     /// What the server holds of an account whose mailbox is gone.
@@ -1414,9 +1416,9 @@ pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error>
 /// [`enqueue`], for a caller that has more to do with the entry.
 pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
     let account = new.account;
-    let (id, _) = store_copies(shared, new, Vec::new(), &[], None, |_| Ok(None))?;
+    let (item, _) = store_copies(shared, new, Vec::new(), &[], None, |_| Ok(None))?;
     announce_queued(shared, account)?;
-    Ok(id)
+    Ok(item.id)
 }
 
 /// Tells what the outbox holds now, and has the account's worker see to it.
@@ -1437,7 +1439,7 @@ fn store_copies<'a>(
     sources: &[fluxmail_proto::AttachmentRef],
     meeting: Option<crate::InvitationProof>,
     check: impl FnOnce(&Locked<'_>) -> Result<Option<crate::InvitationDispatch>, Error>,
-) -> Result<(OutboxId, Locked<'a>), Error> {
+) -> Result<(OutboxItem, Locked<'a>), Error> {
     let account = new.account;
     // The message is final here, protection included: sign last.
     if new.kind == OutboxKind::Send {
@@ -1509,7 +1511,7 @@ fn store_copies<'a>(
     if let Some(id) = receipt_for {
         storage.set_receipt_answered(id, true)?;
     }
-    Ok((entry.item.id, storage))
+    Ok((entry.item, storage))
 }
 
 /// Whether the server holds the entry's message and says what becomes of it.
