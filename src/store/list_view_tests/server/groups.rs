@@ -205,3 +205,23 @@ fn device_pages_are_independent_and_do_not_reuse_the_single_server_switch() {
     app.press(BACK).unwrap();
     app.wait_for(LOCAL).unwrap();
 }
+
+#[test]
+fn removing_an_account_requires_review_and_a_remaining_result_opens_the_original() {
+    let dir = tempdir().unwrap();
+    let mut app = setup(dir.path());
+    choose(&mut app);
+    app.press(ADA).unwrap();
+    app.press(BEN).unwrap();
+    app.send_host_event("remove-other", json!(null)).unwrap();
+    app.press(RUN).unwrap();
+    app.wait_for("text:/This mailbox or group changed/")
+        .unwrap();
+    app.press(RUN).unwrap();
+    app.wait_for(HIT).unwrap();
+    app.press(HIT).unwrap();
+    app.wait_for("label:/Dome schedule,/").unwrap();
+    app.press("label:/Dome schedule,/").unwrap();
+    app.wait_for("role:tab[Dome schedule]").unwrap();
+    app.wait_for_gone(REMOTE, GONE).unwrap();
+}

@@ -355,7 +355,12 @@ impl Panel {
                                 .result(id)
                                 .is_some_and(|bucket| bucket.current(self.store))
                         {
-                            self.nav.open_reader(message.id, message.subject.into());
+                            let title = if message.subject.is_empty() {
+                                nsh_core::t!("search.group.no_subject")
+                            } else {
+                                message.subject
+                            };
+                            self.nav.open_reader(message.id, title.into());
                             dismiss();
                         }
                     },
