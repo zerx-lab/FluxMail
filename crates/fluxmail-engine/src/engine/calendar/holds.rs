@@ -8,22 +8,49 @@ use jiff::{Timestamp, tz::TimeZone};
 
 const DAY: i64 = 86_400;
 
-fn owner(storage: &Locked<'_>, hold: &CalendarHold) -> Result<bool, Error> {
+// A sender review checks the current settings. A reservation belongs to
+// one actual mailbox even when its login later chooses another default.
+// Translate between the two while holding the storage lock.
+struct Mailbox {
+    sender: String,
+    stored: String,
+}
+
+fn owner(storage: &Locked<'_>, hold: &CalendarHold) -> Result<Option<Mailbox>, Error> {
     let Some(account) = storage.account(hold.account)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(account.settings.is_some()
-        && account.mailbox_fingerprint() == hold.mailbox
-        && storage
+    if account.settings.is_none()
+        || !storage
             .identities(Some(hold.account))?
             .iter()
-            .any(|identity| identity.id == hold.identity && identity.address == hold.sender))
+            .any(|identity| identity.id == hold.identity && identity.address == hold.sender)
+    {
+        return Ok(None);
+    }
+    Ok(
+        crate::driver::jmap::evidence_key(&**storage, &account)?.map(|stored| Mailbox {
+            sender: account.mailbox_fingerprint(),
+            stored,
+        }),
+    )
+}
+
+fn bind(storage: &Locked<'_>, hold: &mut CalendarHold) -> Result<(), Error> {
+    let mailbox = owner(storage, hold)?
+        .filter(|key| key.sender == hold.mailbox)
+        .ok_or(Error::CalendarChanged)?;
+    hold.mailbox = mailbox.stored;
+    Ok(())
 }
 
 fn active(storage: &Locked<'_>, now: i64) -> Result<Vec<CalendarHold>, Error> {
     let mut current = Vec::new();
-    for hold in storage.calendar_holds(now)? {
-        if owner(storage, &hold)? {
+    for mut hold in storage.calendar_holds(now)? {
+        if let Some(key) = owner(storage, &hold)?
+            && key.stored == hold.mailbox
+        {
+            hold.mailbox = key.sender;
             current.push(hold);
         }
     }
@@ -122,14 +149,15 @@ impl Engine {
 
     pub(in crate::engine) fn hold_calendar_times(
         &self,
-        hold: CalendarHold,
+        mut hold: CalendarHold,
         zone: &str,
     ) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let now = self.shared.clock.now();
-        if !valid(&hold, now) || !owner(&storage, &hold)? {
+        if !valid(&hold, now) {
             return Err(Error::CalendarChanged);
         }
+        bind(&storage, &mut hold)?;
         ensure_defaults(&mut storage)?;
         let holds = active(&storage, now)?;
         if !available(&storage, &holds, 0, &hold.slots, zone)?
@@ -143,7 +171,7 @@ impl Engine {
 
     pub(in crate::engine) fn decide_calendar_hold(
         &self,
-        expected: CalendarHold,
+        mut expected: CalendarHold,
         choice: Option<(i64, String)>,
     ) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
@@ -152,6 +180,7 @@ impl Engine {
         if !holds.contains(&expected) {
             return Err(Error::CalendarChanged);
         }
+        bind(&storage, &mut expected)?;
         let next = if let Some((start, zone)) = choice {
             let slot = expected
                 .slots

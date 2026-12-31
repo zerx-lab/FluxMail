@@ -115,6 +115,76 @@ fn local_time_options_survive_restart_and_decline_a_stale_or_conflicting_decisio
 }
 
 #[test]
+fn default_jmap_evidence_limits_calendar_holds_and_decisions_to_the_actual_mailbox() {
+    use crate::testing::open_jmap_mailbox;
+    let (fx, engine) = engine();
+    let mut db = fx.storage.clone();
+    let mut proposal = offer(&fx);
+    let id = proposal.account;
+    let original = open_jmap_mailbox(&mut db, id, None, Some("A"));
+    proposal.mailbox = original.mailbox_fingerprint();
+    // An older client only saved "default". There is no evidence that
+    // the previous reservation belongs to A, nor that it blocks this time.
+    assert!(
+        db.change_calendar_hold(fx.clock.now(), None, Some(&proposal))
+            .unwrap()
+    );
+    assert!(held(&engine).is_empty());
+    add(&engine, &proposal).unwrap();
+    let a = held(&engine).into_iter().next().unwrap();
+    assert_eq!(a.mailbox, proposal.mailbox);
+    let release = |expected| {
+        engine.execute(Command::ReleaseCalendarTimes {
+            expected: Box::new(expected),
+        })
+    };
+    open_jmap_mailbox(&mut db, id, Some("B"), Some("B"));
+    assert!(held(&engine).is_empty());
+    let current = open_jmap_mailbox(&mut db, id, None, Some("C"));
+    assert_eq!(current.mailbox_fingerprint(), proposal.mailbox);
+    assert!(
+        held(&engine).is_empty(),
+        "the new default inherited A's schedule"
+    );
+    assert!(matches!(release(a.clone()), Err(Error::CalendarChanged)));
+    add(&engine, &proposal).unwrap();
+    let c = held(&engine).into_iter().next().unwrap();
+    assert_ne!(a.id, c.id);
+
+    let named = open_jmap_mailbox(&mut db, id, Some("A"), None);
+    let back = held(&engine).into_iter().next().unwrap();
+    assert_eq!(back.id, a.id);
+    assert_eq!(back.mailbox, named.mailbox_fingerprint());
+    assert!(matches!(release(c.clone()), Err(Error::CalendarChanged)));
+    assert!(matches!(release(a.clone()), Err(Error::CalendarChanged)));
+    open_jmap_mailbox(&mut db, id, None, None);
+    assert!(held(&engine).is_empty());
+    assert!(matches!(
+        add(&engine, &proposal),
+        Err(Error::CalendarChanged)
+    ));
+    open_jmap_mailbox(&mut db, id, None, Some("A"));
+    assert_eq!(held(&engine), vec![a.clone()]);
+    engine
+        .execute(Command::ChooseCalendarTime {
+            expected: Box::new(a.clone()),
+            start: a.slots.first().unwrap().start,
+            zone: "UTC".to_owned(),
+        })
+        .unwrap();
+    let updated = held(&engine).into_iter().next().unwrap();
+    assert_eq!(updated.slots.len(), 1);
+    assert!(matches!(release(a), Err(Error::CalendarChanged)));
+    release(updated).unwrap();
+    open_jmap_mailbox(&mut db, id, Some("C"), Some("C"));
+    let last = held(&engine).into_iter().next().unwrap();
+    assert_eq!(last.id, c.id);
+    release(last).unwrap();
+    assert!(held(&engine).is_empty());
+    assert_eq!(db.calendar_holds(fx.clock.now()).unwrap().len(), 1);
+}
+
+#[test]
 fn expired_or_reassigned_time_options_never_authorize_a_draft() {
     let (fx, engine) = engine();
     let mut draft = offer(&fx);
