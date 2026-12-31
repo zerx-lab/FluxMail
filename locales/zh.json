@@ -2661,7 +2661,7 @@
   "mail.sync_incomplete_hint": "同步邮件以查看尚未保存在本机的邮件。",
   "mail.recovery.missing": "%{address} 可能缺少新邮件",
   "mail.recovery.sign_in": "请重新登录 %{address} 以恢复同步",
-  "mail.recovery.paused": "%{address} 已暂停同步",
+  "mail.recovery.paused": "服务器限制了请求频率，已暂停同步 · %{address}",
   "mail.recovery.paused_until": "暂停至 %{at} · %{address}",
   "mail.recovery.scheduled": "预计 %{at} 重试 · %{address}",
   "mail.recovery.several": "%{count} 个账户可能缺少新邮件",

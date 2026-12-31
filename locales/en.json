@@ -2514,7 +2514,7 @@
   "mail.sync_incomplete_hint": "Sync mail to check for messages that aren’t stored on this device yet.",
   "mail.recovery.missing": "Recent mail may be missing from %{address}",
   "mail.recovery.sign_in": "Sign in again to sync %{address}",
-  "mail.recovery.paused": "Sync paused for %{address}",
+  "mail.recovery.paused": "Sync paused by the server’s rate limit · %{address}",
   "mail.recovery.paused_until": "Paused until %{at} · %{address}",
   "mail.recovery.scheduled": "Retry at %{at} · %{address}",
   "mail.recovery.several": "Mail may be missing from %{count} accounts",

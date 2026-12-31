@@ -611,6 +611,10 @@ fn retry_skips_paused_and_signed_out_accounts_and_keeps_the_retry_time() {
     app.wait_for("Mail sync is incomplete").unwrap();
     assert!(!app.shows("Mail sync is paused"));
     assert!(!app.screen().matches(MENU).unwrap());
+    // Without a retry time the line says why it is paused.
+    worker(&mut app, OTHER, failed(FailureKind::RateLimited), None);
+    app.wait_for("id:mail-sync-problems >> text:/rate limit · ben@example.org/")
+        .unwrap();
     worker(
         &mut app,
         ACCOUNT,
