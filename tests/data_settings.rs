@@ -1849,7 +1849,7 @@ fn parked_records_are_counted_once_and_kept_out_of_the_file_and_clipboard() {
         let prompt = app.pending_dialog().unwrap();
         let detail = prompt.message.as_deref().unwrap();
         assert!(detail.contains("Waiting for original mail · 1"), "{detail}");
-        assert!(detail.contains("actions") && !detail.contains("PRIVATE"));
+        assert!(detail.contains("private notes") && !detail.contains("PRIVATE"));
         let answer = if phone {
             "Copy records"
         } else {
@@ -2187,7 +2187,7 @@ fn a_phone_copies_private_records_only_after_consent_and_a_fresh_review() {
         assert!(
             prompt.contains("unencrypted")
                 && prompt.contains("clipboard")
-                && prompt.contains("Other apps")
+                && prompt.contains("Other apps may read the clipboard")
         );
         assert!(!prompt.contains("In transit"));
         assert_eq!(app.screen().clipboard(), Some("leave this alone"));

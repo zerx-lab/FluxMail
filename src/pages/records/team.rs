@@ -67,7 +67,7 @@ pub(in crate::pages) fn person(task: &MailTask) -> Option<String> {
     let key = if task.status == TaskStatus::Waiting {
         "organizer.team.waiting_line"
     } else {
-        "organizer.team.owner_line"
+        "organizer.team.person_line"
     };
     (!task.person.is_empty()).then(|| nsh_core::t!(key, person = &task.person))
 }

@@ -33,7 +33,10 @@ pub(super) fn details(task: &MailTask) -> String {
         let person = handoff::line(&step.person);
         if !person.is_empty() {
             line.push_str(" · ");
-            line.push_str(&nsh_core::t!("organizer.team.owner_line", person = person));
+            line.push_str(&nsh_core::t!(
+                "organizer.team.action_owner_line",
+                owner = person
+            ));
         }
         lines.push(line);
     }
