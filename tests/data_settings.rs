@@ -3,6 +3,9 @@
 //! Backups, export, import and automatic cleanup through the settings and the
 //! folder menu, with the real engine, SQLite and files on disk.
 
+#[path = "data_settings/preview.rs"]
+mod preview;
+
 use std::{
     fs,
     path::{Path, PathBuf},

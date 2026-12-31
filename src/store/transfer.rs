@@ -9,6 +9,7 @@
 mod export_tests;
 mod files;
 mod pop3;
+pub(crate) mod preview;
 mod retry;
 
 use std::{

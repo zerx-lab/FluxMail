@@ -126,6 +126,7 @@ pub(crate) use preferences::{
     ThemeMode, TranslationTarget, use_preferences,
 };
 pub(crate) use residency::{Residency, try_use_residency};
+pub(crate) use transfer::preview as import_preview;
 pub(crate) use transfer::{
     BackupFile, ExportSource, ImportFailure, ImportSource, MailExport, TransferJob,
     TransferOutcome, TransferResult, write_file, write_private,
