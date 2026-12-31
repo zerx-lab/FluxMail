@@ -2,7 +2,7 @@
 //! documents as equal. Paragraph numbers count nonempty blocks.
 use super::{
     Attachment, AttachmentFormat, Cursor, MAX_DOC_TEXT_BYTES, clean_invisible_text,
-    collect_word_text, decode_text_bytes, detect_format, looks_binary, read_zip_xml,
+    collect_word_text, decode_before_cleanup, detect_format, looks_binary, read_zip_xml,
 };
 
 const LIMIT: usize = 2048;
@@ -13,6 +13,15 @@ pub(crate) fn read(file: &Attachment, bytes: &[u8]) -> Result<Vec<String>, &'sta
     let mut rows = Vec::new();
     let mut total = 0;
     let mut push = |text: &str| {
+        // Bidi_Control can change the order of visible amounts. A safe
+        // preview removes overrides, so check decoded text before cleanup.
+        if text.chars().any(|ch| matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )) {
+            return Err("attachments.versions.direction");
+        }
+        let text = clean_invisible_text(text);
         let text = text.trim();
         if text.is_empty() {
             return Ok(());
@@ -72,14 +81,14 @@ pub(crate) fn read(file: &Attachment, bytes: &[u8]) -> Result<Vec<String>, &'sta
                 return Err(INCOMPLETE);
             }
             for paragraph in body.descendants().filter(|p| p.tag_name().name() == "p") {
-                push(&clean_invisible_text(&collect_word_text(paragraph)))?;
+                push(&collect_word_text(paragraph))?;
             }
         }
         AttachmentFormat::Code { .. } | AttachmentFormat::Markdown if !looks_binary(bytes) => {
             if bytes.len() > MAX_DOC_TEXT_BYTES {
                 return Err(LARGE);
             }
-            let (text, _) = decode_text_bytes(bytes, false);
+            let (text, _) = decode_before_cleanup(bytes, false);
             for line in text.split(['\r', '\n']) {
                 push(line)?;
             }

@@ -2288,8 +2288,33 @@ fn organizer_counts_each_invoice_but_pages_and_filters_each_mail_once() {
         request.view = OrganizerView::Expenses(filter);
         let page = db.organizer(&request).unwrap();
         assert_eq!(page.rows, 1);
+        assert_eq!(
+            page.matching_receipts,
+            if matches!(filter, ExpenseFilter::SameNumber { .. }) {
+                2
+            } else {
+                0
+            }
+        );
         assert_eq!(page.items.first().unwrap().message.id, trip);
     }
+    request.limit = 1;
+    request.view = OrganizerView::Expenses(ExpenseFilter::SameNumber {
+        except: MessageId::new(999),
+    });
+    let matches = db.organizer(&request).unwrap();
+    assert_eq!(
+        (matches.rows, matches.messages, matches.matching_receipts),
+        (2, 2, 3)
+    );
+    request.after = Some(matches.next.unwrap());
+    let second = db.organizer(&request).unwrap();
+    assert_eq!(
+        (second.rows, second.messages, second.matching_receipts),
+        (2, 2, 3)
+    );
+    assert!(second.next.is_none());
+    request.after = None;
     request.text.clear();
     request.view = OrganizerView::Expenses(ExpenseFilter::Duplicates);
     request.limit = 1;

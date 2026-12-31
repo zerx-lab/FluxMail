@@ -12,6 +12,19 @@ pub(super) use month::before_page;
 static CHECKED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn fixture(store: Store) {
+    on_host_event("review-queue", move |_| {
+        store.run_operation(async move {
+            let stage = review_queue_restart(store).await;
+            REVIEW_STAGE.store(
+                match stage {
+                    Stage::Canceled => 1,
+                    Stage::Queued => 2,
+                    _ => 3,
+                },
+                Ordering::SeqCst,
+            );
+        });
+    });
     month::fixture(store);
     on_host_event("verify-reimbursement-log", move |_| {
         store.run_operation(async move {
@@ -21,7 +34,7 @@ pub(super) fn fixture(store: Store) {
     });
 }
 
-async fn verify(store: Store) {
+async fn start_batch(store: Store) -> (ComposeSender, crate::store::claims::Tracking) {
     let sender = store
         .compose_senders()
         .await
@@ -48,6 +61,42 @@ async fn verify(store: Store) {
             }],
         )
         .unwrap();
+    (sender, track)
+}
+
+fn queued(
+    store: Store,
+    track: &crate::store::claims::Tracking,
+    sender: &ComposeSender,
+    id: i64,
+) -> OutboxItem {
+    let mut draft = crate::nav::new_draft(next_compose_id(), ACCOUNT);
+    draft.subject = "Local report".into();
+    store.start_claim_delivery(track.clone(), &draft, sender);
+    let item = OutboxItem {
+        id: OutboxId::new(id),
+        compose: draft.compose,
+        account: ACCOUNT,
+        kind: OutboxKind::Send,
+        subject: draft.subject,
+        to: Vec::new(),
+        queued_at: 101,
+        state: OutboxState::Queued,
+        undo: None,
+        scheduled: None,
+        accepted: false,
+        partial: false,
+        invitation_reply: None,
+        meeting_notice: None,
+        undelivered: Vec::new(),
+    };
+    store.apply(Event::OutboxChanged(vec![item.clone()]));
+    item
+}
+
+async fn verify(store: Store) {
+    let (sender, track) = start_batch(store).await;
+    let send = |id| queued(store, &track, &sender, id);
     let latest = || {
         store
             .claim_batches(ACCOUNT)
@@ -57,30 +106,15 @@ async fn verify(store: Store) {
             .clone()
     };
     let stage = || latest().deliveries.last().unwrap().stage;
-    let send = |id| {
-        let mut draft = crate::nav::new_draft(next_compose_id(), ACCOUNT);
-        draft.subject = "Local report".into();
-        store.start_claim_delivery(track.clone(), &draft, &sender);
-        let item = OutboxItem {
-            id: OutboxId::new(id),
-            compose: draft.compose,
-            account: ACCOUNT,
-            kind: OutboxKind::Send,
-            subject: draft.subject,
-            to: Vec::new(),
-            queued_at: 101,
-            state: OutboxState::Queued,
-            undo: None,
-            scheduled: None,
-            accepted: false,
-            partial: false,
-            invitation_reply: None,
-            meeting_notice: None,
-            undelivered: Vec::new(),
-        };
-        store.apply(Event::OutboxChanged(vec![item.clone()]));
-        item
-    };
+    let positive = latest().lines.first().unwrap().clone();
+    let mut zero = positive.clone();
+    zero.receipt.hundredths = Some(0);
+    assert!(
+        store
+            .create_claim(ACCOUNT, 101, vec![positive, zero])
+            .is_err()
+    );
+    assert_eq!(store.claim_batches(ACCOUNT).unwrap().len(), 1);
     let item = send(91);
     assert!(stage() == Stage::Queued);
     assert_eq!(
@@ -212,4 +246,113 @@ fn claim_log_needs_the_same_outbox_attempt_and_mailbox_before_recording_delivery
         CHECKED.load(Ordering::SeqCst)
     })
     .unwrap();
+}
+
+static REVIEW_STAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+async fn review_queue_restart(store: Store) -> Stage {
+    let (sender, track) = start_batch(store).await;
+    let send = |id| queued(store, &track, &sender, id);
+    let mut changed = send(92);
+    changed.queued_at += 1;
+    let gone = send(93);
+    let other = send(94);
+    let item = send(91);
+    let stage = |id| {
+        store
+            .claim_batches(ACCOUNT)
+            .unwrap()
+            .first()
+            .unwrap()
+            .deliveries
+            .iter()
+            .find(|entry| entry.outbox == id)
+            .unwrap()
+            .stage
+    };
+    assert!(stage(item.id) == Stage::Queued);
+
+    // Simulate a fresh launch using the same mailbox as a JMAP default.
+    // The initial snapshot precedes Store::transfer_mailbox.
+    let mut owner = mailbox("first", "Ada");
+    if let Some(ServerSettings::Jmap(s)) = &mut owner.settings {
+        s.account_id = None;
+    }
+    store.retire_senders(ACCOUNT);
+    store.accounts.update(|accounts| {
+        *accounts.iter_mut().find(|a| a.id == ACCOUNT).unwrap() = owner;
+    });
+    assert!(store.task_scope(ACCOUNT).is_none());
+    store.update_outbox(vec![item.clone(), changed.clone()]);
+    store.bind_primary(ACCOUNT, "first");
+    assert!(stage(item.id) == Stage::Queued);
+    store.apply(Event::OutboxChanged(Vec::new()));
+    for id in [item.id, changed.id, gone.id] {
+        store.apply(Event::OutgoingCanceled {
+            id,
+            account: ACCOUNT,
+        });
+    }
+    assert!(stage(changed.id) == Stage::Queued);
+    assert!(stage(gone.id) == Stage::Queued);
+
+    // A different actual default cannot claim the previous mailbox's
+    // delivery, even with an identical queue row and cancellation.
+    store.retire_senders(ACCOUNT);
+    store.update_outbox(vec![other.clone()]);
+    store.bind_primary(ACCOUNT, "second");
+    assert!(store.claim_batches(ACCOUNT).unwrap().is_empty());
+    store.apply(Event::OutboxChanged(Vec::new()));
+    store.apply(Event::OutgoingCanceled {
+        id: other.id,
+        account: ACCOUNT,
+    });
+    store.bind_primary(ACCOUNT, "first");
+    assert!(stage(other.id) == Stage::Queued);
+    stage(item.id)
+}
+
+#[test]
+fn review_probe_default_mailbox_claim_when_canceled_after_binding() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    update(&mut app, "first", "Ada");
+    REVIEW_STAGE.store(0, Ordering::SeqCst);
+    app.send_host_event("review-queue", json!(null)).unwrap();
+    app.wait_until("verified claim delivery", GONE, |_| {
+        REVIEW_STAGE.load(Ordering::SeqCst) != 0
+    })
+    .unwrap();
+    assert_eq!(
+        REVIEW_STAGE.load(Ordering::SeqCst),
+        1,
+        "Expected Canceled (1), got Queued (2) or other (3)"
+    );
+}
+
+#[test]
+fn review_probe_zero_invoice() {
+    let mut line = Line {
+        message: MESSAGE,
+        date: 1,
+        invoice_count: 1,
+        receipt: Expense {
+            hundredths: Some(0),
+            currency: "USD".into(),
+            ..Default::default()
+        },
+        returned: false,
+        payments: vec![],
+    };
+    assert_eq!(line.outstanding(), 0);
+    assert!(line.pay(1, 2).is_err());
+    assert!(line.pay(0, 2).is_err());
+    assert!(
+        line.completed(),
+        "An accepted claim with nothing due stays unpaid forever"
+    );
+    line.returned = true;
+    assert!(!line.needs_supplement());
+    line.receipt.hundredths = None;
+    assert!(!line.completed());
 }

@@ -78,9 +78,63 @@ fn lookup(
             }
         },
     );
-    let count = move || reader.with(|page| page.map_or(0, |page| page.rows));
+    // The database cursor advances by message. Visit all its matching
+    // invoices before changing pages, and land on the last one on Back.
+    let invoice = signal(Some(0_usize));
+    let positions = computed(move || {
+        reader.with(|page| {
+            let Some(bundle) = page
+                .and_then(|p| p.items.first())
+                .and_then(|row| row.record.expense.as_ref())
+            else {
+                return Vec::new();
+            };
+            selected_number.with(|number| {
+                bundle
+                    .lines()
+                    .enumerate()
+                    .filter_map(|(i, line)| {
+                        (line.status != ExpenseStatus::Ignored
+                            && Expense::number_key(&line.number) == *number)
+                            .then_some(i)
+                    })
+                    .collect()
+            })
+        })
+    });
+    let index = move || {
+        let last = positions.with(Vec::len).saturating_sub(1);
+        invoice.get().map_or(last, |i| i.min(last))
+    };
+    let messages = move || reader.with(|page| page.map_or(0, |page| page.rows));
+    let count =
+        move || reader.with(|page| page.map_or(0, |page| page.matching_receipts.max(page.rows)));
     let locked = move || busy.get() || reader.loading();
     let next = move || reader.with(|page| page.and_then(|v| v.next));
+    let previous = move || {
+        let i = untracked(index);
+        if i > 0 {
+            invoice.set(Some(i - 1));
+        } else if !cursors.with_untracked(Vec::is_empty) {
+            batch(|| {
+                invoice.set(None);
+                cursors.update(|stack| {
+                    stack.pop();
+                });
+            });
+        }
+    };
+    let advance = move || {
+        let i = untracked(index) + 1;
+        if i < positions.with_untracked(Vec::len) {
+            invoice.set(Some(i));
+        } else if let Some(cursor) = untracked(next) {
+            batch(|| {
+                invoice.set(Some(0));
+                cursors.update(|stack| stack.push(cursor));
+            });
+        }
+    };
     dynamic(move || {
         if reader.error().is_some() {
             return Some(
@@ -118,15 +172,28 @@ fn lookup(
                                     .gap_1()
                                     .child(view().flex_1().min_w(px(0.0)).child(ui::group_heading(
                                         move || {
-                                            nsh_core::t!(
-                                                "organizer.matches.position",
-                                                current = cursors.with(Vec::len) + 1,
-                                                count = count()
-                                            )
+                                            let current = cursors.with(Vec::len) + 1;
+                                            if count() == messages()
+                                                && positions.with(Vec::len) <= 1
+                                            {
+                                                nsh_core::t!(
+                                                    "organizer.matches.position",
+                                                    current = current,
+                                                    count = messages()
+                                                )
+                                            } else {
+                                                nsh_core::t!(
+                                                    "organizer.matches.invoices",
+                                                    current = current,
+                                                    messages = messages(),
+                                                    invoice = index() + 1,
+                                                    count = positions.with(Vec::len)
+                                                )
+                                            }
                                         },
                                     )))
                                     .child(when(
-                                        move || count() > 1,
+                                        move || count() > 1 || positions.with(Vec::len) > 1,
                                         move || {
                                             view()
                                                 .flex_row()
@@ -137,26 +204,24 @@ fn lookup(
                                                         "organizer.matches.previous",
                                                     )
                                                     .disabled(move || {
-                                                        locked() || cursors.with(Vec::is_empty)
+                                                        locked()
+                                                            || index() == 0
+                                                                && cursors.with(Vec::is_empty)
                                                     })
-                                                    .on_press(move || {
-                                                        cursors.update(|stack| {
-                                                            stack.pop();
-                                                        })
-                                                    }),
+                                                    .on_press(previous),
                                                 )
                                                 .child(
                                                     ui::icon_button(
                                                         Icon::ChevronRight,
                                                         "organizer.matches.next",
                                                     )
-                                                    .disabled(move || locked() || next().is_none())
-                                                    .on_press(move || {
-                                                        if let Some(cursor) = untracked(next) {
-                                                            cursors
-                                                                .update(|stack| stack.push(cursor));
-                                                        }
-                                                    }),
+                                                    .disabled(move || {
+                                                        locked()
+                                                            || index() + 1
+                                                                >= positions.with(Vec::len)
+                                                                && next().is_none()
+                                                    })
+                                                    .on_press(advance),
                                                 )
                                         },
                                     )),
@@ -165,9 +230,14 @@ fn lookup(
                                 if reader.loading() {
                                     return nsh_core::t!("mail.loading");
                                 }
+                                let line = positions.with(|v| v.get(index()).copied());
                                 reader.with(|page| {
                                     page.and_then(|page| page.items.first())
-                                        .map(|row| details(row, &selected_number.get()))
+                                        .and_then(|row| {
+                                            let receipt =
+                                                row.record.expense.as_ref()?.line(line?)?;
+                                            Some(details(row, receipt))
+                                        })
                                         .unwrap_or_default()
                                 })
                             }))
@@ -178,14 +248,7 @@ fn lookup(
     })
 }
 
-fn details(row: &OrganizerItem, number: &str) -> String {
-    let Some(receipt) = row.record.expense.as_ref().and_then(|bundle| {
-        bundle.lines().find(|line| {
-            line.status != ExpenseStatus::Ignored && Expense::number_key(&line.number) == number
-        })
-    }) else {
-        return String::new();
-    };
+fn details(row: &OrganizerItem, receipt: &Expense) -> String {
     let mut parts = vec![nsh_core::t!(expense_label(receipt.status))];
     if let Some(value) = receipt.hundredths {
         parts.push(format!("{} {}", receipt.currency, amount_text(value)));

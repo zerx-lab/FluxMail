@@ -30,6 +30,55 @@ fn history(app: &mut Headless) {
 }
 
 #[test]
+fn legacy_zero_claims_do_not_require_payment_or_supplement() {
+    use serde_json::Value;
+    let dir = tempdir().unwrap();
+    fixture(dir.path(), false);
+    save_batch(dir.path());
+    // Reopen a batch from a version which accepted zero amounts, including
+    // an obsolete request to supplement that receipt.
+    let path = dir.path().join("storage.json");
+    let mut prefs: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let key = "fluxmail.expense_history.v1";
+    let mut book: Value = serde_json::from_str(prefs.get(key).unwrap().as_str().unwrap()).unwrap();
+    let lines = book
+        .pointer_mut("/0/lines")
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    let hotel = lines
+        .iter_mut()
+        .find(|line| line.pointer("/receipt/number").and_then(Value::as_str) == Some("=TX-12"))
+        .unwrap();
+    *hotel.pointer_mut("/receipt/hundredths").unwrap() = Value::from(0);
+    *hotel.get_mut("returned").unwrap() = Value::from(true);
+    *prefs.get_mut(key).unwrap() = Value::String(book.to_string());
+    std::fs::write(path, prefs.to_string()).unwrap();
+
+    let mut app = desktop(dir.path());
+    history(&mut app);
+    app.wait_for("id:claim-history-lines >> text:No payment due")
+        .unwrap();
+    let supplement = "role:button[Supplement · 0]";
+    app.wait_for(supplement).unwrap();
+    assert!(!app.screen().enabled(supplement).unwrap());
+    app.press(HOTEL_LINE).unwrap();
+    app.wait_for("id:claim-line-details >> text:No payment due")
+        .unwrap();
+    for selector in [AMOUNT, RECORD, "role:switch[Needs supplement]"] {
+        assert!(!app.screen().matches(selector).unwrap());
+    }
+    app.press(BACK).unwrap();
+    app.wait_for(TAXI_LINE).unwrap();
+    app.press(TAXI_LINE).unwrap();
+    app.wait_for(AMOUNT).unwrap();
+    app.type_text(AMOUNT, "2.19").unwrap();
+    app.press(RECORD).unwrap();
+    app.wait_for("text:/Paid CNY 2.19 · Due CNY 0.00/").unwrap();
+    assert!(db(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
 fn partial_payments_and_returned_items_survive_restart_and_only_the_returned_invoice_is_drafted() {
     let dir = tempdir().unwrap();
     fixture(dir.path(), false);

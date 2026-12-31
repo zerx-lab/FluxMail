@@ -655,12 +655,8 @@ fn expense_filter(
             if request.account.is_none() {
                 return "0".to_owned();
             }
-            values.extend([
-                Value::from(Expense::number_key(&request.text)),
-                except.get().into(),
-            ]);
-            "EXISTS (SELECT 1 FROM json_each(refs.numbers) WHERE value = ?) AND m.id <> ?"
-                .to_owned()
+            values.push(except.get().into());
+            "refs.matched > 0 AND m.id <> ?".to_owned()
         }
         ExpenseFilter::Status(status) => {
             let status = match status {
@@ -686,6 +682,15 @@ fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'stat
         OrganizerView::Expenses(ExpenseFilter::Unreviewed) => return ("0", String::new()),
         OrganizerView::Expenses(_) => "LEFT JOIN",
         _ => return ("0", String::new()),
+    };
+    let matched = if matches!(
+        request.view,
+        OrganizerView::Expenses(ExpenseFilter::SameNumber { .. })
+    ) {
+        values.insert(0, Expense::number_key(&request.text).into());
+        "count(*) FILTER (WHERE active AND number <> '' AND number = ?)"
+    } else {
+        "0"
     };
     let scope = if let Some(account) = request.account {
         values.insert(0, account.get().into());
@@ -736,7 +741,7 @@ fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'stat
             SELECT message_id,
                 max(CASE WHEN position = 0 THEN others ELSE 0 END) AS others,
                 max(others) AS highest,
-                json_group_array(number) FILTER (WHERE active AND number <> '') AS numbers,
+                {matched} AS matched,
                 json_group_array(others ORDER BY position) FILTER (WHERE position > 0) AS additional
             FROM counted GROUP BY message_id
         ) refs ON refs.message_id = m.id"
@@ -1039,8 +1044,19 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
     } else {
         "refs.additional"
     };
+    // Only the filtered mail contributes to the total: the open draft's
+    // original number must not count, even when the editor just changed it.
+    let receipts = if matches!(
+        request.view,
+        OrganizerView::Expenses(ExpenseFilter::SameNumber { .. })
+    ) {
+        "sum(refs.matched) OVER ()"
+    } else {
+        "0"
+    };
     let sql = format!(
-        "SELECT m.id, {sort} AS ranking, {fields}, {matches} AS expense_matches, {additional} AS additional_matches
+        "SELECT m.id, {sort} AS ranking, {fields}, {matches} AS expense_matches,
+                {additional} AS additional_matches, {receipts} AS matching_receipts
          FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
          LEFT JOIN message_records r ON r.message_id = m.id
          LEFT JOIN reply_reminders rem ON rem.message_id = m.id
@@ -1150,6 +1166,7 @@ pub(crate) fn page(
     let mut page = OrganizerPage {
         rows: column(first, "row_count")?,
         messages: column(first, "mail_count")?,
+        matching_receipts: column(first, "matching_receipts")?,
         bytes: size(first, "all_bytes")?,
         unknown_sizes: column(first, "unknown_count")?,
         ..OrganizerPage::default()

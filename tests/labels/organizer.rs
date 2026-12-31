@@ -3789,3 +3789,131 @@ fn a_phone_can_review_manual_lists_without_sending_a_request() {
     );
     assert!(app.screen().dialogs().is_empty());
 }
+
+fn same_number_invoices(dir: &Path, with_another_mail: bool) {
+    use fluxmail_proto::ExpenseStatus;
+    seed_receipt(dir);
+    {
+        let mut db = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
+        let mut train = waiting_tasks(&db)
+            .into_iter()
+            .find(|row| row.message.subject == "Train receipt")
+            .unwrap();
+        let receipt = train.record.expense.as_mut().unwrap();
+        let mut paid = receipt.standalone();
+        paid.hundredths = Some(20000);
+        paid.number = "tX-\u{3000}12".to_owned();
+        paid.note = "Already paid".to_owned();
+        paid.status = ExpenseStatus::Reimbursed;
+        let mut ignored = receipt.standalone();
+        ignored.note = "Ignored duplicate".to_owned();
+        ignored.status = ExpenseStatus::Ignored;
+        let mut unrelated = receipt.standalone();
+        unrelated.number = "TX-123".to_owned();
+        unrelated.note = "Other bill".to_owned();
+        receipt.additional = vec![unrelated, paid, ignored];
+        db.set_message_record(train.message.id, &train.record)
+            .unwrap();
+        if with_another_mail {
+            let mut letter = message(3, "Bus receipt");
+            letter.date = 1_600_000_000;
+            let id = db
+                .insert_messages(train.message.mailbox, vec![letter])
+                .unwrap()
+                .added
+                .first()
+                .unwrap()
+                .id;
+            db.set_message_record(
+                id,
+                &fluxmail_proto::MessageRecord {
+                    expense: train
+                        .record
+                        .expense
+                        .as_ref()
+                        .map(fluxmail_proto::Expense::standalone),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn review_probe_all_invoice_lines_with_same_number_are_discoverable() {
+    let dir = tempdir().unwrap();
+    same_number_invoices(dir.path(), false);
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> text:/Same number on 2 others/")
+        .unwrap();
+    app.press("id:organizer-rows >> text:Hotel receipt")
+        .unwrap();
+    app.wait_for(SAVE).unwrap();
+    let two = "role:button[Review matching receipts (2)]";
+    app.wait_for(two).unwrap();
+    app.press(two).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Train receipt/")
+        .unwrap();
+    app.wait_for("id:matching-receipts >> text:/To submit · USD 22.50/")
+        .unwrap();
+    let paid = "id:matching-receipts >> text:/Already paid/";
+    let next = "role:button[Next matching receipt]";
+    app.press(next).unwrap();
+    app.wait_for(paid).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Reimbursed · USD 200.00/")
+        .unwrap();
+    assert!(!app.screen().enabled(next).unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:matching-receipts >> text:/Ignored duplicate/")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("id:matching-receipts >> text:/Other bill/")
+            .unwrap()
+    );
+}
+
+#[test]
+fn phone_matching_invoices_page_within_a_mail_and_back_across_messages() {
+    let dir = tempdir().unwrap();
+    same_number_invoices(dir.path(), true);
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    let hotel = "id:organizer-rows >> text:Hotel receipt";
+    app.wait_for(hotel).unwrap();
+    app.press(hotel).unwrap();
+    let review = "role:button[Review matching receipts (3)]";
+    app.wait_for(review).unwrap();
+    app.press(review).unwrap();
+    let next = "role:button[Next matching receipt]";
+    let prev = "role:button[Previous matching receipt]";
+    let paid = "id:matching-receipts >> text:/Already paid/";
+    app.wait_for("id:matching-receipts >> text:/Train receipt/")
+        .unwrap();
+    app.press(next).unwrap();
+    app.wait_for(paid).unwrap();
+    app.press(next).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Bus receipt/")
+        .unwrap();
+    assert!(!app.screen().enabled(next).unwrap());
+    app.press(prev).unwrap();
+    app.wait_for(paid).unwrap();
+    app.press(prev).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Train receipt/")
+        .unwrap();
+    assert!(!app.screen().matches(paid).unwrap());
+    assert!(!app.screen().enabled(prev).unwrap());
+}

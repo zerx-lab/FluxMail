@@ -877,10 +877,17 @@ fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 /// of a longer file (`is_partial`) may end inside a character, which is left
 /// out.
 pub(crate) fn decode_text_bytes(bytes: &[u8], is_partial: bool) -> (String, &'static str) {
+    let (decoded, charset) = decode_before_cleanup(bytes, is_partial);
+    (clean_invisible_text(&decoded), charset)
+}
+
+/// Internal only. Inspect before sanitizing for a comparison, but never
+/// render the raw decoded text in any preview or message.
+fn decode_before_cleanup(bytes: &[u8], is_partial: bool) -> (Cow<'_, str>, &'static str) {
     if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
         let slice = bytes.get(bom_len..).unwrap_or(bytes);
         let (decoded, _) = decode_as(enc, slice, is_partial);
-        return (clean_invisible_text(&decoded), enc.name());
+        return (decoded, enc.name());
     }
     let utf8 = match std::str::from_utf8(bytes) {
         Ok(utf8) => Some(utf8),
@@ -890,7 +897,7 @@ pub(crate) fn decode_text_bytes(bytes: &[u8], is_partial: bool) -> (String, &'st
         Err(_) => None,
     };
     if let Some(utf8) = utf8 {
-        return (clean_invisible_text(utf8), "UTF-8");
+        return (Cow::Borrowed(utf8), "UTF-8");
     }
     // Try GB18030 first (common for CJK email attachments), then Shift_JIS, else Windows-1252.
     for enc in [
@@ -900,11 +907,11 @@ pub(crate) fn decode_text_bytes(bytes: &[u8], is_partial: bool) -> (String, &'st
     ] {
         let (decoded, had_errors) = decode_as(enc, bytes, is_partial);
         if !had_errors {
-            return (clean_invisible_text(&decoded), enc.name());
+            return (decoded, enc.name());
         }
     }
     let (decoded, _, _) = encoding_rs::UTF_8.decode(bytes);
-    (clean_invisible_text(&decoded), "UTF-8 (lossy)")
+    (decoded, "UTF-8 (lossy)")
 }
 
 /// `bytes` in `encoding`, and whether some of them are no text in it. An
@@ -3966,6 +3973,63 @@ mod tests {
     fn labels(tag: &str) -> PreviewLabels {
         let translations = crate::i18n::translations();
         PreviewLabels::read(|key| translations.translate(tag, key, &[]))
+    }
+
+    #[test]
+    fn review_probe_compare_preserves_display_changing_characters() {
+        use super::paragraphs::{compare, read};
+        let text = make_att(
+            "contract.txt",
+            "text/plain",
+            0,
+            AttachmentLocation::LocalMessage,
+        );
+        let doc = make_att(
+            "contract.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            0,
+            AttachmentLocation::LocalMessage,
+        );
+        let word = |line: &str| {
+            zipped(&[(
+                "word/document.xml",
+                &format!("<document><body><p><r><t>{line}</t></r></p></body></document>"),
+            )])
+        };
+        let a = "Pay USD 123.00";
+        let b = "Pay USD \u{202E}123\u{202C}.00";
+        let identical =
+            |file: &Attachment, old: &[u8], new: &[u8]| match (read(file, old), read(file, new)) {
+                (Ok(x), Ok(y)) => compare(&x, &y).is_empty(),
+                _ => false,
+            };
+        let result = (
+            identical(&text, a.as_bytes(), b.as_bytes()),
+            identical(&doc, &word(a), &word(b)),
+        );
+        assert_eq!(
+            result,
+            (false, false),
+            "display-affecting Unicode stripped before comparing TXT and DOCX"
+        );
+        let blocked = Err("attachments.versions.direction");
+        assert_eq!(read(&text, b.as_bytes()), blocked);
+        assert_eq!(read(&doc, &word(b)), blocked);
+        assert_eq!(read(&doc, &word("Pay USD &#x202E;123&#x202C;.00")), blocked);
+        let utf16: Vec<_> = std::iter::once(0xfeff)
+            .chain(b.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(read(&text, &utf16), blocked);
+        assert_eq!(decode_text_bytes(&utf16, false).0, a);
+        for control in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{2066}', '\u{2069}',
+        ] {
+            assert_eq!(read(&text, format!("USD {control}25").as_bytes()), blocked);
+        }
+        let rtl = "المبلغ 123";
+        assert_eq!(read(&doc, &word(rtl)).unwrap(), [rtl]);
+        assert_eq!(read(&text, rtl.as_bytes()).unwrap(), [rtl]);
     }
 
     #[test]

@@ -286,6 +286,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             }
         }
     }
+    let mut matching_receipts = 0;
     for stored in data.messages.iter().filter(|m| eligible(m)) {
         let m = &stored.summary;
         if selected
@@ -456,13 +457,19 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                         row.expense_matches > 0 || row.additional_matches.iter().any(|v| *v > 0)
                     }
                     ExpenseFilter::SameNumber { except } => {
-                        m.id != *except
-                            && bundle.is_some_and(|e| {
-                                e.lines().any(|line| {
-                                    line.status != ExpenseStatus::Ignored
-                                        && number(line).as_ref() == Some(&term)
-                                })
+                        if m.id == *except {
+                            continue;
+                        }
+                        let matched = bundle
+                            .into_iter()
+                            .flat_map(Expense::lines)
+                            .filter(|line| {
+                                line.status != ExpenseStatus::Ignored
+                                    && number(line).as_ref() == Some(&term)
                             })
+                            .count();
+                        matching_receipts += u32::try_from(matched).unwrap();
+                        matched > 0
                     }
                     ExpenseFilter::Status(wanted) => {
                         bundle.is_some_and(|e| e.lines().any(|line| line.status == *wanted))
@@ -531,7 +538,10 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             .map(|row| ((row.message.date, row.message.id), row)),
     );
     rows.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
-    let mut page = OrganizerPage::default();
+    let mut page = OrganizerPage {
+        matching_receipts,
+        ..OrganizerPage::default()
+    };
     let mut more = false;
     for (key, row) in rows {
         page.rows += 1;

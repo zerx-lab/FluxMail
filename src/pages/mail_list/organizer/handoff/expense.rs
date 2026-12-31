@@ -16,6 +16,9 @@ pub(super) fn validate(rows: &[OrganizerItem]) -> Result<AccountId, Message> {
         if receipt.status != ExpenseStatus::Pending {
             return Err(Message::Label("office.claim.pending"));
         }
+        if receipt.hundredths == Some(0) {
+            return Err(Message::Label("office.claim.zero"));
+        }
         if receipt.hundredths.is_none() || receipt.currency.trim().is_empty() {
             return Err(Message::Label("office.claim.missing"));
         }

@@ -10,7 +10,7 @@ impl Panel {
             .get()
             .lines
             .iter()
-            .filter(|line| line.returned && !line.completed())
+            .filter(|line| line.needs_supplement())
             .map(|line| ReceiptSource {
                 message: line.message,
                 date: line.date,
