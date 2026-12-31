@@ -517,6 +517,15 @@ pub struct InvitationReply {
     pub response: crate::InvitationResponse,
 }
 
+/// A formal change to an existing meeting, not a new invitation or an
+/// attendee's reply. Only the operation is public, never the internal proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingNotice {
+    Update,
+    Cancel,
+}
+
 /// A message waiting to be sent or stored as a draft. Messages are queued
 /// first, so writing works offline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -553,6 +562,19 @@ pub struct OutboxItem {
     pub undelivered: Vec<BlindCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invitation_reply: Option<InvitationReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_notice: Option<MeetingNotice>,
+}
+
+impl OutboxItem {
+    /// A meeting change can only be sent once per sequence. A lost answer
+    /// must not enable retry. A confirmed send may still need its sent copy.
+    pub fn unconfirmed_meeting(&self) -> bool {
+        self.meeting_notice.is_some()
+            && !self.accepted
+            && matches!(&self.state, OutboxState::Failed(failure)
+                if failure.kind == crate::FailureKind::Unconfirmed)
+    }
 }
 
 /// A `Bcc` recipient whose copy is sent apart from the message.

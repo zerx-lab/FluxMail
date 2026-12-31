@@ -210,6 +210,7 @@ impl Scripted {
             scheduled: None,
             accepted: false,
             partial: false,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: Vec::new(),
         });
@@ -739,6 +740,7 @@ fn HeldReturn() -> impl IntoElement {
             scheduled: None,
             accepted: false,
             partial: false,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: Vec::new(),
         });
@@ -917,6 +919,7 @@ fn HeldSends() -> impl IntoElement {
             scheduled: None,
             accepted: false,
             partial: false,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: Vec::new(),
         });
@@ -1701,6 +1704,7 @@ fn compose_ids_keep_clear_of_those_the_outbox_holds() {
         scheduled: None,
         accepted: false,
         partial: false,
+        meeting_notice: None,
         invitation_reply: None,
         undelivered: Vec::new(),
     };

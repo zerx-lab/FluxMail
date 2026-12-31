@@ -220,6 +220,9 @@ impl Row {
                     accepted: accepted(kind, &envelope.phase, &copies, envelope.reached),
                     partial: partial(&envelope.phase, envelope.reached),
                     undelivered: undelivered(&copies, &state),
+                    meeting_notice: envelope
+                        .meeting
+                        .and_then(fluxmail_engine::InvitationProof::notice),
                     invitation_reply: envelope.dispatch.as_ref().map(|reply| reply.choice.clone()),
                     state,
                     undo,

@@ -56,6 +56,15 @@ fn rejected(inbox: &Inbox, expected: &Review, kind: RemoteErrorKind) -> OutboxId
         panic!("expected one failed item: {items:?}")
     };
     assert!(matches!(item.state, OutboxState::Failed(_)), "{item:?}");
+    assert_eq!(
+        item.meeting_notice,
+        Some(fluxmail_proto::MeetingNotice::Update)
+    );
+    assert_eq!(
+        matches!(&item.state, OutboxState::Failed(failure)
+            if failure.kind == fluxmail_proto::FailureKind::Unconfirmed),
+        kind == RemoteErrorKind::Unreachable
+    );
     item.id
 }
 
@@ -162,6 +171,27 @@ fn missed_replies_block_both_retry_and_new_revisions_even_after_restart_and_remo
     assert!(matches!(
         change(&engine, &expected, Change::Cancel),
         Err(Error::CalendarChanged)
+    ));
+    assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 2);
+}
+
+#[test]
+fn a_lost_meeting_answer_blocks_retry_even_if_the_submitting_checkpoint_is_gone() {
+    let inbox = Inbox::open();
+    let event = meeting(&inbox);
+    let expected = review(&inbox.engine, inbox.account, &event).unwrap();
+    let id = rejected(&inbox, &expected, RemoteErrorKind::Unreachable);
+    let mut db = inbox.fixture.storage.clone();
+    db.set_outbox_progress(id, None, Some(&OutboxPhase::Ready))
+        .unwrap();
+    let items = outbox(&inbox.engine);
+    let [item] = items.as_slice() else {
+        panic!("expected one unresolved meeting change")
+    };
+    assert!(item.unconfirmed_meeting());
+    assert!(matches!(
+        inbox.engine.execute(Command::RetryOutgoing { id }),
+        Err(Error::OutboxUnconfirmed(_))
     ));
     assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 2);
 }

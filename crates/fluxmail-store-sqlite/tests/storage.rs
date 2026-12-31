@@ -8127,9 +8127,11 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
         .unwrap();
     drop(storage);
     let mut storage = SqliteStorage::open(&path).unwrap();
+    let reopened = storage.outbox_entry(mail.item.id).unwrap().unwrap();
+    assert_eq!(reopened.meeting, Some(proof));
     assert_eq!(
-        storage.outbox_entry(mail.item.id).unwrap().unwrap().meeting,
-        Some(proof)
+        reopened.item.meeting_notice,
+        Some(fluxmail_proto::MeetingNotice::Cancel)
     );
     assert_eq!(
         storage.invitation_proof(ada.id, &event.uid, "").unwrap(),

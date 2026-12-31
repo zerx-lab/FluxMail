@@ -5,8 +5,8 @@ mod reply;
 pub(crate) use reply::{calendar_time, reply_delivery, reply_status};
 
 use fluxmail_proto::{
-    BlindCopy, BlindCopyState, ComposeId, OperationId, OperationKind, OutboxId, OutboxItem,
-    OutboxKind, OutboxState, PendingOperation,
+    BlindCopy, BlindCopyState, ComposeId, MeetingNotice, OperationId, OperationKind, OutboxId,
+    OutboxItem, OutboxKind, OutboxState, PendingOperation,
 };
 use nsh_base::PopoverEvent;
 use nsh_core::prelude::*;
@@ -221,13 +221,42 @@ enum OutboxAction {
     Cancel,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutboxSource {
+    Mail,
+    Returned,
+    Reply,
+    Meeting {
+        notice: MeetingNotice,
+        unconfirmed: bool,
+        accepted: bool,
+    },
+}
+
+impl OutboxSource {
+    fn of(item: &OutboxItem) -> Self {
+        if let Some(notice) = item.meeting_notice {
+            Self::Meeting {
+                notice,
+                unconfirmed: item.unconfirmed_meeting(),
+                accepted: item.accepted,
+            }
+        } else if item.invitation_reply.is_some() {
+            Self::Reply
+        } else if item.state == OutboxState::Returned {
+            Self::Returned
+        } else {
+            Self::Mail
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct OutboxRequest {
     id: OutboxId,
     action: OutboxAction,
     subject: SharedString,
-    returned: bool,
-    invitation: bool,
+    source: OutboxSource,
 }
 
 impl OutboxRequest {
@@ -236,18 +265,24 @@ impl OutboxRequest {
             OutboxAction::Retry => store.retry_outgoing(self.id).await,
             OutboxAction::Edit => super::edit_outgoing(store, nav, self.id, leave).await,
             OutboxAction::Cancel => {
-                let (title, hint, confirm) = if self.returned {
-                    (
+                let (title, hint, confirm) = match self.source {
+                    OutboxSource::Returned => (
                         "compose.outbox.returned.delete_title",
                         "compose.outbox.returned.delete_hint",
                         "compose.outbox.returned.delete_confirm",
-                    )
-                } else {
-                    (
+                    ),
+                    OutboxSource::Meeting {
+                        unconfirmed: true, ..
+                    } => (
+                        "compose.outbox.cancel_title",
+                        "compose.outbox.meeting.remove_hint",
+                        "compose.outbox.cancel_confirm",
+                    ),
+                    _ => (
                         "compose.outbox.cancel_title",
                         "compose.outbox.cancel_hint",
                         "compose.outbox.cancel_confirm",
-                    )
+                    ),
                 };
                 let confirmed = ui::confirm_destructive(
                     nsh_core::t!(title, subject = self.subject),
@@ -256,16 +291,21 @@ impl OutboxRequest {
                 )
                 .await?;
                 if confirmed {
-                    // A different reply can have replaced this one while
-                    // the question was open. Never act on its successor.
-                    if self.invitation
-                        && !store.current_outbox().await?.iter().any(|item| {
-                            item.id == self.id
-                                && item.invitation_reply.is_some()
-                                && self.action.available(item)
-                        })
-                    {
-                        return Err(Message::Label("calendar.delivery.changed"));
+                    // The reply could have been replaced, or the result of a
+                    // meeting change could have arrived during confirmation.
+                    if matches!(
+                        self.source,
+                        OutboxSource::Reply | OutboxSource::Meeting { .. }
+                    ) && !store.current_outbox().await?.iter().any(|item| {
+                        item.id == self.id
+                            && OutboxSource::of(item) == self.source
+                            && self.action.available(item)
+                    }) {
+                        return Err(Message::Label(if self.source == OutboxSource::Reply {
+                            "calendar.delivery.changed"
+                        } else {
+                            "compose.outbox.meeting.changed"
+                        }));
                     }
                     store.cancel_outgoing(self.id).await
                 } else {
@@ -273,7 +313,7 @@ impl OutboxRequest {
                 }
             }
         };
-        if self.invitation {
+        if self.source == OutboxSource::Reply {
             result.map_err(Message::for_invitation_reply)
         } else {
             result
@@ -284,11 +324,14 @@ impl OutboxRequest {
 impl OutboxAction {
     fn available(self, item: &OutboxItem) -> bool {
         match self {
-            Self::Retry => matches!(item.state, OutboxState::Failed(_)),
+            Self::Retry => {
+                matches!(item.state, OutboxState::Failed(_)) && !item.unconfirmed_meeting()
+            }
             // What the engine wrote itself has no compose session. What a
             // server holds or has taken is not here to change.
             Self::Edit => {
-                item.compose != ComposeId(0)
+                item.meeting_notice.is_none()
+                    && item.compose != ComposeId(0)
                     && !item.accepted
                     && !matches!(item.state, OutboxState::Working)
                     && item.scheduled.is_none_or(|scheduled| !scheduled.on_server)
@@ -299,13 +342,37 @@ impl OutboxAction {
     }
 }
 
+fn outbox_subject(item: &OutboxItem) -> SharedString {
+    let Some(notice) = item.meeting_notice else {
+        return task_subject(&item.subject);
+    };
+    let key = match notice {
+        MeetingNotice::Update => "compose.outbox.meeting.update",
+        MeetingNotice::Cancel => "compose.outbox.meeting.cancel",
+    };
+    nsh_core::t!(key, subject = task_subject(&item.subject)).into()
+}
+
 fn active_task_row(
     item: ReadSignal<OutboxItem>,
     pending: Signal<Option<OutboxRequest>>,
 ) -> impl IntoElement {
-    let title = move || item.with(|it| task_subject(&it.subject));
-    let status = move || item.with(outbox_status);
+    let title = move || item.with(outbox_subject);
+    let meeting = move || item.with(|it| it.meeting_notice.is_some());
     let failed = move || item.with(|it| matches!(it.state, OutboxState::Failed(_)));
+    let status = move || {
+        text(move || item.with(outbox_status))
+            .selectable(move || is_desktop() && failed())
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if failed() {
+                    nsh_base::theme().destructive
+                } else {
+                    nsh_base::theme().primary
+                }
+            })
+    };
     let recipients_text = move || {
         item.with(|it| {
             it.to
@@ -324,9 +391,12 @@ fn active_task_row(
             action.available(it).then(|| OutboxRequest {
                 id: it.id,
                 action,
-                subject: reply::subject(it),
-                returned: it.state == OutboxState::Returned,
-                invitation: it.invitation_reply.is_some(),
+                subject: if it.invitation_reply.is_some() {
+                    reply::subject(it)
+                } else {
+                    outbox_subject(it)
+                },
+                source: OutboxSource::of(it),
             })
         });
         if let Some(req) = req {
@@ -353,20 +423,10 @@ fn active_task_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || nsh_base::theme().foreground),
                 )
-                .child(
-                    text(status)
-                        .selectable(move || is_desktop() && failed())
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if failed() {
-                                nsh_base::theme().destructive
-                            } else {
-                                nsh_base::theme().primary
-                            }
-                        }),
-                ),
+                .child(when(move || !meeting(), status)),
         )
+        // Leave room for the type of notice and the meeting subject on a phone.
+        .child(when(meeting, status))
         .child(when(
             move || {
                 item.with(|it| {
@@ -376,6 +436,10 @@ fn active_task_row(
                 })
             },
             move || ui::note(move || item.with(|it| reply::instance(it).unwrap_or_default())),
+        ))
+        .child(when(
+            move || item.with(OutboxItem::unconfirmed_meeting),
+            move || ui::note(tr("compose.outbox.meeting.unconfirmed")),
         ))
         .child(when(
             move || item.with(|it| it.scheduled.is_some()),
@@ -431,9 +495,15 @@ fn active_task_row(
                     .child(when(
                         move || available(OutboxAction::Retry),
                         move || {
-                            ui::sized_button(Variant::Outline, ButtonSize::Xs, tr("common.retry"))
-                                .disabled(move || pending.with(Option::is_some))
-                                .on_press(move || run(OutboxAction::Retry))
+                            ui::sized_button(Variant::Outline, ButtonSize::Xs, move || {
+                                if item.with(|it| it.meeting_notice.is_some() && it.accepted) {
+                                    nsh_core::t!("compose.outbox.meeting.retry_copy")
+                                } else {
+                                    nsh_core::t!("common.retry")
+                                }
+                            })
+                            .disabled(move || pending.with(Option::is_some))
+                            .on_press(move || run(OutboxAction::Retry))
                         },
                     ))
                     .child(when(
@@ -454,6 +524,8 @@ fn active_task_row(
                             ui::sized_button(Variant::Ghost, ButtonSize::Xs, move || {
                                 if item.with(|it| it.state == OutboxState::Returned) {
                                     nsh_core::t!("compose.outbox.returned.delete")
+                                } else if item.with(|it| it.meeting_notice.is_some()) {
+                                    nsh_core::t!("compose.outbox.meeting.remove")
                                 } else {
                                     nsh_core::t!("compose.outbox.cancel")
                                 }
@@ -818,6 +890,32 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_meeting_answer_is_never_retried_but_a_refusal_or_unsaved_copy_can_be() {
+        for notice in [MeetingNotice::Update, MeetingNotice::Cancel] {
+            let mut item = OutboxItem {
+                compose: ComposeId(0),
+                meeting_notice: Some(notice),
+                scheduled: None,
+                state: OutboxState::Failed(Failure::new(FailureKind::Unconfirmed, "no answer")),
+                ..held()
+            };
+            assert_eq!(status_key(&item), "compose.outbox.unconfirmed");
+            assert!(!OutboxAction::Edit.available(&item));
+            assert!(!OutboxAction::Retry.available(&item));
+            assert!(OutboxAction::Cancel.available(&item));
+            let lost = OutboxSource::of(&item);
+            item.accepted = true;
+            assert_eq!(status_key(&item), "compose.outbox.filing_failed");
+            assert!(OutboxAction::Retry.available(&item));
+            assert!(lost != OutboxSource::of(&item));
+            item.accepted = false;
+            item.state = OutboxState::Failed(Failure::new(FailureKind::InvalidInput, "no"));
+            assert!(OutboxAction::Retry.available(&item));
+            assert!(lost != OutboxSource::of(&item));
+        }
+    }
+
+    #[test]
     fn a_returned_message_is_available_only_to_edit_or_delete() {
         let item = OutboxItem {
             state: OutboxState::Returned,
@@ -857,6 +955,7 @@ mod tests {
             }),
             accepted: false,
             partial: false,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: Vec::new(),
         }

@@ -161,8 +161,7 @@ pub(crate) fn reply_delivery(
                             id,
                             action,
                             subject: subject.clone(),
-                            returned: false,
-                            invitation: true,
+                            source: super::OutboxSource::Reply,
                         };
                         store.run_operation(async move {
                             let subject = req.subject.clone();

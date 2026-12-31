@@ -2334,6 +2334,21 @@ pub struct InvitationProof {
     pub revision: Option<InvitationRevision>,
 }
 
+impl InvitationProof {
+    /// The outbox only needs to distinguish changes from original invitations.
+    pub fn notice(self) -> Option<fluxmail_proto::MeetingNotice> {
+        use fluxmail_proto::MeetingNotice;
+
+        self.revision.map(|change| {
+            if change.cancel {
+                MeetingNotice::Cancel
+            } else {
+                MeetingNotice::Update
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitationRevision {
     pub event: fluxmail_proto::CalendarEventId,
