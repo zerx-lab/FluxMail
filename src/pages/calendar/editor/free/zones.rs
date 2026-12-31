@@ -280,7 +280,21 @@ impl Pair {
                 day = next;
             }
         }
-        result
+        // A continuous shift may cross midnight in the other office. Join
+        // adjacent instants before testing the duration, without bridging a
+        // real gap such as a lunch break or the start of a non-working day.
+        result.sort_unstable();
+        let mut periods: Vec<(i64, i64)> = Vec::new();
+        for (start, end) in result {
+            if let Some(last) = periods.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                periods.push((start, end));
+            }
+        }
+        periods
     }
 }
 
@@ -321,6 +335,36 @@ mod tests {
 
     fn stamp(day: &str) -> i64 {
         day.parse::<Timestamp>().unwrap().as_second()
+    }
+
+    #[test]
+    fn review_probe_midnight_overlap() {
+        let pair = Pair {
+            local: office("Asia/Shanghai", "07:30-08:30"),
+            remote: office("Europe/London", "00:00-02:00,22:00-24:00"),
+        };
+        let spans = pair.overlaps("2030-01-08".parse().unwrap());
+        assert!(spans.iter().any(|&(a, b)| b - a >= 3600), "{spans:?}");
+        assert_eq!(
+            spans,
+            vec![(stamp("2030-01-07T23:30Z"), stamp("2030-01-08T00:30Z"))]
+        );
+        // Monday here starts on a Sunday there.
+        assert_eq!(
+            pair.overlaps("2030-01-07".parse().unwrap()),
+            vec![(stamp("2030-01-07T00:00Z"), stamp("2030-01-07T00:30Z"))]
+        );
+        let paused = Pair {
+            local: pair.local,
+            remote: office("Europe/London", "00:01-02:00,22:00-24:00"),
+        };
+        assert_eq!(
+            paused.overlaps("2030-01-08".parse().unwrap()),
+            vec![
+                (stamp("2030-01-07T23:30Z"), stamp("2030-01-08T00:00Z")),
+                (stamp("2030-01-08T00:01Z"), stamp("2030-01-08T00:30Z")),
+            ]
+        );
     }
 
     #[test]
