@@ -183,7 +183,12 @@ impl Editor {
                         .iter()
                         .flat_map(|sheet| sheet.headers.iter().enumerate())
                         .map(|(index, text)| {
-                            let caption = format!("{}. {}", index + 1, label(text));
+                            let title = label(text);
+                            let caption = if title.trim().is_empty() {
+                                nsh_core::t!("office.sheet.empty_column", number = index + 1)
+                            } else {
+                                format!("{}. {title}", index + 1)
+                            };
                             ui::option_label(Some(index), ui::UiLabel::from(caption))
                         }),
                 )
@@ -196,13 +201,12 @@ impl Editor {
                 move |v| self.columns.update(|columns| *columns.get(field) = v),
             ))
         };
-        let no_rows = move || {
-            self.columns.get().header
-                && self
-                    .sheet
-                    .with(|s| s.as_ref().is_none_or(|v| v.rows.is_empty()))
+        let issue = move || {
+            self.sheet.with(|table| match table {
+                Some(table) => self.columns.get().issue(table),
+                None => Some("office.sheet.required"),
+            })
         };
-        let valid = move || self.columns.get().valid() && !no_rows();
         view()
             .flex_1()
             .min_h(px(0.0))
@@ -223,10 +227,9 @@ impl Editor {
                                 .row(mapping(Field::Owner))
                                 .row(mapping(Field::Deadline)),
                         )
-                        .child(when(
-                            move || !valid(),
-                            || ui::inline_error(tr("office.sheet.required")),
-                        )),
+                        .child(dynamic(move || {
+                            issue().map(|key| ui::inline_error(tr(key)).into_element())
+                        })),
                 ),
             )
             .child(ui::dialog_footer(
@@ -242,7 +245,7 @@ impl Editor {
                     )
                     .child(
                         ui::button(Variant::Primary, tr("office.sheet.review"))
-                            .disabled(move || !valid())
+                            .disabled(move || issue().is_some())
                             .on_press(move || self.page.set(Page::Choose)),
                     ),
             ))

@@ -901,6 +901,8 @@
   "office.sheet.reading": "Reading…",
   "office.sheet.hint": "Match the action and optional owner or deadline. Use YYYY-MM-DD or an ISO timestamp with time zone. Other columns stay private. Imported actions start open, without reminders.",
   "office.sheet.header": "First row contains headings",
+  "office.sheet.empty_column": "Column %{number}",
+  "office.sheet.unnamed": "Data extends past the last heading. Add a heading or turn off “First row contains headings”.",
   "office.sheet.required": "Choose different columns and at least one data row.",
   "office.sheet.back": "Back",
   "office.sheet.ignore": "Skip",

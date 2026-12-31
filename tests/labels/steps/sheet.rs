@@ -43,6 +43,43 @@ fn importing_a_pasted_handoff_keeps_dates_out_of_owner_labels_and_skips_existing
 }
 
 #[test]
+fn a_headerless_handoff_keeps_the_first_owner_and_the_second_deadline() {
+    let dir = tempdir().unwrap();
+    let id = setup(dir.path(), vec![]);
+    let mut app = desktop(dir.path());
+    edit_task(&mut app);
+    app.set_clipboard(Some("Quote\tChen\t\nSign\tLee\t2030-01-07".into()));
+    press(&mut app, OPEN_LIST);
+    press(&mut app, "role:button[Paste from clipboard]");
+    press(&mut app, "role:button[Match columns]");
+    press(&mut app, "label:Action owner, Skip");
+    press(&mut app, "role:menuitemradio[2. Chen]");
+    app.wait_for_gone("role:menuitemradio[2. Chen]", GONE)
+        .unwrap();
+    press(&mut app, "label:Action deadline, Skip");
+    press(&mut app, "role:menuitemradio[Column 3]");
+    press(&mut app, REVIEW);
+    press(&mut app, "label:Row 1 · Quote");
+    press(&mut app, "label:Row 2 · Sign");
+    press(&mut app, ADD_ROWS);
+    press(&mut app, APPLY);
+    assert!(stored(dir.path(), id).steps.is_empty());
+    press(&mut app, SAVE);
+    app.wait_for_gone(SAVE, GONE).unwrap();
+    let mut first = action("Quote", false);
+    first.person = "Chen".into();
+    let mut second = action("Sign", false);
+    second.person = "Lee".into();
+    second.due = Some(
+        "2030-01-07T23:59:59Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_second(),
+    );
+    assert_eq!(stored(dir.path(), id).steps, [first, second]);
+}
+
+#[test]
 fn review_an_attached_csv_without_importing_its_status_or_creating_an_alarm() {
     let dir = tempdir().unwrap();
     let id = setup(dir.path(), vec![]);

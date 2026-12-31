@@ -901,6 +901,8 @@
   "office.sheet.reading": "正在读取…",
   "office.sheet.hint": "匹配行动内容，可选负责人和截止时间。日期请用 YYYY-MM-DD 或含时区的 ISO 时间。其余列不导入。新行动项为未完成，默认不提醒。",
   "office.sheet.header": "首行是列名",
+  "office.sheet.empty_column": "第 %{number} 列",
+  "office.sheet.unnamed": "最后一个表头之后仍有数据。请补充表头，或关闭“首行是列名”。",
   "office.sheet.required": "各字段请选择不同的列，并至少保留一行数据。",
   "office.sheet.back": "上一步",
   "office.sheet.ignore": "跳过",
