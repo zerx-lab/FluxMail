@@ -166,7 +166,7 @@ pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
 pub(crate) use keys::{KeyTone, code_block, entry_row, fact_row, key_row};
 pub(crate) use layout::{is_compact, is_cramped, is_regular_mobile};
-pub(crate) use list::{list, list_row, list_status, organizer_row};
+pub(crate) use list::{list, list_row, list_status, organizer_row, rows_height};
 pub(crate) use looks::theme_picker;
 pub(crate) use mail_row::{
     MessageRowData, RowDrag, compact_message_row, date_band, mail_page, mail_row_selection,

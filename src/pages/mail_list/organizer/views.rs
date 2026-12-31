@@ -89,6 +89,9 @@ enum Mode {
     Rename(Preset),
 }
 
+/// A saved view's row on the desktop: its name and what it filters.
+const ROW_HEIGHT: f32 = 72.0;
+
 #[derive(Clone, Copy)]
 struct Editor {
     state: Center,
@@ -241,7 +244,8 @@ impl Editor {
                     move || row.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default());
                 let disabled = move || self.busy.get() || row.with(Option::is_none);
                 view()
-                    .px_4()
+                    .style_when(|| !ui::is_compact(), |s| s.min_h(px(ROW_HEIGHT)))
+                    .px_5()
                     .py_1()
                     .gap_1()
                     .child(
@@ -315,22 +319,23 @@ impl Editor {
                     .collect::<Vec<_>>()
             })
         })
-        .estimated_item_size(px(72.0))
+        .estimated_item_size(px(ROW_HEIGHT))
         .test_id("task-views")
-        .flex_1()
+        .h(move || ui::rows_height(presets.with(Vec::len), ROW_HEIGHT))
         .min_h(px(0.0))
+        .style_when(ui::is_compact, |s| s.flex_1())
     }
 
     fn body(self) -> impl IntoElement {
         let state = self.state;
         let editing = move || self.mode.with(|mode| *mode != Mode::Browse);
         view()
-            .flex_1()
             .min_h(px(0.0))
+            .style_when(ui::is_compact, |s| s.flex_1())
             .child(
                 when(editing, move || {
                     scroll()
-                        .flex_1()
+                        .style_when(ui::is_compact, |s| s.flex_1())
                         .min_h(px(0.0))
                         .keyboard_taps(KeyboardTaps::Handled)
                         .child(
@@ -371,8 +376,8 @@ impl Editor {
                 })
                 .otherwise(move || {
                     view()
-                        .flex_1()
                         .min_h(px(0.0))
+                        .style_when(ui::is_compact, |s| s.flex_1())
                         .child(when(
                             move || self.presets.with(Vec::is_empty),
                             || ui::dialog_body().child(ui::note(tr("organizer.team.views_empty"))),
@@ -489,6 +494,7 @@ fn picker(state: Center) -> impl IntoElement {
     let scope = if initial.is_none() {
         view()
             .gap_2()
+            .items_start()
             .child(
                 ui::menu(
                     ui::menu_button(ButtonSize::Md, account_label, tr("organizer.team.account")),
@@ -526,7 +532,7 @@ fn picker(state: Center) -> impl IntoElement {
         .style_when(ui::is_compact, |s| s.flex_1())
         .style_when(
             || !ui::is_compact(),
-            |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 520.0))),
+            |s| s.max_h(move || px((window().height.0 - 48.0).clamp(0.0, 520.0))),
         )
         .child(ui::dialog_header_with_disabled_close(
             title,

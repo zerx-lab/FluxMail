@@ -78,6 +78,7 @@ impl Form {
 
     fn fields(self) -> impl IntoElement {
         let store = self.state.store;
+        // A list filtered by action owner is not what the report counts.
         let hint = if self
             .state
             .team
@@ -85,7 +86,7 @@ impl Form {
         {
             "organizer.team.progress_owner_hint"
         } else {
-            "organizer.team.progress_hint"
+            "organizer.team.progress_dates"
         };
         let id = move || self.account.with(|value| value.as_ref().map(|(id, _)| *id));
         let select = move |account| {
@@ -107,40 +108,42 @@ impl Form {
             self.week()
         });
         view()
-            .flex_1()
             .min_h(px(0.0))
+            .style_when(ui::is_compact, |s| s.flex_1())
             .child(
                 scroll()
-                    .flex_1()
                     .min_h(px(0.0))
+                    .style_when(ui::is_compact, |s| s.flex_1())
                     .keyboard_taps(KeyboardTaps::Handled)
                     .child(
                         ui::dialog_body()
                             .gap_3()
                             .child(ui::note(tr(hint)))
                             .child(
-                                ui::menu(
-                                    ui::menu_button(
-                                        ButtonSize::Md,
-                                        move || {
-                                            id().map_or_else(
-                                                || nsh_core::t!("organizer.team.account"),
-                                                |id| store.folder_account_address(id),
+                                view().items_start().child(
+                                    ui::menu(
+                                        ui::menu_button(
+                                            ButtonSize::Md,
+                                            move || {
+                                                id().map_or_else(
+                                                    || nsh_core::t!("organizer.team.account"),
+                                                    |id| store.folder_account_address(id),
+                                                )
+                                            },
+                                            tr("organizer.team.account"),
+                                        ),
+                                        false,
+                                    )
+                                    .children(
+                                        store.accounts().into_iter().map(move |entry| {
+                                            let account = entry.id;
+                                            ui::check_menu_item(
+                                                move || entry.address.to_string(),
+                                                move || id() == Some(account),
+                                                move || select(account),
                                             )
-                                        },
-                                        tr("organizer.team.account"),
+                                        }),
                                     ),
-                                    false,
-                                )
-                                .children(
-                                    store.accounts().into_iter().map(move |entry| {
-                                        let account = entry.id;
-                                        ui::check_menu_item(
-                                            move || entry.address.to_string(),
-                                            move || id() == Some(account),
-                                            move || select(account),
-                                        )
-                                    }),
                                 ),
                             )
                             .child(dynamic(move || {
@@ -172,7 +175,6 @@ impl Form {
                             .child(ui::caption(move || {
                                 week.with(|w| w.as_ref().map(Week::label).unwrap_or_default())
                             }))
-                            .child(ui::note(tr("organizer.team.progress_dates")))
                             .child(dynamic(move || {
                                 self.error
                                     .get()
@@ -260,6 +262,12 @@ fn form(state: Center) -> impl IntoElement {
         .style_when(ui::is_compact, |s| s.flex_1())
         .style_when(
             || !ui::is_compact(),
+            |s| s.max_h(move || px((window().height.0 - 48.0).clamp(0.0, 684.0))),
+        )
+        // The report's preview scrolls in a fixed height; the form is as
+        // tall as its fields.
+        .style_when(
+            move || !ui::is_compact() && form.request.with(Option::is_some),
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 684.0))),
         )
         .child(ui::dialog_title_when_with_disabled_close(

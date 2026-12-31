@@ -138,6 +138,12 @@ pub(crate) fn list_status(
     })
 }
 
+/// What `rows` rows of `row` points take: the height of a list that is as
+/// tall as what it holds, where its container bounds it.
+pub(crate) fn rows_height(rows: usize, row: f32) -> Points {
+    px(f32::from(u16::try_from(rows).unwrap_or(u16::MAX)) * row)
+}
+
 /// Compact three-line summary. Selection and the secondary action are
 /// sibling controls so a keyboard press never also opens the message.
 pub(crate) fn organizer_row(

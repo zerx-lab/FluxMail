@@ -3,6 +3,7 @@
 
 use crate::{
     i18n::tr,
+    pages::settings::folder_label,
     store::{Message, Store},
     ui::{self, ButtonSize, Icon, Variant},
 };
@@ -10,6 +11,7 @@ use fluxmail_proto::{Account, MailboxId, SearchScope};
 use nsh_core::prelude::*;
 
 const PAGE: u32 = 50;
+const ROW_HEIGHT: f32 = 52.0;
 
 pub(super) fn dialog(
     store: Store,
@@ -56,17 +58,19 @@ pub(super) fn dialog(
             }
         });
     };
+    // As tall as its rows, up to the room the dialog has. A phone's sheet
+    // gives the list what is left.
     let list = nsh_core::element::list(
         move || folders.with(Vec::len),
         move |at| {
             let row = computed(move || folders.with(|rows| rows.get(at.index()).cloned()));
-            let label =
-                move || row.with(|f| f.as_ref().map(|f| f.path.join(" / ")).unwrap_or_default());
+            let label = move || row.with(|f| f.as_ref().map(folder_label).unwrap_or_default());
             view()
                 .flex_row()
                 .items_center()
+                .min_h(px(ROW_HEIGHT))
                 .gap_3()
-                .px_4()
+                .px_5()
                 .py_2()
                 .child(
                     view()
@@ -107,10 +111,11 @@ pub(super) fn dialog(
         },
     )
     .keys(move || folders.with(|rows| rows.iter().map(|f| f.id.get()).collect::<Vec<_>>()))
-    .estimated_item_size(px(52.0))
+    .estimated_item_size(px(ROW_HEIGHT))
     .test_id("account-older-folders")
-    .flex_1()
-    .min_h(px(0.0));
+    .h(move || ui::rows_height(folders.with(Vec::len), ROW_HEIGHT))
+    .min_h(px(0.0))
+    .style_when(ui::is_compact, |s| s.flex_1());
     let details = dynamic(move || {
         if source.error().is_some() {
             return ui::retry_state("accounts.history.failed", refresh).into_element();
@@ -149,7 +154,7 @@ pub(super) fn dialog(
         .style_when(ui::is_compact, |s| s.flex_1())
         .style_when(
             || !ui::is_compact(),
-            |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 530.0))),
+            |s| s.max_h(move || px((window().height.0 - 48.0).clamp(0.0, 530.0))),
         )
         .child(ui::dialog_header(tr("accounts.history.title"), close))
         .child(

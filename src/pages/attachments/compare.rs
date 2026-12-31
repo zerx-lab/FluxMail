@@ -264,7 +264,7 @@ fn results(center: Center, report: Rc<Review>) -> impl IntoElement {
         .min_h(px(0.0))
         .child(
             view()
-                .px_4()
+                .px_5()
                 .py_2()
                 .gap_1()
                 .child(ui::note(move || {

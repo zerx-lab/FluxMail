@@ -13,11 +13,11 @@ use std::{fs, net::TcpListener, path::Path, time::Duration};
 
 use fluxmail_crypto::Cryptography;
 use fluxmail_engine::{
-    Crypto, DkimSetup, Envelope, Generate, NewKey, NewOutbox, OutboxPhase, Storage,
+    Crypto, DkimSetup, Envelope, Generate, MailboxRecord, NewKey, NewOutbox, OutboxPhase, Storage,
 };
 use fluxmail_proto::{
-    ComposeId, CryptoScheme, DkimAlgorithm, EmailAddress, KeyOrigin, NewAccount, OpenPgpVersion,
-    OutboxKind,
+    ComposeId, CryptoScheme, DkimAlgorithm, EmailAddress, KeyOrigin, MailboxRole, NewAccount,
+    OpenPgpVersion, OutboxKind,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::platform::{Languages, Locale, Os};
@@ -978,4 +978,42 @@ fn each_account_has_its_own_persisted_sync_interval_in_settings() {
     reopened.press(ACCOUNTS_ROW).unwrap();
     reopened.wait_for("Every 30 seconds").unwrap();
     reopened.wait_for("Every 5 minutes").unwrap();
+}
+
+#[test]
+fn folders_with_older_mail_go_by_the_names_the_sidebar_gives_them() {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let account = storage
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Ada".to_owned(),
+                address: EmailAddress::parse("ada@example.org").unwrap(),
+            })
+            .unwrap()
+            .0
+            .id;
+        let inbox = storage
+            .insert_mailbox(
+                account,
+                &MailboxRecord {
+                    remote: "INBOX".to_owned(),
+                    path: vec!["INBOX".to_owned()],
+                    role: MailboxRole::Inbox,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap()
+            .mailbox
+            .id;
+        storage.set_mailbox_has_older(inbox, true).unwrap();
+    }
+    let mut app = settings_with(dir.path(), &[]);
+    app.press("role:button[Local mail and sync history for ada@example.org]")
+        .unwrap();
+    app.wait_for("id:account-older-folders >> text:Inbox")
+        .unwrap();
+    assert!(!app.screen().shows("INBOX"));
 }
