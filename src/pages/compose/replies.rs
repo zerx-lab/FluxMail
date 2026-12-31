@@ -78,8 +78,19 @@ impl Replies {
             history,
             seen: signal(None),
         };
+        // Saving can finish before the first read. Let that read establish
+        // its baseline before observing the server's replacement ID. Neither
+        // saving nor a switch to an explicit original has to wait.
+        let initial =
+            untracked(|| store.reply_source(compose, quote.with(|draft| draft.as_ref()?.reply_of)))
+                .filter(|id| matches!(id, ReplySource::SavedDraft(_)))
+                .map(|id| signal(Some(id)));
         let source = computed(move || {
-            store.reply_source(compose, quote.with(|draft| draft.as_ref()?.reply_of))
+            let original = quote.with(|draft| draft.as_ref()?.reply_of);
+            initial
+                .and_then(|pending| pending.get())
+                .filter(|_| original.is_none())
+                .or_else(|| store.reply_source(compose, original))
         });
         effect(move || {
             let original = source.get();
@@ -123,7 +134,13 @@ impl Replies {
                 drop(done);
             });
             effect(move || {
-                if opened.get() && revision.get() != 0 {
+                if !opened.get() {
+                    return;
+                }
+                if let Some(initial) = initial {
+                    initial.set(None);
+                }
+                if revision.get() != 0 {
                     let read = replies.read(store, id);
                     spawn(async move {
                         drop(read.await);
@@ -141,6 +158,7 @@ impl Replies {
         store: Store,
         source: ReplySource,
     ) -> impl Future<Output = Result<ReplyActivity, Message>> {
+        let stamp = store.draft_stamp(self.compose, source);
         let ticket = self.history.try_with(|history| {
             history.request = history.request.wrapping_add(1);
             history.request
@@ -155,11 +173,7 @@ impl Replies {
                 if let Some(found) = &latest {
                     history.first.get_or_insert_with(|| Rc::clone(found));
                     history.was_complete |= found.comparable;
-                    saved::Opening::observe(
-                        &mut history.saved,
-                        store.draft_stamp(self.compose, source),
-                        found,
-                    );
+                    saved::Opening::observe(&mut history.saved, stamp, found);
                 }
                 true
             });
@@ -178,8 +192,12 @@ impl Replies {
             if matches!(source, ReplySource::SavedDraft(_))
                 && !found.as_deref().map_or_else(
                     || {
-                        self.history
-                            .with(|history| history.first.as_ref().is_some_and(|r| r.is_reply()))
+                        self.history.with(|history| {
+                            history
+                                .first
+                                .as_ref()
+                                .is_some_and(|r| r.source == source && r.is_reply())
+                        })
                     },
                     ReplyActivity::is_reply,
                 )

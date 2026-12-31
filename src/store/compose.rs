@@ -1087,3 +1087,38 @@ impl Store {
         }
     }
 }
+
+#[test]
+fn only_a_save_in_the_same_editor_can_confirm_a_new_draft_id() {
+    let old = DraftStamp {
+        compose: ComposeId(1),
+        adoption: 1,
+        message: MessageId::new(6),
+        confirmed: false,
+    };
+    let other = DraftStamp {
+        message: MessageId::new(7),
+        ..old
+    };
+    let saved = DraftStamp {
+        confirmed: true,
+        ..other
+    };
+    assert!(old.follows(old));
+    assert!(!other.follows(old));
+    assert!(saved.follows(old));
+    assert!(
+        !DraftStamp {
+            compose: ComposeId(2),
+            ..saved
+        }
+        .follows(old)
+    );
+    assert!(
+        !DraftStamp {
+            adoption: 2,
+            ..saved
+        }
+        .follows(old)
+    );
+}
