@@ -5,6 +5,7 @@ mod actions;
 mod cleanup;
 mod export;
 mod handoff;
+mod invoices;
 mod model;
 mod monthly;
 mod progress;

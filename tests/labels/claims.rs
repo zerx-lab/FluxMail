@@ -587,4 +587,84 @@ fn independent_invoices_are_staged_with_their_own_original_until_save() {
         db(dir.path()).message_record(hotel).unwrap().unwrap(),
         saved
     );
+
+    app.press(HOTEL).unwrap();
+    app.press(CLAIM).unwrap();
+    app.wait_for("All entries · 2").unwrap();
+    let line = "id:finance-month-list >> label:Select HOTEL-2";
+    app.wait_for(line).unwrap();
+    app.press(line).unwrap();
+    app.wait_for("text:/Selected 1 .*USD 129.90/").unwrap();
+    app.press("id:finance-invoice-continue").unwrap();
+    app.wait_for(FROM).unwrap();
+    app.press(DRAFT).unwrap();
+    app.wait_for(SOURCE_MENU).unwrap();
+    assert!(!app.screen().matches(REMOVE).unwrap());
+    app.press(SOURCE_MENU).unwrap();
+    app.wait_for(ORIGINALS).unwrap();
+    app.press(ORIGINALS).unwrap();
+    app.wait_for(CHOOSE).unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:receipt-files >> text:contract.txt")
+            .unwrap()
+    );
+    app.press(CHOOSE).unwrap();
+    app.press(ADD).unwrap();
+    app.wait_for_gone(FILES, GONE).unwrap();
+    app.wait_for(REMOVE).unwrap();
+    save(&mut app);
+    let data = db(dir.path());
+    let id = data.outbox(None).unwrap().first().unwrap().item.id;
+    let raw = data.outbox_raw(id).unwrap().unwrap();
+    let mail = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let body = mail.body_text(0).unwrap();
+    assert!(body.contains("HOTEL-2") && body.contains("129.90"));
+    assert!(!body.contains("TX-12") && !body.contains("Private"));
+    assert_eq!(mail.attachments().count(), 1);
+    assert_eq!(
+        &*mail.attachments().next().unwrap().decoded(),
+        b"Hotel proof"
+    );
+    assert_eq!(data.message_record(hotel).unwrap().unwrap(), saved);
+}
+
+#[test]
+fn unlinked_originals_of_other_invoices_stay_out_of_a_monthly_claim() {
+    let dir = tempdir().unwrap();
+    let hotel = originals(dir.path());
+    let mut data = db(dir.path());
+    let mut record = data.message_record(hotel).unwrap().unwrap();
+    record.expense.as_mut().unwrap().additional.push(Expense {
+        number: "AIR-321".to_owned(),
+        currency: "EUR".to_owned(),
+        hundredths: Some(4600),
+        ..Expense::default()
+    });
+    data.set_message_record(hotel, &record).unwrap();
+    drop(data);
+    let mut app = desktop_at(dir.path(), 1_700_000_000);
+    open(&mut app);
+    let path = dir.path().join("trip.csv");
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.press("role:button[Export CSV…]").unwrap();
+    app.wait_for_gone("text:1 selected on page", GONE).unwrap();
+    let table = std::fs::read_to_string(path).unwrap();
+    assert!(table.contains("AIR-321") && table.contains("TX-12"));
+    assert!(!table.contains("T-42"));
+    app.press("role:button[Review month]").unwrap();
+    app.wait_for("All entries · 3").unwrap();
+    app.press("id:finance-month-list >> label:Select AIR-321")
+        .unwrap();
+    app.press(CLAIM).unwrap();
+    app.wait_for(FROM).unwrap();
+    app.press(DRAFT).unwrap();
+    app.wait_for(SOURCE_MENU).unwrap();
+    app.press(SOURCE_MENU).unwrap();
+    app.wait_for(ORIGINALS).unwrap();
+    app.press(ORIGINALS).unwrap();
+    app.wait_for("text:/Some invoices have no current link/")
+        .unwrap();
+    assert!(!app.screen().matches(CHOOSE).unwrap());
+    assert!(!app.screen().enabled(ADD).unwrap());
 }

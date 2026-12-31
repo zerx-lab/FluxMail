@@ -382,20 +382,43 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
         }
         Section::Expenses => {
             if let Some(e) = &row.record.expense {
-                if row.expense_matches == 1 {
-                    parts.push(nsh_core::t!("organizer.matches.row_one"));
-                } else if row.expense_matches > 1 {
+                if !e.additional.is_empty() {
                     parts.push(nsh_core::t!(
-                        "organizer.matches.row",
-                        count = row.expense_matches
+                        "finance.invoice.count",
+                        count = e.additional.len() + 1
                     ));
                 }
-                parts.push(nsh_core::t!(records::expense_label(e.status)));
-                if let Some(amount) = e.hundredths {
-                    parts.push(format!("{} {}", e.currency, records::amount_text(amount)));
+                let matches = row
+                    .additional_matches
+                    .iter()
+                    .copied()
+                    .fold(row.expense_matches, u32::max);
+                if matches == 1 {
+                    parts.push(nsh_core::t!("organizer.matches.row_one"));
+                } else if matches > 1 {
+                    parts.push(nsh_core::t!("organizer.matches.row", count = matches));
                 }
-                parts.push(e.number.clone());
-                parts.push(e.note.clone());
+                if e.additional.is_empty() {
+                    parts.push(nsh_core::t!(records::expense_label(e.status)));
+                    if let Some(amount) = e.hundredths {
+                        parts.push(format!("{} {}", e.currency, records::amount_text(amount)));
+                    }
+                    parts.push(e.number.clone());
+                    parts.push(e.note.clone());
+                } else {
+                    for invoice in e.lines() {
+                        parts.push(format!(
+                            "{} · {} · {} {}",
+                            invoice.number,
+                            nsh_core::t!(records::expense_label(invoice.status)),
+                            invoice.currency,
+                            invoice
+                                .hundredths
+                                .map(records::amount_text)
+                                .unwrap_or_default()
+                        ));
+                    }
+                }
             } else {
                 parts.push(nsh_core::t!("organizer.review"));
             }

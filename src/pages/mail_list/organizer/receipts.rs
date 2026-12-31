@@ -246,7 +246,9 @@ impl Review {
 
 pub(super) fn summary(state: Center) -> impl IntoElement {
     let lines = computed(move || {
-        let review = Review::of(&state.selected());
+        let selected = state.selected();
+        let invoices = super::invoices::rows(&selected, &state.query().view);
+        let review = Review::of(&invoices);
         if ui::is_compact() && review.warning().is_some() {
             (review.amounts(), review.numbers())
         } else {
@@ -285,6 +287,12 @@ pub(super) fn status_menu(
                 }
                 let rows = untracked(|| state.selected());
                 if rows.is_empty() {
+                    return;
+                }
+                if super::invoices::multiple(&rows) {
+                    state
+                        .issue
+                        .set(Some(Message::Label("finance.invoice.single_status")));
                     return;
                 }
                 state.start();

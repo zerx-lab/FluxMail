@@ -46,6 +46,10 @@ pub(super) fn button(
         let rows = untracked(|| state.selected());
         let (kind, checked) = match state.section.get_untracked() {
             Section::Tasks => (Kind::Task, team::account(&rows)),
+            Section::Expenses if super::invoices::multiple(&rows) => {
+                super::monthly::checked(state, rows);
+                return;
+            }
             Section::Expenses => (Kind::Expense, expense::validate(&rows)),
             _ => return,
         };
@@ -566,6 +570,7 @@ fn form(
             && attach.get_untracked()
             && matches!(action, Action::Draft(_));
         let reviewed = action_list.map(|items| items.get_untracked());
+        let counts = report(state).map(|r| r.counts()).unwrap_or_default();
         if let Some(report) = report(state) {
             state.start_for(report.targets());
         } else {
@@ -611,7 +616,7 @@ fn form(
                                 subject,
                                 text,
                                 files,
-                                expense::sources(&rows, include.notes),
+                                expense::sources(&rows, include.notes, &counts),
                             );
                         } else {
                             state

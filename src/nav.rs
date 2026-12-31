@@ -73,6 +73,7 @@ pub(crate) struct ReceiptSource {
     pub(crate) message: MessageId,
     pub(crate) date: i64,
     pub(crate) receipt: fluxmail_proto::Expense,
+    pub(crate) invoice_count: usize,
     pub(crate) notes_included: bool,
 }
 

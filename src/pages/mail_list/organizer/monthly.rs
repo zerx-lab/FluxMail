@@ -25,9 +25,15 @@ const CHANGED: Message = Message::Label("organizer.matches.changed");
 const PARTIAL: Message = Message::Label("finance.month.incomplete");
 
 #[derive(Clone, PartialEq)]
+enum Source {
+    Month(Month),
+    Checked(OrganizerQuery, Rc<Vec<OrganizerItem>>),
+}
+
+#[derive(Clone, PartialEq)]
 pub(super) struct Request {
     account: AccountId,
-    month: Month,
+    source: Source,
     targets: Targets,
     epoch: u64,
 }
@@ -38,11 +44,29 @@ impl Request {
     }
 
     async fn read(&self, store: Store) -> Result<Vec<OrganizerItem>, Message> {
+        if !self.available(store) {
+            return Err(CHANGED);
+        }
+        let month = match &self.source {
+            Source::Month(month) => month,
+            Source::Checked(query, expected) => {
+                let page = store.organizer_page(query.clone()).await?;
+                if !self.available(store)
+                    || !expected.iter().all(|row| {
+                        row.message.account == self.account
+                            && page.items.iter().any(|new| model::same_claim(row, new))
+                    })
+                {
+                    return Err(CHANGED);
+                }
+                return Ok(expected.as_ref().clone());
+            }
+        };
         let mut query = OrganizerQuery {
             account: Some(self.account),
             view: OrganizerView::Expenses(ExpenseFilter::All),
             text: String::new(),
-            dated: Some(self.month.range),
+            dated: Some(month.range),
             limit: 250,
             after: None,
         };
@@ -68,8 +92,8 @@ impl Request {
                 let date = row.message.date;
                 if row.message.account != self.account
                     || !seen.insert(row.message.id)
-                    || date < self.month.range.0
-                    || date >= self.month.range.1
+                    || date < month.range.0
+                    || date >= month.range.1
                     || rows.len() >= count
                 {
                     return Err(CHANGED);
@@ -86,12 +110,31 @@ impl Request {
     }
 
     async fn load(self, store: Store) -> Result<Rc<Report>, Message> {
-        let records = self.read(store).await?;
+        let raw = self.read(store).await?;
+        let view = match &self.source {
+            Source::Month(_) => OrganizerView::Expenses(ExpenseFilter::All),
+            Source::Checked(query, _) => query.view.clone(),
+        };
+        if raw
+            .iter()
+            .map(|r| {
+                r.record
+                    .expense
+                    .as_ref()
+                    .map_or(1, |e| e.additional.len() + 1)
+            })
+            .sum::<usize>()
+            > LIMIT
+        {
+            return Err(PARTIAL);
+        }
+        let records = super::invoices::rows(&raw, &view).into_owned();
         let report = Rc::new(Report {
             request: self,
+            raw,
             records,
         });
-        if report.records.len() > 250 {
+        if report.raw.len() > 250 {
             report.check(store).await?;
         }
         Ok(report)
@@ -101,6 +144,7 @@ impl Request {
 #[derive(PartialEq)]
 pub(super) struct Report {
     request: Request,
+    raw: Vec<OrganizerItem>,
     records: Vec<OrganizerItem>,
 }
 
@@ -109,15 +153,27 @@ impl Report {
         self.request.available(store)
     }
 
+    pub(super) fn counts(&self) -> std::collections::HashMap<fluxmail_proto::MessageId, usize> {
+        self.raw
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.message.id,
+                    row.record.expense.as_ref()?.additional.len() + 1,
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn targets(&self) -> Targets {
         self.request.targets.clone()
     }
 
     pub(super) async fn check(&self, store: Store) -> Result<(), Message> {
         let fresh = self.request.read(store).await?;
-        if self.records.len() != fresh.len()
+        if self.raw.len() != fresh.len()
             || !self
-                .records
+                .raw
                 .iter()
                 .zip(&fresh)
                 .all(|(a, b)| model::same_claim(a, b))
@@ -153,11 +209,25 @@ pub(super) fn button(state: Center, current: Option<Month>) -> impl IntoElement 
             state.issue.set(None);
             state.monthly.set(Some(Request {
                 account,
-                month,
+                source: Source::Month(month),
                 targets: Targets::capture(state.store, [account]),
                 epoch: state.store.sender_epoch(account),
             }));
         })
+}
+
+pub(super) fn checked(state: Center, rows: Vec<OrganizerItem>) {
+    let Ok(account) = super::team::account(&rows) else {
+        state.issue.set(Some(Message::Label("office.claim.mixed")));
+        return;
+    };
+    state.issue.set(None);
+    state.monthly.set(Some(Request {
+        account,
+        source: Source::Checked(untracked(|| state.query()), Rc::new(rows)),
+        targets: state.guard.selected.get_untracked(),
+        epoch: state.store.sender_epoch(account),
+    }));
 }
 
 pub(super) fn dialog(state: Center) -> impl IntoElement {
@@ -196,7 +266,14 @@ fn panel(state: Center, request: Request) -> impl IntoElement {
     let close = move || state.monthly.set(None);
     let store = state.store;
     let account = request.account;
-    let period = request.month;
+    let (period, title, hint) = match request.source {
+        Source::Month(month) => (month.label(), "finance.month.open", "finance.month.scope"),
+        Source::Checked(_, ref rows) => (
+            nsh_core::t!("finance.invoice.mails", count = rows.len()),
+            "finance.invoice.review",
+            "finance.invoice.scope",
+        ),
+    };
     let load = resource(|| Some(()), move |(), _| request.clone().load(store));
     let content = view()
         .min_h(px(0.0))
@@ -205,20 +282,16 @@ fn panel(state: Center, request: Request) -> impl IntoElement {
             || !ui::is_compact(),
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 720.0))),
         )
-        .child(ui::dialog_header(tr("finance.month.open"), close))
+        .child(ui::dialog_header(tr(title), close))
         .child(
             view()
                 .px_4()
                 .py_1()
                 .gap_1()
                 .child(ui::caption(move || {
-                    format!(
-                        "{} · {}",
-                        period.label(),
-                        store.folder_account_address(account)
-                    )
+                    format!("{} · {}", period, store.folder_account_address(account))
                 }))
-                .child(ui::note(tr("finance.month.scope"))),
+                .child(ui::note(tr(hint))),
         )
         .child(dynamic(move || {
             if let Some(error) = load.error() {
@@ -232,7 +305,7 @@ fn panel(state: Center, request: Request) -> impl IntoElement {
             ui::loading_state("mail.loading").into_element()
         }));
     ui::modal(
-        tr("finance.month.open"),
+        tr(title),
         px(680.0),
         ui::ModalPlacement::Adaptive,
         close,
@@ -494,6 +567,7 @@ fn review(state: Center, report: Rc<Report>) -> impl IntoElement {
                 )
                 .child(
                     ui::button(Variant::Primary, tr("office.claim.button"))
+                        .test_id("finance-invoice-continue")
                         .disabled(move || selected.with(HashSet::is_empty))
                         .on_press(continue_review),
                 ),
