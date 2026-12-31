@@ -6,6 +6,7 @@ pub(super) mod calendar;
 mod claims;
 pub(super) mod reading;
 mod sender;
+mod views;
 
 use std::sync::atomic::AtomicBool;
 
@@ -51,6 +52,7 @@ pub(super) fn fixture(store: Store) {
     calendar::fixture(store);
     reading::fixture(store);
     claims::fixture(store);
+    views::fixture(store);
     on_host_event("check-sender", move |_| {
         store.run_operation(async move {
             check_sender(store).await;

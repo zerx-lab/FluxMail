@@ -87,6 +87,9 @@ impl Store {
     }
 
     pub(crate) fn attachment_filters(self, scope: &Scope) -> Vec<Preset> {
+        if !self.accounts.with(|accounts| scope.present(accounts)) {
+            return Vec::new();
+        }
         self.attachment_filters.with(|book| {
             book.0
                 .iter()
@@ -122,7 +125,10 @@ impl Store {
         let mut next = self.attachment_filters.get_untracked();
         let before = next.0.len();
         self.accounts.with_untracked(|accounts| {
-            next.0.retain(|(scope, _)| scope.present(accounts));
+            next.0.retain(|(scope, _)| match scope {
+                Scope::All => !accounts.is_empty(),
+                Scope::Account(key) => key.owner_present(accounts),
+            });
         });
         if next.0.len() != before {
             if let Err(key) = next.save() {

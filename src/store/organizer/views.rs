@@ -167,8 +167,10 @@ impl Store {
         let mut book = self.task_views.get_untracked();
         let before = book.0.len();
         self.accounts.with_untracked(|accounts| {
+            // Switching delegates only hides a view. Removing the account
+            // forgets every view that belongs to it, even a hidden one.
             book.0
-                .retain(|(scope, preset)| scope.present(accounts) && preset.valid());
+                .retain(|(scope, preset)| scope.owner_present(accounts) && preset.valid());
         });
         if book.0.len() != before {
             if let Err(key) = book.save() {
