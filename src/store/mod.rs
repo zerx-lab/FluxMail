@@ -16,6 +16,7 @@ mod archive;
 pub(crate) mod attachment_filters;
 mod attachment_leases;
 pub(crate) mod attachment_retention;
+pub(crate) mod claims;
 pub(crate) use attachment_leases::{RetentionLease, StagedFile};
 mod attachments;
 #[cfg(test)]
@@ -298,6 +299,8 @@ pub(crate) struct Store {
     contact_prefs: Signal<contacts::ContactPreferences>,
     attachment_filters: Signal<attachment_filters::Book>,
     task_views: Signal<task_views::Book>,
+    claims: Signal<Option<claims::Book>>,
+    claim_monitor: Stored<claims::Monitor>,
     organization_domains: Signal<organization::Book>,
     /// Whether the last save of `contact_prefs` failed.
     contact_prefs_unsaved: Stored<bool>,
@@ -401,6 +404,8 @@ impl Store {
             contact_prefs: signal(contacts::ContactPreferences::load()),
             attachment_filters: signal(attachment_filters::Book::load()),
             task_views: signal(task_views::Book::load()),
+            claims: signal(claims::Book::load()),
+            claim_monitor: stored(claims::Monitor::default()),
             organization_domains: signal(organization::Book::load()),
             contact_prefs_unsaved: stored(false),
             sender_logos: signal(HashMap::new()),
@@ -804,6 +809,7 @@ impl Store {
     }
 
     fn apply(self, event: Event) {
+        self.observe_claims(&event);
         // An earlier listener can replace the open reader, disposing its
         // signals and unsubscribing it before its turn in this same event.
         let callbacks = self.event_listeners.with(|listeners| {
@@ -1132,6 +1138,7 @@ impl Store {
     }
 
     fn update_outbox(self, items: Vec<OutboxItem>) {
+        self.observe_claim_queue(&items);
         compose::pass_compose_ids(&items);
         self.known_outbox.with(|known| {
             for item in &items {

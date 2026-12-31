@@ -65,7 +65,7 @@ pub(crate) enum ReviewSource {
     FollowUp(MessageId),
     /// Exclude the original occurrence from conflict warnings.
     Meeting(fluxmail_proto::CalendarEventId, i64),
-    Receipts(Rc<[ReceiptSource]>),
+    Receipts(Rc<[ReceiptSource]>, Option<crate::store::claims::Tracking>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -1524,6 +1524,7 @@ impl Nav {
         text: String,
         files: Vec<NewAttachment>,
         sources: Rc<[ReceiptSource]>,
+        batch: Option<crate::store::claims::Tracking>,
     ) {
         let draft = Draft {
             subject,
@@ -1535,7 +1536,7 @@ impl Nav {
             None,
             text,
             sender.mailbox,
-            ReviewSource::Receipts(sources),
+            ReviewSource::Receipts(sources, batch),
         );
     }
 

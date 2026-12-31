@@ -524,6 +524,7 @@ fn form(
             .as_ref()
             .is_some_and(|r| !r.note.trim().is_empty()),
     });
+    let save_batch = signal(false);
     let has_actions = !expense && steps::present(&rows);
     let options = signal(Include::default());
     let attach = signal(false);
@@ -569,6 +570,8 @@ fn form(
         let csv = (expense || action_list.is_some())
             && attach.get_untracked()
             && matches!(action, Action::Draft(_));
+        let save_history =
+            expense && save_batch.get_untracked() && matches!(action, Action::Draft(_));
         let reviewed = action_list.map(|items| items.get_untracked());
         let counts = report(state).map(|r| r.counts()).unwrap_or_default();
         if let Some(report) = report(state) {
@@ -609,6 +612,31 @@ fn form(
                         } else {
                             Vec::new()
                         };
+                        let track = if save_history {
+                            let lines = expense::sources(&rows, false, &counts)
+                                .iter()
+                                .map(|r| crate::store::claims::Line {
+                                    message: r.message,
+                                    date: r.date,
+                                    receipt: r.receipt.clone(),
+                                    invoice_count: r.invoice_count,
+                                    returned: false,
+                                    payments: Vec::new(),
+                                })
+                                .collect();
+                            match ui::now_seconds()
+                                .ok_or(Message::MailOperation)
+                                .and_then(|now| store.create_claim(sender.account, now, lines))
+                            {
+                                Ok(track) => Some(track),
+                                Err(problem) => {
+                                    state.issue.set(Some(problem));
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         state.open.set(None);
                         if expense {
                             state.nav.open_claim_draft(
@@ -617,6 +645,7 @@ fn form(
                                 text,
                                 files,
                                 expense::sources(&rows, include.notes, &counts),
+                                track,
                             );
                         } else {
                             state
@@ -677,6 +706,17 @@ fn form(
                         }
                         if has_actions && owner.is_none() {
                             card = card.row(action_switch(options, disabled));
+                        }
+                        if expense {
+                            card = card.row(
+                                ui::switch_row(
+                                    "finance.history.save",
+                                    Some("finance.history.hint"),
+                                    move || save_batch.get(),
+                                    move |on| save_batch.set(on),
+                                )
+                                .disabled(move || disabled() || from.get().is_none()),
+                            );
                         }
                         if expense || owner.is_some() {
                             let (label, hint) = if expense {

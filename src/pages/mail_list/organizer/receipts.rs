@@ -116,6 +116,7 @@ pub(super) fn period(state: Center) -> impl IntoElement {
         .child(view().min_w(px(128.0)).child(menu))
         .child(step(1, Icon::ChevronRight, "organizer.later_month"))
         .child(super::monthly::button(state, current))
+        .child(super::history::button(state))
 }
 
 #[derive(Default)]

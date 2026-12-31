@@ -2,6 +2,8 @@
 //! files and private notes must never ride along by accident.
 
 use super::*;
+#[path = "claims/history.rs"]
+mod history;
 use fluxmail_proto::{
     Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, OutboxKind, TaskStatus,
 };

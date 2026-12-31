@@ -1736,7 +1736,7 @@ fn compose_editor_body(
     let templates_open = signal(false);
     let receipts = match &*session.request.borrow() {
         ComposeRequest::Edit(edited) => match &edited.source {
-            crate::nav::ReviewSource::Receipts(rows) => Some((
+            crate::nav::ReviewSource::Receipts(rows, _) => Some((
                 edited.draft.account,
                 edited.mailbox,
                 stored(Rc::clone(rows)),
@@ -1997,9 +1997,20 @@ fn compose_editor_body(
                 return;
             }
             let protected = draft.protection.is_some();
+            if submission != Submission::SaveDraft
+                && let ComposeRequest::Edit(edited) = &*session.request.borrow()
+                && let crate::nav::ReviewSource::Receipts(_, Some(track)) = &edited.source
+                && edited.draft.account == sender.account
+                && edited.mailbox == sender.mailbox
+            {
+                store.start_claim_delivery(track.clone(), &draft, &sender);
+            }
             let result = store
                 .queue_composition(draft, submission, &sender, policy.as_ref())
                 .await;
+            if result.is_err() && submission != Submission::SaveDraft {
+                store.abort_claim_delivery(compose);
+            }
             drop(leases);
             batch(|| {
                 end_submission();

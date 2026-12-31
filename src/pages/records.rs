@@ -349,7 +349,7 @@ pub(super) fn amount_text(hundredths: u64) -> String {
     format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }
 
-fn amount(text: &str) -> Result<Option<u64>, Message> {
+pub(super) fn amount(text: &str) -> Result<Option<u64>, Message> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
