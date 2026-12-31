@@ -53,11 +53,16 @@ impl View {
 pub(crate) struct Choice {
     pub view: View,
     pub previous: Option<View>,
+    pub problem: Option<&'static str>,
 }
 
 impl Choice {
     pub(crate) fn unchanged(&self) -> bool {
         self.previous.as_ref() == Some(&self.view)
+    }
+
+    pub(crate) fn selectable(&self) -> bool {
+        self.problem.is_none() && !self.unchanged()
     }
 }
 
@@ -81,7 +86,7 @@ impl Archive {
         }
     }
 
-    fn valid(&self) -> bool {
+    fn valid_header(&self) -> bool {
         if self.fluxmail_views != 1
             || self.tasks.len() > tasks::LIMIT
             || self.attachments.len() > files::LIMIT
@@ -97,25 +102,46 @@ impl Archive {
             }) if id.is_empty() || !line(id) => return false,
             _ => {}
         }
-        let mut task_names = HashSet::new();
-        let mut file_names = HashSet::new();
-        self.tasks.iter().all(|preset| {
-            preset.valid()
-                && line(&preset.filters.text)
-                && task_names.insert(preset.name.to_lowercase())
-        }) && self.attachments.iter().all(|preset| {
-            let name = &preset.name;
-            let query = &preset.filters.query;
-            !name.is_empty()
-                && name.trim() == name
-                && name.chars().count() <= 60
-                && line(name)
-                && file_names.insert(name)
-                && line(query)
-                && Terms::parse(query)
-                    .and_then(|terms| terms.resolve(TimeZone::UTC, None))
-                    .is_ok()
-        })
+        true
+    }
+
+    // Local books can contain filters from older versions. Keep every row
+    // in the snapshot for change detection, but only move compatible views.
+    // The limits above bound both name checks to 20 entries per kind.
+    fn task_problem(&self, preset: &tasks::Preset) -> Option<&'static str> {
+        if !preset.valid() || !preset.searchable() || !line(&preset.filters.text) {
+            return Some("data.views.unsupported_filter");
+        }
+        (self.tasks.iter().filter(|p| p.named(&preset.name)).count() > 1)
+            .then_some("data.views.repeated_name")
+    }
+
+    fn file_problem(&self, preset: &files::Preset) -> Option<&'static str> {
+        let name = &preset.name;
+        if name.is_empty() || name.trim() != name || name.chars().count() > 60 || !line(name) {
+            return Some("data.views.unsupported_name");
+        }
+        let query = &preset.filters.query;
+        if !line(query)
+            || Terms::parse(query)
+                .and_then(|terms| terms.resolve(TimeZone::UTC, None))
+                .is_err()
+        {
+            return Some("data.views.unsupported_filter");
+        }
+        (self.attachments.iter().filter(|p| p.name == *name).count() > 1)
+            .then_some("data.views.repeated_name")
+    }
+
+    // Portable files still pass or fail as a whole. Never silently drop
+    // part of a filter received from another device.
+    fn valid(&self) -> bool {
+        self.valid_header()
+            && self.tasks.iter().all(|p| self.task_problem(p).is_none())
+            && self
+                .attachments
+                .iter()
+                .all(|p| self.file_problem(p).is_none())
     }
 
     fn read(data: &[u8]) -> Result<Self, Message> {
@@ -123,6 +149,9 @@ impl Archive {
             return Err(INVALID);
         }
         let parsed: Self = serde_json::from_slice(data).map_err(|_| INVALID)?;
+        if parsed.tasks.iter().any(|preset| !preset.searchable()) {
+            return Err(Message::Label("data.views.invalid_search"));
+        }
         // Device-only types tolerate extra fields from future versions.
         // Refuse a portable filter if we would silently drop a condition.
         if !parsed.valid()
@@ -139,6 +168,7 @@ impl Archive {
             .iter()
             .map(|preset| Choice {
                 view: View::Task(preset.clone()),
+                problem: self.task_problem(preset),
                 previous: previous
                     .and_then(|p| p.tasks.iter().find(|saved| saved.named(&preset.name)))
                     .cloned()
@@ -147,6 +177,7 @@ impl Archive {
             .chain(self.attachments.iter().map(|preset| {
                 Choice {
                     view: View::Attachment(preset.clone()),
+                    problem: self.file_problem(preset),
                     previous: previous
                         .and_then(|p| p.attachments.iter().find(|saved| saved.name == preset.name))
                         .cloned()
@@ -316,10 +347,13 @@ impl Review {
             return Err(CHANGED);
         }
         let local = scope.snapshot(store, target);
-        let choices = local.choices(None);
-        if choices.is_empty() {
+        if local.tasks.is_empty() && local.attachments.is_empty() {
             return Err(Message::Label("data.views.none"));
         }
+        if !local.valid_header() {
+            return Err(INVALID);
+        }
+        let choices = local.choices(None);
         Ok(Self {
             scope,
             local,
@@ -358,7 +392,7 @@ impl Review {
             return Err(CHANGED);
         }
         let incoming = Archive::previous_default(store, &previous, target.clone());
-        if !incoming.valid() {
+        if !incoming.valid_header() {
             return Err(INVALID);
         }
         let local = scope.snapshot(store, target);
@@ -384,9 +418,8 @@ impl Review {
         self.scope.present(store)
             && self.scope.snapshot(store, self.local.target.clone()) == self.local
             && self.previous_default.as_ref().is_none_or(|key| {
-                Archive::previous_default(store, key, self.local.target.clone())
-                    .choices(Some(&self.local))
-                    == self.choices
+                let previous = Archive::previous_default(store, key, self.local.target.clone());
+                previous.valid_header() && previous.choices(Some(&self.local)) == self.choices
             })
     }
 
@@ -415,7 +448,7 @@ impl Review {
             .choices
             .iter()
             .enumerate()
-            .filter(|(i, row)| selected.contains(i) && !row.unchanged())
+            .filter(|(i, row)| selected.contains(i) && row.selectable())
             .map(|(_, row)| row)
             .collect();
         if rows.is_empty() || rows.len() != selected.len() {
@@ -533,4 +566,21 @@ impl Review {
         });
         Ok(())
     }
+}
+
+#[test]
+fn review_probe_unexecutable_task_filter() {
+    let accepts = |text: String| {
+        let value = serde_json::json!({
+            "fluxmail_views":1, "target":{"mailbox":{"address":"ada@example.org","delegate":null}},
+            "tasks":[{"name":"Ship","filters":{"period":"open_steps","project":"Private","person":"Robin","owner":"Ada","text":text}}],
+            "attachments":[]
+        });
+        Archive::read(value.to_string().as_bytes()).is_ok()
+    };
+    for character in ["x", "合"] {
+        assert!(accepts(format!(" {} ", character.repeat(512))));
+        assert!(!accepts(character.repeat(513)));
+    }
+    assert!(!accepts("a\0b".into()));
 }

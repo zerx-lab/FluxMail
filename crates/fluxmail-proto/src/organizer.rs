@@ -718,6 +718,13 @@ pub struct OrganizerQuery {
 }
 
 impl OrganizerQuery {
+    /// Apply the same limit to a live search, a saved view and a device
+    /// transfer. Surrounding whitespace is not part of the search.
+    pub fn valid_text(value: &str) -> bool {
+        let term = value.trim();
+        term.chars().count() <= 512 && !term.contains('\0')
+    }
+
     /// A missing owner or account must never widen a step lookup to all
     /// open steps. Direct storage queries apply the same restriction.
     pub fn step_owner_is_scoped(&self) -> bool {

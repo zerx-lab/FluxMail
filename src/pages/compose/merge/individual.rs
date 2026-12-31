@@ -36,11 +36,16 @@ struct Claim {
 /// Only within this spreadsheet. Retain the identity of a picked file if
 /// the writer goes back, changes template or deselects a column.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub(super) struct PrivateCopies(HashMap<usize, HashMap<[u8; 32], usize>>);
+pub(super) struct PrivateCopies {
+    by_size: HashMap<usize, HashMap<[u8; 32], usize>>,
+    // The picker must explicitly return an unreadable selection again.
+    // Never reopen a remembered path, including after switching templates.
+    unchecked: HashMap<PathBuf, usize>,
+}
 
 impl PrivateCopies {
     fn remember(&mut self, line: usize, data: &[u8]) {
-        self.0
+        self.by_size
             .entry(data.len())
             .or_default()
             .entry(Sha256::digest(data).into())
@@ -52,10 +57,17 @@ impl PrivateCopies {
             let fluxmail_proto::AttachmentContent::Bytes(data) = &file.content else {
                 return None;
             };
-            let candidates = self.0.get(&data.0.len())?;
+            let candidates = self.by_size.get(&data.0.len())?;
             let digest: [u8; 32] = Sha256::digest(&data.0).into();
             candidates.get(&digest).copied()
         })
+    }
+
+    pub fn unchecked(&self, shared: &[NewAttachment]) -> Option<usize> {
+        if shared.is_empty() {
+            return None;
+        }
+        self.unchecked.values().copied().min()
     }
 }
 
@@ -138,6 +150,25 @@ fn attach<'a>(
         }
     }
     let mut remaining = MergeFile::MAX_BATCH_BYTES;
+    // A failed read must not conceal a later match. Carry failures across
+    // partial retries, even for a held row or a template with no shared files.
+    // On mobile a new selection has a new temporary parent directory.
+    let mut failed = HashMap::new();
+    let mut inspect = |line: usize, path: &Path| {
+        let key = if mobile {
+            path.file_name().map(Path::new).unwrap_or(path)
+        } else {
+            path
+        };
+        let Some(data) = snapshot(path, remaining) else {
+            failed.insert(key.to_path_buf(), line);
+            return None;
+        };
+        remaining -= data.len();
+        private.unchecked.remove(key);
+        private.remember(line, &data);
+        Some(data)
+    };
     for ((line, name), mut row) in std::mem::take(&mut review.targets)
         .into_iter()
         .zip(std::mem::take(&mut plan.rows))
@@ -167,15 +198,10 @@ fn attach<'a>(
             continue;
         };
         choices.remove(&key);
-        let Some(data) = snapshot(file, remaining) else {
-            if !shared.is_empty() {
-                return Err(PairingError::Unchecked(line));
-            }
+        let Some(data) = inspect(line, file) else {
             review.unreadable.push(line);
             continue;
         };
-        private.remember(line, &data);
-        remaining -= data.len();
         if !mobile {
             review.desktop.insert(name.clone(), file.to_path_buf());
         }
@@ -194,16 +220,15 @@ fn attach<'a>(
             continue;
         };
         for path in paths {
-            if let Some(data) = snapshot(path, remaining) {
-                private.remember(claim.first, &data);
-                remaining -= data.len();
-            } else if !shared.is_empty() {
-                return Err(PairingError::Unchecked(claim.first));
-            }
+            drop(inspect(claim.first, path));
         }
     }
+    private.unchecked.extend(failed);
     if let Some(line) = private.shared_conflict(shared) {
         return Err(PairingError::Shared(line));
+    }
+    if let Some(line) = private.unchecked(shared) {
+        return Err(PairingError::Unchecked(line));
     }
     // These duplicates were held back in full, never merely warned about.
     plan.repeated.clear();
@@ -211,6 +236,12 @@ fn attach<'a>(
 }
 
 impl Merge {
+    pub(super) fn unchecked_attachment_warning(self, line: usize) {
+        self.issue.set(Some(
+            nsh_core::t!("compose.merge.individual.unchecked", line = line).into(),
+        ));
+    }
+
     pub(super) fn shared_attachment_warning(self, line: usize) {
         self.issue.set(Some(
             nsh_core::t!("compose.merge.individual.shared", line = line).into(),
@@ -257,11 +288,7 @@ impl Merge {
             })
             .await;
             self.busy.set(false);
-            if self.step.get_untracked() != Step::Columns
-                || self.mapping.get_untracked() != mapping
-                || self.table.get_untracked() != table
-                || self.stored_template().as_ref() != Some(template.as_ref())
-            {
+            if self.table.get_untracked() != table {
                 self.issue
                     .set(Some(nsh_core::t!("office.review.merge_changed").into()));
                 return;
@@ -271,13 +298,22 @@ impl Merge {
                     .set(Some(nsh_core::t!("compose.merge.individual.failed").into()));
                 return;
             };
+            // Retain evidence for this spreadsheet even when a template
+            // update arrived while the picker was open.
+            let unchanged = self.mapping.get_untracked() == mapping;
             self.mapping
                 .update(|mapping| mapping.private_copies = private);
+            if self.step.get_untracked() != Step::Columns
+                || !unchanged
+                || self.stored_template().as_ref() != Some(template.as_ref())
+            {
+                self.issue
+                    .set(Some(nsh_core::t!("office.review.merge_changed").into()));
+                return;
+            }
             match result {
                 Err(PairingError::Shared(line)) => self.shared_attachment_warning(line),
-                Err(PairingError::Unchecked(line)) => self.issue.set(Some(
-                    nsh_core::t!("compose.merge.individual.unchecked", line = line).into(),
-                )),
+                Err(PairingError::Unchecked(line)) => self.unchecked_attachment_warning(line),
                 Ok(plan) if !plan.rows.is_empty() => self.preview_plan(plan),
                 Ok(plan) => self.issue.set(Some(
                     nsh_core::t!(
@@ -387,6 +423,62 @@ mod tests {
         assert_eq!(
             plan.files.shared_conflict(&[common("safe.txt", "public")]),
             None
+        );
+    }
+
+    #[test]
+    fn held_files_are_checked_on_failure_and_retry_uses_only_new_picker_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = csv::parse(
+            "Email,Attachment filename\na@example.org,a.pdf\nbad-address,b.pdf\nbad-address,c.pdf",
+        )
+        .unwrap();
+        let mapping = Mapping::guess(&table, BTreeSet::new());
+        let plan = Plan::new(&table, &mapping);
+        let a = dir.path().join("a.pdf");
+        let b = dir.path().join("b.pdf");
+        let c = dir.path().join("c.pdf");
+        std::fs::write(&a, "Alice").unwrap();
+        std::fs::write(&b, b"").unwrap();
+        std::fs::write(&c, "Carol").unwrap();
+        let mut private = PrivateCopies::default();
+        // Even a skipped, unreadable file cannot mask a renamed copy of a
+        // different skipped file. Both checks survive a change of template.
+        let picked = [a.as_path(), b.as_path(), c.as_path()];
+        let public = [common("policy.pdf", "Policy")];
+        assert_eq!(
+            attach(
+                plan.clone(),
+                picked,
+                &[common("renamed.pdf", "Carol")],
+                true,
+                &mut private
+            ),
+            Err(PairingError::Shared(4))
+        );
+        assert_eq!(private.unchecked(&public), Some(3));
+        assert!(attach(plan.clone(), [a.as_path()], &[], true, &mut private).is_ok());
+        assert_eq!(
+            attach(plan.clone(), [a.as_path()], &public, true, &mut private),
+            Err(PairingError::Unchecked(3))
+        );
+        // The mobile picker assigns a different temporary directory.
+        let copies = tempfile::tempdir().unwrap();
+        let repaired = copies.path().join("b.pdf");
+        std::fs::write(&repaired, "Bob").unwrap();
+        let ready = attach(
+            plan,
+            [a.as_path(), repaired.as_path()],
+            &public,
+            true,
+            &mut private,
+        )
+        .unwrap();
+        assert_eq!(ready.rows.len(), 1);
+        assert_eq!(private.unchecked(&public), None);
+        assert_eq!(
+            private.shared_conflict(&[common("copy.pdf", "Carol")]),
+            Some(4)
         );
     }
 

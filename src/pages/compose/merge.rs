@@ -371,6 +371,16 @@ impl Merge {
             self.choose_individual(plan);
             return;
         }
+        // Deselecting a column must not turn an unchecked personal file
+        // into an attachment we send to everyone.
+        if let Some(line) = self.template.with_untracked(|template| {
+            let shared = &template.as_ref()?.draft.attachments;
+            self.mapping
+                .with_untracked(|mapping| mapping.private_copies.unchecked(shared))
+        }) {
+            self.unchecked_attachment_warning(line);
+            return;
+        }
         self.preview_plan(plan);
     }
 

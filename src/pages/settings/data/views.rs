@@ -309,7 +309,9 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
             .choices
             .iter()
             .enumerate()
-            .filter_map(|(i, row)| (!recovering && row.previous.is_none()).then_some(i))
+            .filter_map(|(i, row)| {
+                (!recovering && row.previous.is_none() && row.selectable()).then_some(i)
+            })
             .collect::<HashSet<_>>(),
     );
     let held = stored(review);
@@ -345,7 +347,13 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
             let name = move || item().map(|v| summary::title(&v.view)).unwrap_or_default();
             let criteria = move || {
                 item()
-                    .map(|v| summary::describe(&v.view))
+                    .map(|v| {
+                        if v.problem.is_some() {
+                            nsh_core::t!("data.views.kept_local")
+                        } else {
+                            summary::describe(&v.view)
+                        }
+                    })
                     .unwrap_or_default()
             };
             let status = move || {
@@ -353,12 +361,18 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
                     .map(|v| summary::status(&v, importing))
                     .unwrap_or_default()
             };
-            let conflict = move || item().is_some_and(|v| v.previous.is_some() && !v.unchanged());
+            let conflict = move || {
+                item()
+                    .is_some_and(|v| v.problem.is_some() || v.previous.is_some() && !v.unchanged())
+            };
             let selected = move || marked.with(|ids| ids.contains(&at.index()));
             let choose = move |inspect: bool| {
                 let Some(row) = untracked(item) else {
                     return;
                 };
+                if !row.selectable() && !inspect {
+                    return;
+                }
                 let remove = untracked(selected);
                 let index = at.index();
                 let change = move || {
@@ -373,8 +387,17 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
                     return;
                 }
                 picker.run(async move {
-                    let detail = summary::describe(&row.view);
                     let title = summary::title(&row.view);
+                    if let Some(key) = row.problem {
+                        let detail = format!(
+                            "{}\n{}",
+                            nsh_core::t!(key),
+                            nsh_core::t!("data.views.kept_local")
+                        );
+                        ui::confirm_text(title, detail, "common.close").await?;
+                        return Ok(());
+                    }
+                    let detail = summary::describe(&row.view);
                     let old = row.previous.as_ref().filter(|_| !row.unchanged());
                     let detail = if let Some(existing) = old {
                         nsh_core::t!(
@@ -416,7 +439,7 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
                         || false,
                         move || choose(false),
                     )
-                    .disabled(move || blocked() || item().is_none_or(|v| v.unchanged())),
+                    .disabled(move || blocked() || item().is_none_or(|v| !v.selectable())),
                 )
                 .child(
                     ui::organizer_row(name, criteria, status, selected, conflict)

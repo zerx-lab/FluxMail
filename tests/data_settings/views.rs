@@ -41,9 +41,20 @@ fn paste(app: &mut Headless, data: &Value) {
     app.press(PASTE).unwrap();
 }
 
-fn choose_export(app: &mut Headless, phone: bool) {
-    app.press(if phone { COPY } else { EXPORT_VIEWS }).unwrap();
+fn pick_account(app: &mut Headless, trigger: &str) {
+    // Both the recovery and export menus contain the same address. Wait
+    // for the old popup to leave before identifying the new menu item.
+    app.wait_for_gone(ACCOUNT, TIMEOUT).unwrap();
+    app.press(trigger).unwrap();
+    app.wait_until("one account menu is active", TIMEOUT, |s| {
+        matches!(s.press_target(ACCOUNT), Ok(Some(_)))
+    })
+    .unwrap();
     app.press(ACCOUNT).unwrap();
+}
+
+fn choose_export(app: &mut Headless, phone: bool) {
+    pick_account(app, if phone { COPY } else { EXPORT_VIEWS });
     app.wait_for(REVIEW).unwrap();
 }
 
@@ -174,15 +185,21 @@ fn view_import_refuses_other_mailboxes_unknown_criteria_and_mixed_global_tasks()
     mixed["target"] = json!("all_attachments");
     let mut duplicate = archive("Confidential");
     duplicate["tasks"] = json!([duplicate["tasks"][0], duplicate["tasks"][0]]);
-    for data in [unknown, mixed, duplicate] {
+    let mut unsupported = archive("Confidential");
+    unsupported["attachments"][0]["name"] = json!("A\u{2066}B\u{2069}");
+    for data in [unknown, mixed, duplicate, unsupported] {
         paste(&mut app, &data);
         app.wait_for("text:/Choose a valid FluxMail views/")
             .unwrap();
         assert!(!app.screen().matches(REVIEW).unwrap());
     }
+    let mut overlong = archive("Confidential");
+    overlong["tasks"][0]["filters"]["text"] = json!("合".repeat(513));
+    paste(&mut app, &overlong);
+    app.wait_for("text:/A task search is invalid/").unwrap();
+    assert!(!app.screen().matches(REVIEW).unwrap());
     assert!(!app.shows("Confidential"));
-    app.press(EXPORT_VIEWS).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(&mut app, EXPORT_VIEWS);
     app.wait_for("text:/No saved views in this mailbox/")
         .unwrap();
 }
@@ -221,8 +238,7 @@ fn changing_the_actual_mailbox_during_confirmation_cannot_write_the_reviewed_vie
     db.set_account_settings(id, &before).unwrap();
     app.press("id:views-dialog >> role:button[Cancel]").unwrap();
     app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
-    app.press(EXPORT_VIEWS).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(&mut app, EXPORT_VIEWS);
     app.wait_for("text:/No saved views in this mailbox/")
         .unwrap();
 }
@@ -260,8 +276,7 @@ fn all_account_filters_are_a_separate_choice_and_long_lists_keep_their_identity(
     });
     app.press(APPLY).unwrap();
     app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
-    app.press(EXPORT_VIEWS).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(&mut app, EXPORT_VIEWS);
     app.wait_for("text:/No saved views in this mailbox/")
         .unwrap();
     app.press(EXPORT_VIEWS).unwrap();
@@ -302,8 +317,7 @@ const EARLIER: &str = "role:button[Review earlier views…]";
 fn earlier(app: &mut Headless) {
     app.wait_for(EARLIER).unwrap();
     app.scroll(EARLIER, px(5000.0)).unwrap();
-    app.press(EARLIER).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(app, EARLIER);
     app.wait_for(REVIEW).unwrap();
     app.wait_for("text:/ada@example.org · operations/").unwrap();
 }
@@ -315,8 +329,7 @@ fn views_from_an_unidentified_previous_default_are_recovered_only_by_explicit_se
     let mut app = on_desktop(dir.path());
     app.wait_for(EARLIER).unwrap();
     app.scroll(EARLIER, px(5000.0)).unwrap();
-    app.press(EXPORT_VIEWS).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(&mut app, EXPORT_VIEWS);
     app.wait_for("text:/No saved views in this mailbox/")
         .unwrap();
     earlier(&mut app);
@@ -366,4 +379,75 @@ fn moving_earlier_filters_rechecks_the_actual_default_after_confirmation() {
     let mut app = on_desktop(dir.path());
     earlier(&mut app);
     app.wait_for("Selected 0 of 2").unwrap();
+}
+
+// A legacy view unsupported by current transfer rules must remain exactly
+// where it was. Its sibling from the same mailbox can still be recovered.
+fn recover_supported_sibling(
+    key: &str,
+    from: &str,
+    to: &str,
+    reason: &str,
+    skipped: &str,
+    valid: &str,
+) {
+    let dir = tempdir().unwrap();
+    seed_legacy_default(dir.path());
+    let path = dir.path().join("storage.json");
+    let read = || serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap();
+    let mut root = read();
+    let old = root[key].as_str().unwrap().replace(from, to);
+    assert!(old.contains(to));
+    root[key] = json!(old);
+    fs::write(&path, root.to_string()).unwrap();
+
+    let mut app = on_desktop(dir.path());
+    earlier(&mut app);
+    app.wait_for("Selected 0 of 2").unwrap();
+    app.wait_for(reason).unwrap();
+    assert!(!app.screen().enabled(skipped).unwrap());
+    assert!(!app.screen().enabled(APPLY).unwrap());
+    app.press(valid).unwrap();
+    app.wait_for("Selected 1 of 2").unwrap();
+    apply(&mut app);
+    drop(app);
+    assert_eq!(read()[key], old);
+
+    let mut app = on_desktop(dir.path());
+    earlier(&mut app);
+    app.wait_for("Selected 0 of 1").unwrap();
+    app.wait_for(reason).unwrap();
+    assert!(!app.screen().matches(valid).unwrap());
+    assert!(!app.screen().enabled(skipped).unwrap());
+    assert!(!app.screen().enabled(APPLY).unwrap());
+    app.press("id:views-dialog >> role:button[Cancel]").unwrap();
+    app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
+    choose_export(&mut app, false);
+    app.wait_for("Selected 1 of 1").unwrap();
+    app.wait_for(valid).unwrap();
+    assert!(!app.screen().matches(skipped).unwrap());
+}
+
+#[test]
+fn review_probe_one_old_filter_blocks_unrelated_tasks() {
+    recover_supported_sibling(
+        "fluxmail.attachment_filters",
+        "Suppliers",
+        "采购\u{2066}组\u{2069}",
+        "Can’t transfer this view name.",
+        "label:Select Attachment filter · 采购组",
+        VIEW,
+    );
+}
+
+#[test]
+fn older_overlong_search_stays_in_place_when_recovering_an_attachment_filter() {
+    recover_supported_sibling(
+        "fluxmail.task_views",
+        "Contract",
+        &"合".repeat(513),
+        "Can’t transfer these criteria.",
+        VIEW,
+        FILTER,
+    );
 }

@@ -1,7 +1,7 @@
 //! Only explicitly saved, account-local follow-up filters live here.
 //! No message ids, results, notes, page cursors or resolved deadlines.
 
-use fluxmail_proto::{AccountId, MailTask};
+use fluxmail_proto::{AccountId, MailTask, OrganizerQuery};
 use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,7 @@ use crate::store::{Message, Store};
 const KEY: &str = "fluxmail.task_views";
 pub(in crate::store) const LIMIT: usize = 20;
 pub(crate) const CHANGED: &str = "organizer.team.views_changed";
+pub(crate) const INVALID_SEARCH: &str = "organizer.team.views_invalid_search";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +46,12 @@ pub(crate) struct Preset {
 }
 
 impl Preset {
+    // Keep old criteria accessible for inspection and deletion. Structural
+    // validation also runs during pruning and must not drop these records.
+    pub(crate) fn searchable(&self) -> bool {
+        OrganizerQuery::valid_text(&self.filters.text)
+    }
+
     pub(crate) fn named(&self, name: &str) -> bool {
         self.name.to_lowercase() == name.trim().to_lowercase()
     }
@@ -112,6 +119,9 @@ impl Book {
         if let Some(next) = &new {
             if !next.valid() {
                 return Err("organizer.team.views_invalid");
+            }
+            if !next.searchable() {
+                return Err(INVALID_SEARCH);
             }
             if self.0.iter().enumerate().any(|(i, (owner, view))| {
                 owner == scope && Some(i) != index && view.named(&next.name)
@@ -285,6 +295,29 @@ mod tests {
             );
         }
         assert!(book.0 == vec![(scope, saved)]);
+    }
+
+    #[test]
+    fn saved_task_search_uses_the_engine_limit_without_erasing_older_views() {
+        let scope = MailboxKey::of(&account("operations"));
+        let mut book = Book::default();
+        let mut good = preset("This week", Period::Active);
+        good.filters.text = format!("  {} ", "签".repeat(512));
+        book.change(&scope, None, Some(good.clone())).unwrap();
+        let mut bad = good.clone();
+        for term in ["签".repeat(513), "client\0secret".into()] {
+            bad.filters.text = term;
+            assert_eq!(
+                book.change(&scope, Some(&good), Some(bad.clone())),
+                Err(INVALID_SEARCH)
+            );
+            assert!(book.presets(&scope) == vec![good.clone()]);
+        }
+
+        let mut legacy = Book(vec![(scope.clone(), bad.clone())]);
+        assert!(legacy.presets(&scope) == vec![bad.clone()]);
+        legacy.change(&scope, Some(&bad), None).unwrap();
+        assert!(legacy.presets(&scope).is_empty());
     }
 
     #[test]
