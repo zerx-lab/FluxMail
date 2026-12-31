@@ -77,6 +77,61 @@ fn object_exists(path: &Path, name: &str) -> bool {
 }
 
 #[test]
+fn office_upgrade_preserves_pending_and_parked_reminders_in_the_release_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("office.sqlite");
+    let kept = MIGRATIONS
+        .iter()
+        .position(|&step| step == KEPT_RECORDS_STEP)
+        .unwrap();
+    {
+        let mut db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        prepare(&mut db, MIGRATIONS.get(..=kept).unwrap(), Some(&path)).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO accounts (id, display_name, address, opened_mailbox)
+                   VALUES (1, 'Ada', 'ada@example.org', 'shared');
+               INSERT INTO mailboxes (id, account_id, remote, path, role)
+                   VALUES (1, 1, 'Sent', '["Sent"]', 'sent');
+               INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date, seen,
+                                     flagged, answered, draft, size)
+                   VALUES (1, 1, 1, 'Review', '[]', 10, 1, 0, 0, 0, 42);
+               INSERT INTO reply_reminders (message_id, account_id, due, fired)
+                   VALUES (1, 1, 7000, 0);
+               INSERT INTO parked_messages
+                   (account_id, opened, folder, remote_id, sender, date, tags, reminder_due, reminder_fired)
+                   VALUES (1, 'other', 'Sent', 'old', 'ada@example.org', 2, '[]', 3000, 1);"#,
+        )
+        .unwrap();
+    }
+    // No debug schema sync. The second open exercises the already upgraded file.
+    for _ in 0..2 {
+        let db = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+        let pending = db.reply_reminders().unwrap();
+        assert_eq!(pending.len(), 1);
+        let reminder = pending.first().unwrap();
+        assert_eq!(reminder.due, 7000);
+        assert!(!reminder.fired);
+        assert!(db.required_replies(reminder.message).unwrap().is_empty());
+        drop(db);
+        let sql = Connection::open(&path).unwrap();
+        let parked: (i64, bool, Option<String>) = sql
+            .query_row(
+                "SELECT reminder_due, reminder_fired, required_replies
+             FROM parked_messages WHERE opened = 'other'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(parked, (3000, true, None));
+        assert_eq!(sql.query_row(
+            "SELECT (SELECT count(*) FROM calendar_holds) + (SELECT count(*) FROM merge_deliveries)",
+            [], |row| row.get::<_,i64>(0)
+        ).unwrap(), 0);
+    }
+}
+
+#[test]
 fn calendars_from_the_kept_records_release_stay_opaque_on_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("calendar.sqlite");
