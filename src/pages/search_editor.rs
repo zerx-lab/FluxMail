@@ -384,13 +384,6 @@ pub(super) fn dialog(
                 .child(
                     ui::dialog_body()
                         .gap_3()
-                        .child((!finding).then(|| {
-                            ui::text_field("mail.smart.name", name)
-                                .auto_focus()
-                                .disabled(disabled_busy)
-                                .on_edit(move || issue.set(None))
-                                .on_submit(submit_field)
-                        }))
                         .child(finding.then(|| {
                             ui::caption(move || {
                                 if server.checked() {
@@ -401,128 +394,141 @@ pub(super) fn dialog(
                             })
                         }))
                         .child({
+                            let mut words = ui::form();
+                            if !finding {
+                                words = words.row(
+                                    ui::text_field("mail.smart.name", name)
+                                        .inline()
+                                        .auto_focus()
+                                        .disabled(disabled_busy)
+                                        .on_edit(move || issue.set(None))
+                                        .on_submit(submit_field),
+                                );
+                            }
                             let field = ui::text_field("mail.smart.text", text)
-                                .optional()
+                                .inline()
                                 .disabled(disabled_busy)
                                 .on_edit(move || issue.set(None));
-                            if finding { field.auto_focus() } else { field }
-                        })
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_3()
-                                .child(
-                                    view().flex_1().min_w(px(0.0)).child(
-                                        ui::text_field("mail.smart.from", from)
-                                            .code()
-                                            .optional()
-                                            .disabled(disabled_busy)
-                                            .on_edit(move || issue.set(None)),
-                                    ),
+                            words
+                                .row(if finding { field.auto_focus() } else { field })
+                                .row(
+                                    ui::text_field("mail.smart.from", from)
+                                        .inline()
+                                        .code()
+                                        .disabled(disabled_busy)
+                                        .on_edit(move || issue.set(None)),
                                 )
-                                .child(
-                                    view().flex_1().min_w(px(0.0)).child(
-                                        ui::text_field("mail.smart.to", to)
-                                            .code()
-                                            .optional()
-                                            .disabled(disabled_busy)
-                                            .on_edit(move || issue.set(None)),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            ui::text_field("mail.smart.subject", subject)
-                                .optional()
-                                .disabled(disabled_busy)
-                                .on_edit(move || issue.set(None)),
-                        )
-                        .child(
-                            view()
-                                .gap_1p5()
-                                .child(ui::caption(tr("mail.smart.tag")))
-                                .child(tag_menu),
-                        )
-                        .child(
-                            view()
-                                .gap_1p5()
-                                .child(ui::caption(tr("mail.smart.account")))
-                                .child(account_menu)
-                                .child(finding.then(|| server.control(busy)))
-                                .child(was_remote.then(|| {
-                                    ui::note(move || {
-                                        if keep_remote.get() {
-                                            nsh_core::t!("search.server.saved_remote")
-                                        } else {
-                                            nsh_core::t!("search.server.saved_local")
-                                        }
-                                    })
-                                }))
-                                .child(ui::note(move || {
-                                    if available.get() {
-                                        counts.text()
-                                    } else {
-                                        nsh_core::t!("search.coverage.choose_scope")
-                                    }
-                                })),
-                        )
-                        .child(
-                            ui::text_field("mail.advanced.body", body)
-                                .optional()
-                                .disabled(disabled_busy),
-                        )
+                                .row(
+                                    ui::text_field("mail.smart.to", to)
+                                        .inline()
+                                        .code()
+                                        .disabled(disabled_busy)
+                                        .on_edit(move || issue.set(None)),
+                                )
+                                .row(
+                                    ui::text_field("mail.smart.subject", subject)
+                                        .inline()
+                                        .disabled(disabled_busy)
+                                        .on_edit(move || issue.set(None)),
+                                )
+                                .row(
+                                    ui::text_field("mail.advanced.body", body)
+                                        .inline()
+                                        .disabled(disabled_busy),
+                                )
+                        })
+                        .child({
+                            let scope = ui::form()
+                                .row(ui::setting(tr("mail.smart.tag")).field(tag_menu))
+                                .row(ui::setting(tr("mail.smart.account")).field(account_menu));
+                            if finding {
+                                scope.row(server.control(busy))
+                            } else {
+                                scope
+                            }
+                        })
+                        .child(was_remote.then(|| {
+                            ui::note(move || {
+                                if keep_remote.get() {
+                                    nsh_core::t!("search.server.saved_remote")
+                                } else {
+                                    nsh_core::t!("search.server.saved_local")
+                                }
+                            })
+                        }))
+                        .child(ui::note(move || {
+                            if available.get() {
+                                counts.text()
+                            } else {
+                                nsh_core::t!("search.coverage.choose_scope")
+                            }
+                        }))
                         .child(dates.fields(busy, issue))
-                        .child(choice(
-                            "mail.advanced.read",
-                            unread,
-                            ["mail.advanced.unread", "mail.advanced.seen"],
-                            busy,
-                        ))
-                        .child(choice(
-                            "mail.advanced.star",
-                            starred,
-                            ["mail.advanced.starred", "mail.advanced.unstarred"],
-                            busy,
-                        ))
-                        .child(choice(
-                            "mail.advanced.files",
-                            attachments,
-                            ["mail.smart.attachments", "mail.advanced.no_files"],
-                            busy,
-                        ))
-                        .child(
-                            view()
-                                .gap_1p5()
-                                .child(choice(
-                                    "mail.advanced.original.status",
-                                    original,
-                                    [
-                                        "mail.advanced.original.ready",
-                                        "mail.advanced.original.missing",
-                                    ],
+                        .child({
+                            let more = ui::form()
+                                .row(choice(
+                                    "mail.advanced.read",
+                                    unread,
+                                    ["mail.advanced.unread", "mail.advanced.seen"],
                                     busy,
                                 ))
-                                .child(when(
-                                    move || original.get().is_some(),
-                                    || ui::note(tr("mail.advanced.original.hint")),
-                                )),
-                        )
-                        .child(pair(
-                            ("mail.advanced.filename", filename),
-                            ("mail.advanced.media", media),
-                            busy,
-                        ))
-                        .child(
-                            ui::text_field("mail.advanced.keyword", keyword)
-                                .optional()
-                                .code()
-                                .disabled(disabled_busy),
-                        )
-                        .child(finding.then(|| {
-                            ui::text_field("mail.advanced.save", name)
-                                .optional()
-                                .disabled(disabled_busy)
-                                .on_edit(move || issue.set(None))
-                        }))
+                                .row(choice(
+                                    "mail.advanced.star",
+                                    starred,
+                                    ["mail.advanced.starred", "mail.advanced.unstarred"],
+                                    busy,
+                                ))
+                                .row(choice(
+                                    "mail.advanced.files",
+                                    attachments,
+                                    ["mail.smart.attachments", "mail.advanced.no_files"],
+                                    busy,
+                                ))
+                                .row(
+                                    choice(
+                                        "mail.advanced.original.status",
+                                        original,
+                                        [
+                                            "mail.advanced.original.ready",
+                                            "mail.advanced.original.missing",
+                                        ],
+                                        busy,
+                                    )
+                                    .hint(move || {
+                                        original.get().map_or_else(String::new, |_| {
+                                            nsh_core::t!("mail.advanced.original.hint")
+                                        })
+                                    }),
+                                )
+                                .row(
+                                    ui::text_field("mail.advanced.filename", filename)
+                                        .inline()
+                                        .code()
+                                        .disabled(disabled_busy),
+                                )
+                                .row(
+                                    ui::text_field("mail.advanced.media", media)
+                                        .inline()
+                                        .code()
+                                        .disabled(disabled_busy),
+                                )
+                                .row(
+                                    ui::text_field("mail.advanced.keyword", keyword)
+                                        .inline()
+                                        .code()
+                                        .disabled(disabled_busy),
+                                );
+                            if finding {
+                                more.row(
+                                    ui::text_field("mail.advanced.save", name)
+                                        .inline()
+                                        .disabled(disabled_busy)
+                                        .on_edit(move || issue.set(None)),
+                                )
+                            } else {
+                                more
+                            }
+                        })
                         .child(when(
                             move || server.checked() && name.with(|name| !name.trim().is_empty()),
                             || ui::note(tr("search.server.saved_local")),
@@ -574,7 +580,7 @@ pub(super) fn dialog(
         ));
     ui::modal(
         tr(title),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ui::ModalPlacement::Adaptive,
         close,
         content,
@@ -653,30 +659,12 @@ fn non_empty(value: String) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn pair(
-    first: (&'static str, Signal<String>),
-    second: (&'static str, Signal<String>),
-    busy: Signal<bool>,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .gap_3()
-        .children([first, second].map(|(label, value)| {
-            view().flex_1().min_w(px(0.0)).child(
-                ui::text_field(label, value)
-                    .optional()
-                    .code()
-                    .disabled(move || busy.get()),
-            )
-        }))
-}
-
 fn choice(
     title: &'static str,
     selection: Signal<Option<bool>>,
     options: [&'static str; 2],
     busy: Signal<bool>,
-) -> impl IntoElement {
+) -> ui::Setting {
     let [yes, no] = options;
     let current = move || {
         let key = match selection.get() {
@@ -686,7 +674,7 @@ fn choice(
         };
         SharedString::from(nsh_core::t!(key))
     };
-    view().gap_1p5().child(ui::caption(tr(title))).child(
+    ui::setting(tr(title)).field(
         ui::menu(
             ui::dropdown_field_trigger(current, tr(title), move || !busy.get()),
             false,

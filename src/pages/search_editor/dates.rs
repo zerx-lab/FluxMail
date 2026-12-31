@@ -1,7 +1,6 @@
 //! Rolling windows stay relative in a saved search. A fixed range can
 //! refer to the message date or to the time the server filed the message.
 
-use super::pair;
 use crate::{i18n::tr, store::Message, ui};
 use fluxmail_proto::SearchCriteria;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -160,20 +159,26 @@ impl DateFilter {
                     .disabled(busy)
                 }),
         );
+        let fixed = move || chosen.get().fixed();
+        let bound = move |label, value| {
+            ui::text_field(label, value)
+                .inline()
+                .code()
+                .disabled(move || busy.get())
+        };
         view()
             .gap_1p5()
-            .child(ui::caption(caption))
-            .child(select)
+            .child(
+                ui::form()
+                    .row(ui::setting(caption).field(select))
+                    .row_when(fixed, move || bound("mail.advanced.since", self.since))
+                    .row_when(fixed, move || bound("mail.advanced.through", self.through)),
+            )
             .child(dynamic(move || {
                 let active = chosen.get();
                 if active.fixed() {
                     view()
                         .gap_1p5()
-                        .child(pair(
-                            ("mail.advanced.since", self.since),
-                            ("mail.advanced.through", self.through),
-                            busy,
-                        ))
                         .child(ui::caption(tr("mail.advanced.days")))
                         .child(
                             (active == Period::Filed)

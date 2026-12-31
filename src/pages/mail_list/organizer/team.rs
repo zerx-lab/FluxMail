@@ -214,9 +214,13 @@ impl Label {
         };
         view()
             .gap_1()
-            .child(team::field(state.store, id, field, self.name, move || {
-                self.unset.get()
-            }))
+            .child(team::field_row(
+                state.store,
+                id,
+                field,
+                self.name,
+                move || self.unset.get(),
+            ))
             .child(label.map(|label| {
                 ui::switch_row(
                     label,
@@ -361,53 +365,55 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
                     ui::dialog_body()
                         .gap_3()
                         .child(ui::note(move || summary.clone()))
-                        .child(if editing {
-                            ui::caption(move || {
-                                available.get().map_or_else(
-                                    || nsh_core::t!("organizer.team.unavailable"),
-                                    |id| store.folder_account_address(id),
+                        .child(ui::form().row(ui::setting(tr("mail.smart.account")).field(
+                            if editing {
+                                ui::note(move || {
+                                    available.get().map_or_else(
+                                        || nsh_core::t!("organizer.team.unavailable"),
+                                        |id| store.folder_account_address(id),
+                                    )
+                                })
+                                .into_element()
+                            } else {
+                                ui::menu(
+                                    ui::menu_button(
+                                        ButtonSize::Md,
+                                        move || {
+                                            available.get().map_or_else(
+                                                || nsh_core::t!("organizer.team.account"),
+                                                |id| store.folder_account_address(id),
+                                            )
+                                        },
+                                        tr("organizer.team.account"),
+                                    ),
+                                    false,
                                 )
-                            })
-                            .into_element()
-                        } else {
-                            ui::menu(
-                                ui::menu_button(
-                                    ButtonSize::Md,
-                                    move || {
-                                        available.get().map_or_else(
-                                            || nsh_core::t!("organizer.team.account"),
-                                            |id| store.folder_account_address(id),
-                                        )
-                                    },
-                                    tr("organizer.team.account"),
-                                ),
-                                false,
-                            )
-                            .children(store.accounts().into_iter().map(move |entry| {
-                                let id = entry.id;
-                                ui::check_menu_item(
-                                    move || entry.address.to_string(),
-                                    move || available.get() == Some(id),
-                                    move || select_account(id),
-                                )
-                            }))
-                            .into_element()
-                        })
+                                .children(store.accounts().into_iter().map(move |entry| {
+                                    let id = entry.id;
+                                    ui::check_menu_item(
+                                        move || entry.address.to_string(),
+                                        move || available.get() == Some(id),
+                                        move || select_account(id),
+                                    )
+                                }))
+                                .into_element()
+                            },
+                        )))
                         .child(dynamic(move || {
                             let id = available.get()?;
                             Some(untracked(|| {
-                                view()
-                                    .gap_3()
-                                    .child(with_owner.then(|| {
-                                        owner.input(state, id, TaskLabelField::StepOwner, false)
-                                    }))
-                                    .child(project.input(
+                                let mut labels = ui::form();
+                                if with_owner {
+                                    labels = labels.row(owner.input(
                                         state,
                                         id,
-                                        TaskLabelField::Project,
-                                        editing,
-                                    ))
-                                    .child(person.input(state, id, TaskLabelField::Person, editing))
+                                        TaskLabelField::StepOwner,
+                                        false,
+                                    ));
+                                }
+                                labels
+                                    .row(project.input(state, id, TaskLabelField::Project, editing))
+                                    .row(person.input(state, id, TaskLabelField::Person, editing))
                                     .into_element()
                             }))
                         })),
@@ -462,7 +468,7 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
         ));
     ui::modal(
         tr(title),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ui::ModalPlacement::Adaptive,
         close,
         content,

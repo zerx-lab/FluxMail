@@ -131,37 +131,40 @@ fn form(state: Center) -> impl IntoElement {
                         .gap_3()
                         .child(ui::note(tr("organizer.cleanup.hint")))
                         .child(
-                            ui::text_field("organizer.cleanup.minimum", size)
-                                .optional()
-                                .auto_focus()
-                                .on_edit(move || issue.set(None))
-                                .on_submit(apply),
+                            ui::form()
+                                .row(
+                                    ui::text_field("organizer.cleanup.minimum", size)
+                                        .inline()
+                                        .auto_focus()
+                                        .on_edit(move || issue.set(None))
+                                        .on_submit(apply),
+                                )
+                                .row(
+                                    ui::text_field("organizer.cleanup.older", age)
+                                        .inline()
+                                        .on_edit(move || issue.set(None))
+                                        .on_submit(apply),
+                                )
+                                .row(ui::switch_row(
+                                    "organizer.cleanup.files",
+                                    None,
+                                    move || files.get(),
+                                    move |v| {
+                                        files.set(v);
+                                        issue.set(None);
+                                    },
+                                ))
+                                .row(ui::switch_row(
+                                    "organizer.cleanup.lists",
+                                    None,
+                                    move || lists.get(),
+                                    move |v| {
+                                        lists.set(v);
+                                        issue.set(None);
+                                    },
+                                ))
+                                .footer(tr("organizer.storage.hint")),
                         )
-                        .child(
-                            ui::text_field("organizer.cleanup.older", age)
-                                .optional()
-                                .on_edit(move || issue.set(None))
-                                .on_submit(apply),
-                        )
-                        .child(ui::switch_row(
-                            "organizer.cleanup.files",
-                            None,
-                            move || files.get(),
-                            move |v| {
-                                files.set(v);
-                                issue.set(None);
-                            },
-                        ))
-                        .child(ui::switch_row(
-                            "organizer.cleanup.lists",
-                            None,
-                            move || lists.get(),
-                            move |v| {
-                                lists.set(v);
-                                issue.set(None);
-                            },
-                        ))
-                        .child(ui::caption(tr("organizer.storage.hint")))
                         .child(dynamic(move || {
                             issue
                                 .get()
@@ -180,7 +183,7 @@ fn form(state: Center) -> impl IntoElement {
         ));
     ui::modal(
         tr("organizer.cleanup.title"),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ui::ModalPlacement::Adaptive,
         close,
         content,

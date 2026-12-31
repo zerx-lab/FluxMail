@@ -120,27 +120,34 @@ fn dialog(
     let body = ui::dialog_body()
         .gap_4()
         .child(ui::note(address))
-        .child(ui::switch_row(
-            "office.domains.enable",
-            Some("office.domains.help"),
-            move || enabled.get(),
-            move |next| {
-                error.set(None);
-                enabled.set(next);
-            },
-        ))
         .child(
-            when(enabled, move || {
-                view()
-                    .gap_2()
-                    .child(
+            ui::form()
+                .row(ui::switch_row(
+                    "office.domains.enable",
+                    Some("office.domains.help"),
+                    move || enabled.get(),
+                    move |next| {
+                        error.set(None);
+                        enabled.set(next);
+                    },
+                ))
+                .row_when(
+                    move || enabled.get(),
+                    move || {
                         ui::text_field("office.domains.field", input)
+                            .inline()
                             .code()
                             .auto_focus()
                             .placeholder("office.domains.placeholder")
                             .on_edit(move || error.set(None))
-                            .on_submit(save),
-                    )
+                            .on_submit(save)
+                    },
+                ),
+        )
+        .child(
+            when(enabled, move || {
+                view()
+                    .gap_2()
                     .child(ui::note(tr("office.domains.hint")))
                     .child(dynamic(move || {
                         let normalized =
@@ -174,7 +181,7 @@ fn dialog(
     );
     tool_dialog(
         tr("office.domains.title"),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         dismiss,
         body,
         footer,

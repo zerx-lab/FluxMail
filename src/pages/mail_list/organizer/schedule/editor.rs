@@ -105,7 +105,6 @@ impl Fields {
     fn dates(self) -> impl IntoElement {
         view()
             .gap_2()
-            .child(ui::caption(tr("organizer.schedule.dates")))
             .child(
                 view()
                     .flex_row()
@@ -114,49 +113,55 @@ impl Fields {
                     .child(self.preset("organizer.schedule.tomorrow", ui::snooze_tomorrow_morning))
                     .child(self.preset("organizer.schedule.monday", ui::snooze_next_week)),
             )
-            .child(when(
-                move || !self.clear_due.get(),
-                move || {
-                    ui::date_time_field(
-                        "organizer.schedule.due",
-                        self.due,
-                        "organizer.schedule.keep_due",
+            .child(
+                ui::form()
+                    .row(ui::switch_row(
+                        "organizer.schedule.clear_due",
+                        None,
+                        move || self.clear_due.get(),
+                        move |on| {
+                            self.clear_due.set(on);
+                            self.error.set(None);
+                        },
+                    ))
+                    .row_when(
+                        move || !self.clear_due.get(),
+                        move || {
+                            ui::date_time_field(
+                                "organizer.schedule.due",
+                                self.due,
+                                "organizer.schedule.keep_due",
+                            )
+                            .inline()
+                            .date_only(|| true)
+                            .clearable()
+                            .on_edit(move || self.error.set(None))
+                        },
                     )
-                    .date_only(|| true)
-                    .clearable()
-                    .on_edit(move || self.error.set(None))
-                },
-            ))
-            .child(ui::switch_row(
-                "organizer.schedule.clear_due",
-                None,
-                move || self.clear_due.get(),
-                move |on| {
-                    self.clear_due.set(on);
-                    self.error.set(None);
-                },
-            ))
-            .child(when(
-                move || !self.clear_alarm.get(),
-                move || {
-                    ui::date_time_field(
-                        "organizer.task.alarm",
-                        self.alarm,
-                        "organizer.schedule.keep_alarm",
+                    .row(ui::switch_row(
+                        "organizer.schedule.clear_alarm",
+                        None,
+                        move || self.clear_alarm.get(),
+                        move |on| {
+                            self.clear_alarm.set(on);
+                            self.error.set(None);
+                        },
+                    ))
+                    .row_when(
+                        move || !self.clear_alarm.get(),
+                        move || {
+                            ui::date_time_field(
+                                "organizer.task.alarm",
+                                self.alarm,
+                                "organizer.schedule.keep_alarm",
+                            )
+                            .inline()
+                            .clearable()
+                            .on_edit(move || self.error.set(None))
+                        },
                     )
-                    .clearable()
-                    .on_edit(move || self.error.set(None))
-                },
-            ))
-            .child(ui::switch_row(
-                "organizer.schedule.clear_alarm",
-                None,
-                move || self.clear_alarm.get(),
-                move |on| {
-                    self.clear_alarm.set(on);
-                    self.error.set(None);
-                },
-            ))
+                    .footer(tr("organizer.schedule.dates")),
+            )
     }
 }
 
@@ -278,7 +283,7 @@ fn form(state: Center, rows: Rc<Vec<OrganizerItem>>) -> impl IntoElement {
         ));
     ui::modal(
         tr("organizer.schedule.title"),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ui::ModalPlacement::Adaptive,
         close,
         content,

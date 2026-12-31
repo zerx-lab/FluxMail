@@ -294,37 +294,32 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
             scroll()
                 .style_when(ui::is_compact, |s| s.flex_1().min_h(px(0.0)))
                 .style_when(|| !ui::is_compact(), |s| s.max_h(px(480.0)))
-                .child(
-                    ui::dialog_body()
-                        .gap_2()
-                        .child(
-                            ui::text_field("workflow.name", name)
-                                .auto_focus()
-                                .disabled(move || busy.get())
-                                .on_edit(move || error.set(None)),
-                        )
-                        .child(ui::caption(tr("workflow.hint")))
-                        .children(
-                            [
-                                ("mail.reader.mark_read", read),
-                                ("mail.reader.star", star),
-                                ("triage.pin", pin),
-                            ]
-                            .map(|(label, value)| {
-                                ui::switch_row(
-                                    label,
-                                    None,
-                                    move || value.get(),
-                                    move |on| value.set(on),
-                                )
-                                .disabled(busy)
-                            }),
-                        )
-                        .child(ui::caption(tr("mail.smart.tag")))
-                        .child(tag_menu)
-                        .child(ui::caption(tr("workflow.end")))
-                        .child(destination)
-                        .child(when(
+                .child(ui::dialog_body().child({
+                    let mut form = ui::form().row(
+                        ui::text_field("workflow.name", name)
+                            .inline()
+                            .auto_focus()
+                            .disabled(move || busy.get())
+                            .on_edit(move || error.set(None)),
+                    );
+                    for (label, value) in [
+                        ("mail.reader.mark_read", read),
+                        ("mail.reader.star", star),
+                        ("triage.pin", pin),
+                    ] {
+                        form = form.row(
+                            ui::switch_row(
+                                label,
+                                None,
+                                move || value.get(),
+                                move |on| value.set(on),
+                            )
+                            .disabled(busy),
+                        );
+                    }
+                    form.row(ui::setting(tr("mail.smart.tag")).field(tag_menu))
+                        .row(ui::setting(tr("workflow.end")).field(destination))
+                        .row_when(
                             move || end.get() == WorkflowEnd::Folder,
                             move || {
                                 view()
@@ -352,8 +347,9 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
                                             .on_press(move || choosing.set(true)),
                                     )
                             },
-                        )),
-                ),
+                        )
+                        .footer(tr("workflow.hint"))
+                })),
         )
         .child(dynamic(move || {
             error.get().map(|key| {
@@ -422,7 +418,7 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
         }));
     ui::modal(
         tr(title),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ui::ModalPlacement::Adaptive,
         close,
         content,

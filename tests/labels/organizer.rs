@@ -523,6 +523,11 @@ fn a_custom_workflow_survives_restart_and_can_be_edited_and_run() -> Result<(), 
     app.press("role:menuitem[Quick actions]")?;
     app.press("role:menuitem[New quick action…]")?;
     app.wait_for("role:button[Save action]")?;
+    // An option is a form's row: its label at the start, not over it.
+    let end = "role:button[Final step]";
+    let label = app.screen().layout("text:Final step")?.unwrap().bounds;
+    let control = app.screen().layout(end)?.unwrap().bounds;
+    assert!(label.right() <= control.origin.x, "{label:?} {control:?}");
     app.type_text("label:Action name", "Next shift")?;
     app.press("role:button[Save action]")?;
     app.wait_for("Choose at least one step.")?;

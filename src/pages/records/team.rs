@@ -95,7 +95,18 @@ pub(in crate::pages) fn field(
     value: Signal<String>,
     disabled: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
-    input(store, account, field, value, disabled, true)
+    input(store, account, field, value, disabled, true, false)
+}
+
+/// [`field`] as a form's row, its label at the start.
+pub(in crate::pages) fn field_row(
+    store: Store,
+    account: AccountId,
+    field: TaskLabelField,
+    value: Signal<String>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    input(store, account, field, value, disabled, true, true)
 }
 
 pub(in crate::pages) fn required_project(
@@ -110,6 +121,7 @@ pub(in crate::pages) fn required_project(
         value,
         || false,
         false,
+        false,
     )
 }
 
@@ -120,6 +132,7 @@ fn input(
     value: Signal<String>,
     disabled: impl Fn() -> bool + Copy + 'static,
     optional: bool,
+    row: bool,
 ) -> impl IntoElement {
     let (name, choose) = match field {
         TaskLabelField::Project => ("organizer.team.project", "organizer.team.pick_project"),
@@ -211,10 +224,14 @@ fn input(
         }))
         .into_element()
     });
+    if row {
+        return input.beside(choices).inline().into_element();
+    }
     view()
         .flex_row()
         .items_end()
         .gap_2()
         .child(view().min_w(px(0.0)).flex_1().child(input))
         .child(choices)
+        .into_element()
 }
