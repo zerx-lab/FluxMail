@@ -3251,6 +3251,37 @@ fn the_small_month_follows_the_arrows_out_of_the_month_it_was_turned_to() {
 }
 
 #[test]
+fn a_compact_date_picker_stays_open_while_the_keys_move_between_days() {
+    let dir = tempdir().unwrap();
+    database(dir.path())
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".to_owned(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    // A browser as narrow as a phone, with a keyboard: the platform where
+    // the window is compact and Tab still reaches the days.
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Web;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Date and calendars]");
+    tab_until(
+        &mut app,
+        "pagedown",
+        "role:button[Go to Friday, Feb 1, 2030]",
+    );
+    app.press_key("right").unwrap();
+    let next = "role:button[Go to Saturday, Feb 2, 2030]";
+    assert!(focused(&app, next));
+    // Choosing the day is what closes the picker.
+    app.press_key("enter").unwrap();
+    app.wait_for_gone(next, TIMEOUT).unwrap();
+}
+
+#[test]
 fn a_whole_day_series_says_how_it_repeats_west_of_greenwich() {
     let dir = tempdir().unwrap();
     let mut db = database(dir.path());

@@ -36,7 +36,6 @@ pub(super) fn navigator(planner: Planner) -> impl IntoElement {
     let go = move |date: Date| {
         batch(|| {
             planner.go_to(date);
-            planner.browsing.set(false);
             month.set(date.first_of_month());
         });
     };
@@ -105,7 +104,14 @@ pub(super) fn navigator(planner: Planner) -> impl IntoElement {
                                         planner.anchor.get() == date
                                     });
                                 }
-                                cell.on_press(move || go(date))
+                                // Choosing a day closes a phone's picker;
+                                // the keys only move through it.
+                                cell.on_press(move || {
+                                    batch(|| {
+                                        go(date);
+                                        planner.browsing.set(false);
+                                    });
+                                })
                             },
                         )))
                     },
