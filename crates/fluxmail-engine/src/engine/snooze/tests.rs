@@ -295,9 +295,7 @@ fn a_snooze_survives_a_restart_and_one_that_ended_meanwhile_ends_as_the_engine_s
     let now = rig.fx.clock.now();
     snooze(&rig, &[newsletter, invoice], Some(now + 3600));
     snooze(&rig, &[lunch], Some(now + 86_400));
-    rig.fx.clock.set(now + 7_200);
-
-    let rig = rig.restart();
+    let rig = rig.restart_after(|fx| fx.clock.set(now + 7_200));
 
     // The two that were due while nobody ran are back and unread; the third
     // waits for its time.

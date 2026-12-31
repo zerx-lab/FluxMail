@@ -90,13 +90,26 @@ impl Rig {
     /// Stops the engine and starts another over the same storage and server,
     /// as the host does when it is closed and opened again.
     pub(super) fn restart(self) -> Self {
+        self.restart_after(|_| {})
+    }
+
+    /// [`restart`](Self::restart) with `meanwhile` happening while no engine
+    /// runs. Dropping an engine does not wait for its threads, and they share
+    /// no lock with the next one's: they are waited out here, as the end of
+    /// the host's process would end them.
+    pub(super) fn restart_after(self, meanwhile: impl FnOnce(&Fixture)) -> Self {
         let Self {
             fx,
             engine,
             account,
             ..
         } = self;
+        let closed = Arc::downgrade(&engine.shared);
         drop(engine);
+        while closed.strong_count() > 0 {
+            std::thread::yield_now();
+        }
+        meanwhile(&fx);
         Self::launch(fx, account)
     }
 
