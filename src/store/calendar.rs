@@ -351,6 +351,27 @@ impl Store {
         }
     }
 
+    pub(crate) async fn calendar_repeat_preview(
+        self,
+        pattern: fluxmail_proto::CalendarPattern,
+        from: i64,
+        zone: String,
+    ) -> Result<Vec<fluxmail_proto::CalendarPreviewTime>, Message> {
+        match self
+            .request(Query::CalendarRepeatPreview {
+                pattern: Box::new(pattern),
+                from,
+                zone,
+            })
+            .await?
+        {
+            Response::CalendarRepeatPreview(times) => Ok(times),
+            _ => Err(Message::Internal(
+                "expected calendar repeat preview".to_owned(),
+            )),
+        }
+    }
+
     pub(crate) async fn calendar_holds(self) -> Result<Vec<fluxmail_proto::CalendarHold>, Message> {
         match self.request(Query::CalendarHolds).await? {
             Response::CalendarHolds(holds) => Ok(holds),

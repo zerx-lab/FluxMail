@@ -4593,6 +4593,91 @@ fn biweekly_meetings_validate_the_count_and_keep_it_through_a_series_edit() {
 }
 
 #[test]
+fn selected_weekdays_preview_and_keep_the_last_day_through_a_series_edit() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.type_text("label:Title", "Support round").unwrap();
+    app.press("role:button[Repeat: Does not repeat]").unwrap();
+    app.press("Selected weekdays").unwrap();
+    for day in ["Monday", "Wednesday", "Friday", "Tuesday"] {
+        press_option(&mut app, &format!("role:switch[{day}]"));
+    }
+    press_option(&mut app, "role:button[Start on Wednesday, Jan 2, 2030]");
+    press_option(&mut app, "label:End date");
+    app.press("role:button[2030-01-11]").unwrap();
+    app.wait_for("text:/^Friday, Jan 11, 2030, 9:00 AM/")
+        .unwrap();
+    save(&mut app);
+    let row = "role:button[/^9:00 AM – 10:00 AM, Support round, Personal, /]";
+    app.wait_until("all five dates including the end date", TIMEOUT, |screen| {
+        screen.count(row).is_ok_and(|count| count == 5)
+    })
+    .unwrap();
+    edit(&mut app, &format!("{row} >> nth=1"));
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("role:button[Repeat: Selected weekdays]")
+        .unwrap();
+    app.wait_for("text:/^Friday, Jan 11, 2030, 9:00 AM/")
+        .unwrap();
+    app.type_text("label:Location", "Studio").unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events
+        .iter()
+        .find(|e| e.summary == "Support round")
+        .unwrap();
+    assert_eq!(event.start.seconds, NEW_YEAR + DAY + 9 * HOUR);
+    assert_eq!(
+        event.recurrence.as_deref(),
+        Some("FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20300111T235959Z")
+    );
+}
+
+#[test]
+fn a_phone_can_preview_and_save_a_last_friday_meeting() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Bo".to_owned(),
+        address: EmailAddress::parse("bo@example.org").unwrap(),
+    })
+    .unwrap();
+    personal(&mut db);
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for(NEW).unwrap();
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Monthly wrap-up").unwrap();
+    press_option(&mut app, "role:button[Repeat: Does not repeat]");
+    app.press("Monthly by weekday").unwrap();
+    press_option(&mut app, "role:button[In the month: First]");
+    app.press("Last").unwrap();
+    press_option(&mut app, "role:button[Day of the week: Tuesday]");
+    app.press("Friday").unwrap();
+    press_option(&mut app, "role:button[Start on Friday, Jan 25, 2030]");
+    app.wait_for("text:/^Friday, Feb 22, 2030, 9:00 AM/")
+        .unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events
+        .iter()
+        .find(|e| e.summary == "Monthly wrap-up")
+        .unwrap();
+    assert_eq!(event.start.seconds, NEW_YEAR + 24 * DAY + 9 * HOUR);
+    assert_eq!(event.recurrence.as_deref(), Some("FREQ=MONTHLY;BYDAY=-1FR"));
+}
+
+#[test]
 fn weekday_meeting_skips_the_weekend_and_counts_the_first_day() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
