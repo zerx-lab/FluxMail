@@ -973,9 +973,9 @@ pub(crate) fn review_text(text: &str) -> String {
             | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
         {
             display.push(ch);
-            let _ = write!(positions, " [U+{:04X}@{at}]", u32::from(ch));
+            let _written = write!(positions, " [U+{:04X}@{at}]", u32::from(ch));
         } else {
-            let _ = write!(display, "[U+{:04X}]", u32::from(ch));
+            let _written = write!(display, "[U+{:04X}]", u32::from(ch));
         }
     }
     display.push_str(&positions);
