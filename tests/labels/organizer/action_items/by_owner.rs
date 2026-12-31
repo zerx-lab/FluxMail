@@ -22,6 +22,7 @@ fn step(title: &str, person: &str, done: bool) -> TaskStep {
         title: title.into(),
         person: person.into(),
         done,
+        ..Default::default()
     }
 }
 

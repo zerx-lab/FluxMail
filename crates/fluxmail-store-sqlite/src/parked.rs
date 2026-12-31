@@ -51,12 +51,12 @@ pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), 
         db,
         &format!(
             "INSERT INTO parked_messages (account_id, opened, folder, remote_id, link, sender,
-                 date, snoozed_until, returned_at, tags, reminder_due, reminder_fired, record, unsubscribe_requested_at,
+                 date, snoozed_until, returned_at, tags, reminder_due, reminder_fired, required_replies, record, unsubscribe_requested_at,
                  pinned, set_aside, muted, screening)
              SELECT a.id, a.opened_mailbox, b.remote, m.remote_id,
                  (SELECT min(l.link) FROM message_links AS l
                   WHERE l.message_id = m.id AND l.kind = {OWN}),
-                 {}, m.date, m.snoozed_until, m.returned_at, m.tags, r.due, coalesce(r.fired, 0),
+                 {}, m.date, m.snoozed_until, m.returned_at, m.tags, r.due, coalesce(r.fired, 0), r.required_replies,
                  local.record, u.requested_at, m.pinned, m.set_aside, m.muted, m.screening
              FROM accounts AS a
              JOIN mailboxes AS b ON b.account_id = a.id AND b.local = 0
@@ -214,8 +214,8 @@ pub(crate) fn restore(
             )?;
             let reminded = exec(
                 txn,
-                "INSERT INTO reply_reminders (message_id, account_id, due, fired)
-                 SELECT ?2, account_id, reminder_due, reminder_fired FROM parked_messages
+                "INSERT INTO reply_reminders (message_id, account_id, due, fired, required_replies)
+                 SELECT ?2, account_id, reminder_due, reminder_fired, required_replies FROM parked_messages
                  WHERE id = ?1 AND reminder_due IS NOT NULL
                  ON CONFLICT (message_id) DO NOTHING",
                 values(),

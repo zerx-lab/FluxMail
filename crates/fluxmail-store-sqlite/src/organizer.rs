@@ -103,7 +103,7 @@ fn put(
     id: MessageId,
     record: &MessageRecord,
 ) -> Result<bool, StorageError> {
-    let alarm = record.task.as_ref().and_then(|task| task.remind_at);
+    let alarm = record.task.as_ref().and_then(|task| task.next_alarm());
     Ok(exec(
         db,
         "INSERT INTO message_records(message_id, record, remind_at)
@@ -324,6 +324,7 @@ pub(crate) fn sources(
         "SELECT m.id, m.mailbox_id, l.link, m.remote_id, m.email_id, m.sender_address, m.date, m.draft, r.record,
                 m.set_aside, m.snoozed_until, m.returned_at IS NOT NULL AS returned,
                 CASE WHEN rr.fired = 0 THEN rr.due END AS reply_due,
+                CASE WHEN rr.fired = 0 THEN rr.required_replies END AS required_replies,
                 (rr.message_id IS NOT NULL OR m.follow_up_due IS NOT NULL OR m.follow_up_done IS NOT NULL)
                   AS has_follow_up
          {source} LIMIT ?"
@@ -347,6 +348,8 @@ pub(crate) fn sources(
                     set_aside: column(row, "set_aside")?,
                     snoozed_until: column(row, "snoozed_until")?,
                     reply_due: column(row, "reply_due")?,
+                    required: column::<Option<String>>(row, "required_replies")?
+                        .map_or_else(|| Ok(Vec::new()), |data| decode(&data))?,
                 },
                 returned: column(row, "returned")?,
                 has_follow_up: column(row, "has_follow_up")?,
@@ -375,7 +378,7 @@ pub(crate) fn add_records(
                     return Err(StorageError::Duplicate);
                 }
             }
-            let state = change.state;
+            let state = &change.state;
             if state.is_empty() {
                 continue;
             }
@@ -402,10 +405,10 @@ pub(crate) fn add_records(
             if let Some(due) = state.reply_due {
                 exec(
                     txn,
-                    "INSERT INTO reply_reminders(message_id, account_id, due, fired)
-                     SELECT m.id, b.account_id, ?, 0 FROM messages m
+                    "INSERT INTO reply_reminders(message_id, account_id, due, fired, required_replies)
+                     SELECT m.id, b.account_id, ?, 0, ? FROM messages m
                      JOIN mailboxes b ON b.id = m.mailbox_id WHERE m.id = ?",
-                    vec![due.into(), id.get().into()],
+                    vec![due.into(), (!state.required.is_empty()).then(||encode(&state.required)).transpose()?.into(), id.get().into()],
                 )?;
             }
             changed.push(id.get());
@@ -573,10 +576,13 @@ fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
             format!("{TASK} IN ('open','waiting') AND {DUE} > ?")
         }
         TaskFilter::Week { start, end } => {
-            values.extend([start, end, start, end].map(Value::from));
+            values.extend([start, end, start, end, start, end].map(Value::from));
             format!(
                 "json_extract(r.record,'$.task.status') IS NOT NULL
-                 AND ((m.date >= ? AND m.date < ?) OR ({DUE} >= ? AND {DUE} < ?))"
+                 AND ((m.date >= ? AND m.date < ?) OR ({DUE} >= ? AND {DUE} < ?)
+                   OR EXISTS (SELECT 1 FROM json_each(r.record,'$.task.activity') AS event
+                              WHERE json_extract(event.value,'$.at') >= ?
+                                AND json_extract(event.value,'$.at') < ?))"
             )
         }
         TaskFilter::Undated => format!("{TASK} IN ('open','waiting') AND {DUE} IS NULL"),
@@ -1229,6 +1235,20 @@ mod tests {
             }),
             ..MessageRecord::default()
         };
+        db.set_message_record(second.id, &alarm).unwrap();
+        let mut with_step = alarm.clone();
+        with_step
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .push(fluxmail_proto::TaskStep {
+                title: "Early action".into(),
+                remind_at: Some(1100),
+                ..Default::default()
+            });
+        db.set_message_record(second.id, &with_step).unwrap();
+        assert_eq!(db.next_task_reminder().unwrap(), Some((second.id, 1100)));
         db.set_message_record(second.id, &alarm).unwrap();
         // Fail after the first INSERT, where returning Ok(false) instead
         // of rolling back would leave two copies of the alarm.

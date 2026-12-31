@@ -1,5 +1,6 @@
 //! Local mail review and private records. Pages are invalidated by mail events.
 
+pub(crate) mod templates;
 pub(crate) mod views;
 
 use super::{Message, Store};
@@ -10,6 +11,28 @@ use fluxmail_proto::{
 };
 
 impl Store {
+    pub(crate) async fn review_register(
+        self,
+        message: MessageId,
+    ) -> Result<fluxmail_proto::ReviewRegister, Message> {
+        match self.request(Query::ReviewRegister(message)).await? {
+            Response::ReviewRegister(view) if view.message == message => Ok(view),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn save_mail_review(
+        self,
+        expected: fluxmail_proto::ReviewRegister,
+        change: fluxmail_proto::ReviewEdit,
+    ) -> Result<(), Message> {
+        self.send(Command::SaveMailReview {
+            expected: Box::new(expected),
+            change,
+        })
+        .await
+    }
+
     pub(crate) async fn local_mail_coverage(
         self,
         scope: SearchScope,

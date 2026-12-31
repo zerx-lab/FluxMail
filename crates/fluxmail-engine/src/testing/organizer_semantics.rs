@@ -483,6 +483,7 @@ fn organizer_searches_action_items_on_the_current_follow_up_before_paging() {
             title: title.into(),
             person: person.into(),
             done: true,
+            ..Default::default()
         }],
         ..task(TaskStatus::Open)
     };
@@ -557,6 +558,7 @@ fn organizer_step_filters_use_only_unfinished_items_on_active_primary_tasks() {
         title: "Prepare figures".into(),
         person: person.into(),
         done,
+        ..Default::default()
     };
     let mut save = |uid, status, due, person: &str, steps| {
         let id = insert(&mut db, inbox, mail(uid, "Review", &[]));
@@ -639,6 +641,7 @@ fn organizer_step_filters_apply_team_labels_and_search_before_counting_and_pagin
                         title: title.into(),
                         person: owner.into(),
                         done: false,
+                        ..Default::default()
                     })
                     .into(),
                 ..task(TaskStatus::Open)
@@ -690,6 +693,7 @@ fn organizer_step_owner_matches_the_same_unfinished_action_before_counting_and_p
         title: title.into(),
         person: person.into(),
         done,
+        ..Default::default()
     };
     let work = |steps| MailTask {
         project: "Launch".into(),
@@ -842,6 +846,7 @@ fn organizer_step_owner_suggestions_keep_current_labels_in_mail_and_action_order
         title: "Minutes".into(),
         person: person.into(),
         done: true,
+        ..Default::default()
     };
     let mut save = |folder, uid, date, owners: &[&str]| {
         let mut letter = mail(uid, "Review", &[]);
@@ -1005,6 +1010,63 @@ fn project_week_counts_each_message_once_before_paging_and_never_guesses_complet
         request.view = invalid;
         assert_eq!(db.organizer(&request).unwrap(), OrganizerPage::default());
     }
+}
+
+#[test]
+fn project_week_includes_real_completions_and_reopenings_outside_message_and_due_dates_once() {
+    use fluxmail_proto::TaskActivity;
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let mut add = |uid, times: &[(i64, bool)]| {
+        let mut message = mail(uid, "Prior month", &[]);
+        message.date = 100;
+        let id = insert(&mut db, inbox, message);
+        db.set_message_record(
+            id,
+            &MessageRecord {
+                task: Some(MailTask {
+                    project: "Review".into(),
+                    due: Some(3000),
+                    activity: times
+                        .iter()
+                        .map(|&(at, done)| TaskActivity { at, done })
+                        .collect(),
+                    ..task(if times.last().is_some_and(|(_, done)| !done) {
+                        TaskStatus::Open
+                    } else {
+                        TaskStatus::Done
+                    })
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        id
+    };
+    let complete = add(1, &[(1000, true)]);
+    let reopened = add(2, &[(200, true), (1600, false)]);
+    let twice = add(3, &[(1001, true), (1999, false)]);
+    add(4, &[(2000, true)]);
+    add(5, &[]);
+    let mut request = query(OrganizerView::TeamTasks {
+        filter: TaskFilter::Week {
+            start: 1000,
+            end: 2000,
+        },
+        project: Some("Review".into()),
+        person: None,
+    });
+    request.account = Some(who);
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 3);
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|row| row.message.id)
+            .collect::<Vec<_>>(),
+        [twice, reopened, complete]
+    );
 }
 
 #[test]

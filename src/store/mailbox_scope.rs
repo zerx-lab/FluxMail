@@ -18,6 +18,10 @@ impl MailboxKey {
             .find(|a| a.id == self.0)
             .is_some_and(|a| Self::of(a) == *self)
     }
+
+    pub(super) fn owner_present(&self, accounts: &[Account]) -> bool {
+        accounts.iter().any(|a| a.id == self.0)
+    }
 }
 
 #[cfg(test)]

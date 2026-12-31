@@ -50,7 +50,7 @@ mod notification_tests;
 mod notifications;
 mod organization;
 mod organizer;
-pub(crate) use organizer::views as task_views;
+pub(crate) use organizer::{templates as task_templates, views as task_views};
 mod preferences;
 mod reader_actions;
 #[cfg(test)]
@@ -298,6 +298,7 @@ pub(crate) struct Store {
     contact_prefs: Signal<contacts::ContactPreferences>,
     attachment_filters: Signal<attachment_filters::Book>,
     task_views: Signal<task_views::Book>,
+    task_templates: Signal<task_templates::Book>,
     organization_domains: Signal<organization::Book>,
     /// Whether the last save of `contact_prefs` failed.
     contact_prefs_unsaved: Stored<bool>,
@@ -401,6 +402,7 @@ impl Store {
             contact_prefs: signal(contacts::ContactPreferences::load()),
             attachment_filters: signal(attachment_filters::Book::load()),
             task_views: signal(task_views::Book::load()),
+            task_templates: signal(task_templates::Book::load()),
             organization_domains: signal(organization::Book::load()),
             contact_prefs_unsaved: stored(false),
             sender_logos: signal(HashMap::new()),
@@ -707,6 +709,7 @@ impl Store {
                 });
                 self.prune_attachment_filters();
                 self.prune_task_views();
+                self.prune_task_templates();
                 self.prune_organization_domains();
             }
             Ok(_) => {
@@ -857,6 +860,7 @@ impl Store {
                 });
                 self.prune_attachment_filters();
                 self.prune_task_views();
+                self.prune_task_templates();
                 self.prune_organization_domains();
             }),
             Event::AccountRemoved { id } => batch(|| {
@@ -878,6 +882,7 @@ impl Store {
                     .update(|accounts| accounts.retain(|known| known.id != id));
                 self.prune_attachment_filters();
                 self.prune_task_views();
+                self.prune_task_templates();
                 self.prune_organization_domains();
                 self.mailboxes
                     .update(|folders| folders.retain(|folder| folder.account != id));

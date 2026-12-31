@@ -738,6 +738,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX merge_delivery_batch ON merge_deliveries (account_id, mailbox, batch, id);
     CREATE INDEX merge_delivery_report ON merge_deliveries (account_id, mailbox, message_id);",
+    "ALTER TABLE reply_reminders ADD COLUMN required_replies TEXT;
+     ALTER TABLE parked_messages ADD COLUMN required_replies TEXT;",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored

@@ -74,6 +74,9 @@ struct Entry {
     /// Require a reader that preserves action items, including other copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     task_steps: bool,
+    /// Refuse a downgrade that silently drops deadlines, activity or reviews.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_details: bool,
     record: MessageRecord,
     /// Old readers reject unknown entry fields rather than silently
     /// dropping actions. A notes-only archive keeps its original format.
@@ -81,11 +84,13 @@ struct Entry {
     state: RecordState,
 }
 
-fn valid_state(state: RecordState) -> bool {
-    [state.snoozed_until, state.reply_due]
-        .into_iter()
-        .flatten()
-        .all(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
+fn valid_state(state: &RecordState) -> bool {
+    (state.required.is_empty() || state.reply_due.is_some())
+        && reminders::valid_required(&state.required)
+        && [state.snoozed_until, state.reply_due]
+            .into_iter()
+            .flatten()
+            .all(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
 }
 
 #[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -162,7 +167,7 @@ impl Archive {
             if !entry.key.valid()
                 || entry.folder.is_empty()
                 || (entry.record == MessageRecord::default() && entry.state.is_empty())
-                || !valid_state(entry.state)
+                || !valid_state(&entry.state)
             {
                 return Err(invalid());
             }
@@ -182,7 +187,7 @@ impl Archive {
             skipped,
             parked: self.parked,
             mailbox: self.mailbox.clone(),
-            states: RecordStateCounts::of(self.entries.iter().map(|entry| entry.state)),
+            states: RecordStateCounts::of(self.entries.iter().map(|entry| entry.state.clone())),
         })
     }
 
@@ -298,7 +303,7 @@ impl Engine {
                 continue;
             };
             if folder.path.is_empty()
-                || !valid_state(source.state)
+                || !valid_state(&source.state)
                 || group
                     .resolve(&folder.path, false)
                     .is_none_or(|row| row.message != source.message)
@@ -322,6 +327,19 @@ impl Engine {
                     .iter()
                     .chain(&source.record.other_tasks)
                     .any(|task| !task.steps.is_empty()),
+                task_details: source
+                    .record
+                    .task
+                    .iter()
+                    .chain(&source.record.other_tasks)
+                    .any(|task| {
+                        !task.reviews.is_empty()
+                            || !task.activity.is_empty()
+                            || task
+                                .steps
+                                .iter()
+                                .any(|action| action.due.is_some() || action.remind_at.is_some())
+                    }),
                 record: source.record,
                 state: source.state,
             });
@@ -583,13 +601,10 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             extra.other_expenses.clear();
             preview.kept += 1;
         }
-        if let Some(task) = &mut extra.task
-            && task.remind_at.is_some_and(|at| at <= now)
-        {
-            task.remind_at = None;
-            preview.expired_reminders += 1;
+        if let Some(task) = &mut extra.task {
+            preview.expired_reminders += task.clear_alarms_through(now);
         }
-        let mut state = entry.state;
+        let mut state = entry.state.clone();
         if occupied.set_aside && state.set_aside {
             state.set_aside = false;
             preview.kept += 1;
@@ -620,12 +635,24 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
                     due,
                     fired: false,
                 };
-                if reminders::replied(storage, &reminder, &mut own)? {
+                let answered = if state.required.is_empty() {
+                    reminders::replied(storage, &reminder, &mut own)?
+                } else {
+                    let review = reminders::audience(storage, found.message)?;
+                    if !reminders::matches_audience(&review, &state.required) {
+                        return Err(invalid());
+                    }
+                    reminders::confirmed(&review, &state.required)
+                };
+                if answered {
                     preview.answered += 1;
                 } else {
                     state.reply_due = Some(due);
                 }
             }
+        }
+        if state.reply_due.is_none() {
+            state.required.clear();
         }
         if extra == MessageRecord::default() && state.is_empty() {
             continue;
@@ -635,11 +662,11 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             message: found.message,
             task: extra.task.is_some(),
             expense: extra.expense.is_some(),
-            state,
+            state: state.clone(),
             reminder: extra
                 .task
                 .as_ref()
-                .is_some_and(|task| task.remind_at.is_some()),
+                .is_some_and(|task| task.next_alarm().is_some()),
         });
         changes.push(RecordChange {
             message: found.message,

@@ -141,19 +141,50 @@ impl Edit {
             && self.effective == model::task(row)
     }
 
+    /// Only the engine knows the exact second of a status change. An undo
+    /// must name that version, not a newer edit that happens to look similar.
+    async fn receipt(mut self, store: crate::store::Store) -> Self {
+        if let Some(task) = self.after.task.as_mut()
+            && (task.status == TaskStatus::Done)
+                != self
+                    .before
+                    .task
+                    .as_ref()
+                    .is_some_and(|t| t.status == TaskStatus::Done)
+            && let Ok(saved) = store.message_record(self.id).await
+            && let Some(event) = saved.task.as_ref().and_then(|t| t.activity.last())
+        {
+            // Never adopt unrelated changes. The engine's normal optimistic
+            // check will refuse undo if the rest of the record changed.
+            task.track_completion(self.before.task.as_ref(), event.at);
+        }
+        self
+    }
+
     fn restore(&self, now: i64) -> (MessageRecord, bool) {
         let mut record = self.before.clone();
         // An unchanged alarm may be due but still waiting for the reminder
         // worker. Preserve it. If it already fired the saved record no
         // longer matches `self.after`, so the engine rejects the stale undo.
-        if let Some(task) = &mut record.task
-            && task.remind_at.is_some_and(|at| at <= now)
-            && task.remind_at != self.after.task.as_ref().and_then(|after| after.remind_at)
-        {
-            task.remind_at = None;
-            return (record, true);
+        let mut expired = false;
+        if let Some(task) = &mut record.task {
+            let after = self.after.task.as_ref();
+            if task.remind_at.is_some_and(|at| at <= now)
+                && task.remind_at != after.and_then(|after| after.remind_at)
+            {
+                task.remind_at = None;
+                expired = true;
+            }
+            for (i, step) in task.steps.iter_mut().enumerate() {
+                if step.remind_at.is_some_and(|at| at <= now)
+                    && step.remind_at != after.and_then(|task| task.steps.get(i)?.remind_at)
+                {
+                    step.remind_at = None;
+                    expired = true;
+                }
+            }
         }
-        (record, false)
+        (record, expired)
     }
 }
 
@@ -343,7 +374,7 @@ pub(super) async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Messag
             .save_record(edit.id, edit.before.clone(), edit.after.clone())
             .await
         {
-            Ok(()) => saved.push(edit),
+            Ok(()) => saved.push(edit.receipt(state.store).await),
             Err(Message::Conflict | Message::NotFound) => {}
             Err(error) => problem = Some(error),
         }
@@ -537,6 +568,7 @@ mod tests {
             title: "Check quote".into(),
             person: "Lea".into(),
             done: false,
+            ..Default::default()
         };
         let record = |step| MessageRecord {
             task: Some(MailTask {

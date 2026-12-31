@@ -109,6 +109,120 @@ fn sync_events(rig: &Rig) -> Vec<Event> {
 }
 
 #[test]
+fn named_replies_ignore_cc_automatic_and_ambiguous_answers_and_keep_only_the_people_still_waiting()
+{
+    use crate::{
+        Engine, NewMessage, Storage, ThreadLinks,
+        testing::{Fixture, manual_sync},
+    };
+    use fluxmail_proto::{Correspondent, ReplyEvidence};
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let who = fx.account("ada@example.org").id;
+    let sent = fx.storage.seed_mailbox(who, "Sent", MailboxRole::Sent, 1);
+    let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let address = |name: &str| Correspondent {
+        address: format!("{name}@example.org"),
+        name: None,
+    };
+    let mut db = fx.storage.clone();
+    let request = NewMessage {
+        uid: 1,
+        date: 900,
+        from: Some(address("ada")),
+        to: vec![
+            address("bob"),
+            address("alice"),
+            address("ada"),
+            address("BOB"),
+        ],
+        cc: vec![address("cc")],
+        bcc: vec![address("secret")],
+        links: ThreadLinks {
+            message_id: Some("sent@example.org".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = db.insert_messages(sent, vec![request]).unwrap().added[0].id;
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let audience = || engine.reply_audience(id).unwrap();
+    let data = audience();
+    assert_eq!(data.recipients.len(), 2);
+    let set = |required| {
+        engine.execute(Command::SetReplyAudience {
+            expected: Box::new(data.clone()),
+            due: 1200,
+            required,
+        })
+    };
+    for excluded in ["cc", "secret", "ada", "unrelated"] {
+        assert!(set(vec![address(excluded).address]).is_err());
+    }
+    let required = vec![address("bob").address, address("alice").address];
+    set(required.clone()).unwrap();
+    assert!(matches!(set(vec![]), Err(Error::RecordChanged)));
+    let mut add = |uid, from: &str, more: &str| {
+        let mail = NewMessage {
+            uid,
+            date: 1100,
+            from: Some(address(from)),
+            links: ThreadLinks {
+                message_id: Some(format!("{uid}@example.org")),
+                in_reply_to: vec!["sent@example.org".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let id = db.insert_messages(inbox, vec![mail]).unwrap().added[0].id;
+        let raw = format!(
+            "From: {from}@example.org\r\nMessage-ID: <{uid}@example.org>\r\nIn-Reply-To: <sent@example.org>\r\n{more}\r\nThanks."
+        );
+        db.set_message_body(id, raw.into_bytes(), String::new())
+            .unwrap();
+        id
+    };
+    add(1, "cc", "");
+    let bob = add(2, "bob", "");
+    add(3, "alice", "Auto-Submitted: auto-replied\r\n");
+    let sibling = add(
+        4,
+        "alice",
+        "References: <sent@example.org> <3@example.org>\r\n",
+    );
+    let waiting = audience();
+    assert_eq!(waiting.required, required);
+    assert_eq!(waiting.recipients[0].evidence, ReplyEvidence::Answered(bob));
+    assert_eq!(
+        waiting.recipients[1].evidence,
+        ReplyEvidence::Check(sibling)
+    );
+    {
+        let mut storage = engine.shared.lock().unwrap();
+        let events = engine.subscribe();
+        fx.clock.set(1300);
+        super::check(&engine.shared, &mut storage).unwrap();
+        assert_eq!(
+            needed(&std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>()),
+            [id]
+        );
+        assert_eq!(storage.required_replies(id).unwrap(), required);
+    }
+    let alice = add(5, "alice", "");
+    assert_eq!(
+        audience().recipients[1].evidence,
+        ReplyEvidence::Answered(alice)
+    );
+    engine.set_reply_reminder(id, 1500).unwrap();
+    assert_eq!(audience().required, required);
+    let mut storage = engine.shared.lock().unwrap();
+    fx.clock.set(1600);
+    super::check(&engine.shared, &mut storage).unwrap();
+    assert!(storage.reply_reminders().unwrap().is_empty());
+    assert!(storage.required_replies(id).unwrap().is_empty());
+}
+
+#[test]
 fn a_reply_reminder_missed_while_closed_waits_for_a_listener_and_fires_once() {
     use crate::Engine;
     use crate::testing::{Fixture, manual_sync};

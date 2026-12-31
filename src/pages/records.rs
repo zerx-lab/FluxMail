@@ -8,6 +8,7 @@ mod related;
 mod replies;
 mod steps;
 pub(super) mod team;
+mod templates;
 
 use std::rc::Rc;
 
@@ -55,6 +56,7 @@ struct Request {
     subject: String,
     kind: Kind,
     checklist: Option<Rc<replies::Prepared>>,
+    source: Option<Rc<templates::Source>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -135,6 +137,7 @@ impl Records {
             subject: message.subject.clone(),
             kind,
             checklist: None,
+            source: templates::Source::of(self.store, message),
         }));
     }
 }
@@ -517,6 +520,7 @@ impl Fields {
                     project: team::read(self.project)?,
                     person: team::read(self.person)?,
                     steps: self.steps.get_untracked(),
+                    ..record.task.clone().unwrap_or_default()
                 };
                 if status == TaskStatus::Done && task.has_open_steps() {
                     return Err(Message::Label("office.action.unfinished"));
@@ -563,6 +567,8 @@ fn form(
         Kind::Expense => record.expense.is_some(),
     };
     let subject = request.subject;
+    let source = request.source.clone();
+    let applied = signal(false);
     let fields = Fields::new(kind, &record);
     let checklist = request.checklist;
     let from_replies = checklist.is_some();
@@ -586,6 +592,7 @@ fn form(
             return;
         }
         let before = record.clone();
+        let source = source.clone();
         let checklist = checklist.clone();
         let updated = match fields.record(draft.get_untracked(), kind, remove) {
             Ok(value) => value,
@@ -606,6 +613,17 @@ fn form(
                         "organizer.remove.detail",
                     )
                 };
+                let has_reviews = kind == Kind::Task
+                    && before
+                        .task
+                        .iter()
+                        .chain(&before.other_tasks)
+                        .any(|task| !task.reviews.is_empty());
+                let detail = if has_reviews {
+                    "office.decision.remove"
+                } else {
+                    detail
+                };
                 match ui::confirm_destructive(title, detail, remove_label).await {
                     Ok(true) => {}
                     answer => {
@@ -617,6 +635,19 @@ fn form(
             }
             if busy.try_get() != Some(true) || !state.matches_mailbox() {
                 return;
+            }
+            if !remove
+                && applied.get_untracked()
+                && let Some(source) = source
+            {
+                if let Err(problem) = source.verify(store).await {
+                    busy.try_set(false);
+                    error.try_set(Some(problem));
+                    return;
+                }
+                if busy.try_get() != Some(true) || !state.matches_mailbox() {
+                    return;
+                }
             }
             if !remove && let Some(review) = checklist {
                 if let Err(problem) = review.verify(store).await {
@@ -649,7 +680,7 @@ fn form(
     fn status_row(control: impl IntoElement) -> ui::Setting {
         ui::setting(tr("organizer.status")).field(control)
     }
-    let (options, related_dialog, steps_dialog) = match kind {
+    let (options, related_dialog, steps_dialog, template_dialog) = match kind {
         Kind::Task => {
             let labels = ui::form()
                 .row(status_row(status(
@@ -676,7 +707,7 @@ fn form(
                 related::review(store, request.account, id, fields, busy, labels);
             let labels = labels.footer(tr("organizer.team.local"));
             let (steps_row, steps_dialog) =
-                steps::review(store, request.account, fields.steps, busy, error);
+                steps::review(store, request.account, id, fields.steps, busy, error);
             let work = ui::form()
                 .row(steps_row)
                 .row(
@@ -701,12 +732,43 @@ fn form(
                     },
                 )
                 .footer(tr("organizer.task.hint"));
+            let (templates, template_dialog) =
+                templates::review(state, request.source, fields, busy, applied);
             let options = view()
                 .gap_3()
                 .child(labels)
+                .child(dynamic(move || {
+                    let count =
+                        draft.with(|record| record.task.as_ref().map(|task| task.reviews.len()))?;
+                    (count > 0)
+                        .then(|| ui::note(nsh_core::t!("office.decision.saved", count = count)))
+                }))
+                .child(dynamic(move || {
+                    let task = draft.with(|record| record.task.clone())?;
+                    let label = if let Some(event) = task.activity.last() {
+                        let times = ui::message_date(event.at)?;
+                        let key = if event.done {
+                            "office.week.completed"
+                        } else {
+                            "office.week.reopened"
+                        };
+                        nsh_core::t!(key, times = times)
+                    } else if task.status == TaskStatus::Done {
+                        nsh_core::t!("office.week.unknown_day")
+                    } else {
+                        return None;
+                    };
+                    Some(ui::note(label).into_element())
+                }))
                 .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
-                .child(work);
-            (options, Some(related_dialog), Some(steps_dialog))
+                .child(work)
+                .child(templates);
+            (
+                options,
+                Some(related_dialog),
+                Some(steps_dialog),
+                template_dialog,
+            )
         }
         Kind::Expense => {
             let receipt = ui::form()
@@ -748,7 +810,7 @@ fn form(
                 .child(receipt)
                 .child(matches::review(store, request.account, id, fields, busy))
                 .child(money);
-            (options, None, None)
+            (options, None, None, None)
         }
     };
     view()
@@ -824,6 +886,7 @@ fn form(
         ))
         .child(related_dialog)
         .child(steps_dialog)
+        .child(template_dialog)
 }
 
 #[cfg(test)]

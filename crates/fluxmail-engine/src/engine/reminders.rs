@@ -19,12 +19,32 @@ use super::Engine;
 use crate::shared::{Ctx, Locked, Shared};
 use crate::{Error, Storage};
 
+mod audience;
+pub(super) use audience::with_evidence;
+pub(super) use audience::{audience, confirmed, valid_required, visible as matches_audience};
+
 impl Engine {
     pub(super) fn reply_reminders(&self) -> Result<Vec<ReplyReminder>, Error> {
         Ok(self.shared.lock()?.reply_reminders()?)
     }
 
     pub(super) fn set_reply_reminder(&self, message: MessageId, due: i64) -> Result<(), Error> {
+        self.set_reply_audience(message, due, None)
+    }
+
+    pub(super) fn reply_audience(
+        &self,
+        message: MessageId,
+    ) -> Result<fluxmail_proto::ReplyAudience, Error> {
+        audience(&*self.shared.lock()?, message)
+    }
+
+    pub(super) fn set_reply_audience(
+        &self,
+        message: MessageId,
+        due: i64,
+        selection: Option<(&fluxmail_proto::ReplyAudience, &[String])>,
+    ) -> Result<(), Error> {
         {
             let mut storage = self.shared.lock()?;
             if due <= self.shared.clock.now() {
@@ -45,13 +65,30 @@ impl Engine {
                     "only a sent message can have a reply reminder".to_owned(),
                 ));
             }
+            if let Some((expected, required)) = selection {
+                let now = audience(&*storage, message)?;
+                if &now != expected {
+                    return Err(Error::RecordChanged);
+                }
+                if !valid_required(required)
+                    || !audience::visible(&now, required)
+                    || confirmed(&now, required)
+                {
+                    return Err(Error::InvalidReminder(
+                        "check the people still expected to reply".to_owned(),
+                    ));
+                }
+            }
             crate::ops::ensure_durable(&*storage, &[message])?;
-            storage.put_reply_reminder(&ReplyReminder {
-                message,
-                account: summary.account,
-                due,
-                fired: false,
-            })?;
+            storage.put_reply_reminder_for(
+                &ReplyReminder {
+                    message,
+                    account: summary.account,
+                    due,
+                    fired: false,
+                },
+                selection.map(|(_, required)| required),
+            )?;
             let waiting = FollowUp {
                 due: Some(due),
                 completed: None,
@@ -152,6 +189,10 @@ pub(super) fn replied(
     let Some(sent) = storage.summaries(&[reminder.message])?.into_iter().next() else {
         return Ok(false);
     };
+    let required = storage.required_replies(reminder.message)?;
+    if !required.is_empty() {
+        return Ok(confirmed(&audience::inspect(storage, &sent)?, &required));
+    }
     let addresses = own_addresses(storage, sent.account, own)?;
     Ok(storage
         .thread(sent.thread)?

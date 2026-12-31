@@ -47,7 +47,16 @@ impl Owner {
             {
                 items.push(Item {
                     title: super::action_label(&step.title),
-                    due: due.clone(),
+                    due: step
+                        .due
+                        .and_then(|at| jiff::Timestamp::from_second(at).ok())
+                        .map(|stamp| {
+                            stamp
+                                .to_zoned_datetime(ui::local_zone())
+                                .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| due.clone()),
                     subject: subject.clone(),
                 });
             }

@@ -103,7 +103,7 @@ impl StorageData {
                 .record
                 .task
                 .as_ref()
-                .is_some_and(|task| task.remind_at.is_some());
+                .is_some_and(|task| task.next_alarm().is_some());
             self.give_back(id, &kept.record, kept.unsubscribe_requested_at);
         }
         !kept.is_empty()

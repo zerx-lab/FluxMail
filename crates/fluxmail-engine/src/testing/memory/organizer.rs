@@ -172,8 +172,11 @@ fn rank(row: &OrganizerItem, view: &OrganizerView) -> Option<i64> {
         TaskFilter::DueAfter(at) => (active && due? > at).then(|| order(due)),
         TaskFilter::Week { start, end } => {
             let range = start..end;
-            (task.is_some()
-                && (range.contains(&m.date) || due.is_some_and(|at| range.contains(&at))))
+            task.is_some_and(|task| {
+                range.contains(&m.date)
+                    || due.is_some_and(|at| range.contains(&at))
+                    || task.active_during(start, end)
+            })
             .then_some(m.date)
         }
         TaskFilter::Undated => (active && due.is_none()).then_some(m.date),

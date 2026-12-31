@@ -58,6 +58,7 @@ mod organizer;
 mod protocol;
 mod reminder;
 mod retention;
+mod review;
 mod rules;
 mod screening;
 mod search;
@@ -152,12 +153,15 @@ pub use organizer::{
     LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
     OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT, RecordAddition,
     RecordArchive, RecordImport, RecordState, RecordStateCounts, SubscriptionFilter,
-    SubscriptionKey, TaskFilter, TaskLabelField, TaskStatus, TaskStep, TaskStepChange,
-    TaskStepSelection,
+    SubscriptionKey, TaskActivity, TaskFilter, TaskLabelField, TaskStatus, TaskStep,
+    TaskStepChange, TaskStepSelection,
 };
 pub use protocol::{Command, Event, Query, Response};
-pub use reminder::ReplyReminder;
+pub use reminder::{ReplyAudience, ReplyEvidence, ReplyRecipient, ReplyReminder};
 pub use retention::{RetentionAction, RetentionPolicy};
+pub use review::{
+    ReviewDecision, ReviewEdit, ReviewKey, ReviewMail, ReviewPerson, ReviewRegister, ReviewVersion,
+};
 pub use rules::{
     MatchKind, Rule, RuleAction, RuleCondition, RuleHost, RuleSet, TextMatch, Vacation,
 };

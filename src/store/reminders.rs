@@ -1,10 +1,31 @@
 //! Reply reminders for sent messages, and snoozing a message until a time.
 
-use fluxmail_proto::{Command, MessageId, ReplyReminder};
+use fluxmail_proto::{Command, MessageId, Query, ReplyAudience, ReplyReminder, Response};
 
 use super::{Message, Store};
 
 impl Store {
+    pub(crate) async fn reply_audience(self, message: MessageId) -> Result<ReplyAudience, Message> {
+        match self.request(Query::ReplyAudience(message)).await? {
+            Response::ReplyAudience(data) if data.message == message => Ok(data),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn require_replies(
+        self,
+        expected: ReplyAudience,
+        due: i64,
+        required: Vec<String>,
+    ) -> Result<(), Message> {
+        self.send(Command::SetReplyAudience {
+            expected: Box::new(expected),
+            due,
+            required,
+        })
+        .await
+    }
+
     /// How many reminders have fired and wait for follow-up (tracked).
     pub(crate) fn fired_reminders(self) -> u32 {
         self.reply_reminders.with(|reminders| {

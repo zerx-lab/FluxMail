@@ -2481,12 +2481,19 @@ impl Storage for SqliteStorage {
         self.worker.run(reminders::list)
     }
 
-    fn put_reply_reminder(
+    fn put_reply_reminder_for(
         &mut self,
         reminder: &fluxmail_proto::ReplyReminder,
+        required: Option<&[String]>,
     ) -> Result<(), StorageError> {
         let reminder = *reminder;
-        self.worker.run(move |db| reminders::put(db, &reminder))
+        let required = required.map(<[String]>::to_vec);
+        self.worker
+            .run(move |db| reminders::put(db, &reminder, required.as_deref()))
+    }
+
+    fn required_replies(&self, message: MessageId) -> Result<Vec<String>, StorageError> {
+        self.worker.run(move |db| reminders::required(db, message))
     }
 
     fn delete_reply_reminder(&mut self, message: MessageId) -> Result<bool, StorageError> {

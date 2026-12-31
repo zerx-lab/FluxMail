@@ -46,7 +46,7 @@ pub enum TaskLabelField {
     StepOwner,
 }
 
-/// One action in a local follow-up, sharing its due date and reminder.
+/// One action in a local follow-up. Its deadline and alarm are independent.
 /// The person is a private label, not an address or an assignment.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TaskStep {
@@ -55,6 +55,10 @@ pub struct TaskStep {
     pub person: String,
     #[serde(default)]
     pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<i64>,
 }
 
 impl TaskStep {
@@ -86,6 +90,14 @@ impl TaskStep {
         !self.title.is_empty()
             && valid_line(&self.title, Self::MAX_TITLE)
             && MailTask::valid_label(&self.person)
+            && self
+                .due
+                .is_none_or(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
+            && self.remind_at.is_none_or(|at| {
+                !self.done
+                    && (-62_135_596_800..=253_402_300_799).contains(&at)
+                    && self.due.is_none_or(|end| at <= end)
+            })
     }
 }
 
@@ -134,11 +146,22 @@ impl TaskStepSelection {
             previous = Some(index);
             match change {
                 TaskStepChange::Assign(name) => action.person.clone_from(name),
-                TaskStepChange::Complete => action.done = true,
+                TaskStepChange::Complete => {
+                    action.done = true;
+                    action.remind_at = None;
+                }
             }
         }
         Some(task)
     }
+}
+
+/// A locally observed change of completion. Existing work with no recorded
+/// event has an unknown completion date, never the message date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TaskActivity {
+    pub at: i64,
+    pub done: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -158,10 +181,61 @@ pub struct MailTask {
     pub note: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<TaskStep>,
+    /// In write order. Only the engine stamps transitions on ordinary edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<TaskActivity>,
+    /// Local decisions are edited only through the version review command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<crate::ReviewVersion>,
 }
 
 impl MailTask {
     pub const MAX_STEPS: usize = 50;
+    pub const MAX_ACTIVITY: usize = 256;
+
+    /// Keep a bounded journal, including repeated reopenings during one
+    /// week. Time stamps can go backwards after changing the device clock.
+    pub fn track_completion(&mut self, previous: Option<&Self>, now: i64) {
+        self.activity.clear();
+        if let Some(previous) = previous {
+            self.activity.clone_from(&previous.activity);
+        }
+        let done = self.status == TaskStatus::Done;
+        if done != previous.is_some_and(|old| old.status == TaskStatus::Done) {
+            if self.activity.len() >= Self::MAX_ACTIVITY {
+                self.activity.remove(0);
+            }
+            self.activity.push(TaskActivity { at: now, done });
+        }
+    }
+
+    pub fn active_during(&self, start: i64, end: i64) -> bool {
+        self.activity
+            .iter()
+            .any(|event| (start..end).contains(&event.at))
+    }
+
+    /// The storage index tracks a single next wake-up per message. Removing
+    /// the first alarm must leave later ones available for the next pass.
+    pub fn next_alarm(&self) -> Option<i64> {
+        self.remind_at
+            .into_iter()
+            .chain(self.steps.iter().filter_map(|step| step.remind_at))
+            .min()
+    }
+
+    pub fn clear_alarms_through(&mut self, until: i64) -> u32 {
+        let mut removed = 0;
+        for alarm in std::iter::once(&mut self.remind_at)
+            .chain(self.steps.iter_mut().map(|step| &mut step.remind_at))
+        {
+            if alarm.is_some_and(|at| at <= until) {
+                *alarm = None;
+                removed += 1;
+            }
+        }
+        removed
+    }
 
     pub fn has_open_steps(&self) -> bool {
         self.steps.iter().any(|step| !step.done)
@@ -301,7 +375,7 @@ pub const RECORD_ARCHIVE_LIMIT: u32 = 8 * 1024 * 1024;
 
 /// Local actions that can exist without a task or a receipt. Only a
 /// pending reply reminder can be carried to another device.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RecordState {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -310,6 +384,9 @@ pub struct RecordState {
     pub snoozed_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_due: Option<i64>,
+    /// A nonempty list requires a verified answer from each visible To recipient.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
 }
 
 impl RecordState {
@@ -403,9 +480,9 @@ pub enum TaskFilter {
     /// Open or waiting, due strictly after the supplied second.
     DueAfter(i64),
     /// Project report only. Match a primary task in any current status
-    /// whose message date or effective deadline is in [start, end). These
-    /// are local week boundaries expressed in Unix seconds, not completion
-    /// timestamps. Requires a TeamTasks view, one account and a named project.
+    /// whose message, effective deadline, completion or reopening falls
+    /// in [start, end). Local week boundaries expressed in Unix seconds.
+    /// Requires a TeamTasks view, one account and a named project.
     Week {
         start: i64,
         end: i64,
@@ -716,6 +793,7 @@ mod tests {
             title: "Review".into(),
             person: "\u{200b}".into(),
             done: false,
+            ..Default::default()
         };
         assert!(old.is_valid());
     }
@@ -838,11 +916,13 @@ mod tests {
             title: "定稿".into(),
             person: "Chen".into(),
             done: true,
+            ..Default::default()
         };
         let second = TaskStep {
             title: "分发".into(),
             person: "Kai".into(),
             done: false,
+            ..Default::default()
         };
         let mut task = MailTask {
             steps: vec![first, second],

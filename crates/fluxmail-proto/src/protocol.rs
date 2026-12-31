@@ -162,6 +162,8 @@ pub enum Query {
         text: String,
     },
     MessageRecord(MessageId),
+    /// Review versions and locally available evidence for the sent request.
+    ReviewRegister(MessageId),
     RecordArchive(AccountId),
     /// Independently importable JSON documents of at most 240 KiB each.
     /// Keeps all folders of a message together under the usual account limit.
@@ -777,6 +779,8 @@ pub enum Query {
     },
     /// The reply reminders, soonest first.
     ReplyReminders,
+    /// Visible To recipients and local reply evidence on one sent message.
+    ReplyAudience(MessageId),
     /// The retention policies, by folder.
     RetentionPolicies,
     /// A read-only run of the same selection used for scheduled cleanup.
@@ -1033,6 +1037,7 @@ pub enum Response {
     ContactMergeReview(#[debug(skip)] crate::ContactMergeReview),
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
+    ReplyAudience(crate::ReplyAudience),
     RetentionPolicies(Vec<RetentionPolicy>),
     RetentionPreview {
         count: u32,
@@ -1051,6 +1056,7 @@ pub enum Response {
     Organizer(crate::OrganizerPage),
     TaskLabels(Vec<String>),
     MessageRecord(crate::MessageRecord),
+    ReviewRegister(crate::ReviewRegister),
     RecordArchive(crate::RecordArchive),
     RecordArchiveParts(Vec<crate::RecordArchive>),
     RecordImportPreview(crate::RecordImport),
@@ -1321,6 +1327,11 @@ pub enum Command {
     Snooze {
         messages: Vec<MessageId>,
         until: Option<i64>,
+    },
+    /// Add a version or explicitly record an individual decision.
+    SaveMailReview {
+        expected: Box<crate::ReviewRegister>,
+        change: crate::ReviewEdit,
     },
     /// Keep private notes, task state and receipt details on this device.
     /// Reject stale edits instead of overwriting a change from another window.
@@ -2327,6 +2338,14 @@ pub enum Command {
     SetReplyReminder {
         message: MessageId,
         due: i64,
+    },
+    /// Set or explicitly replace the reviewed audience. An empty list
+    /// restores the ordinary any-reply mode.
+    SetReplyAudience {
+        expected: Box<crate::ReplyAudience>,
+        due: i64,
+        #[debug(skip)]
+        required: Vec<String>,
     },
     /// Takes back a reminder, and the follow-up date it set. Refused when
     /// the message has no reminder. Answered with

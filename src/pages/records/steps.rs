@@ -3,6 +3,7 @@
 
 mod filter;
 mod paste;
+mod sheet;
 
 use super::{AccountId, MailTask, Message, Store, TaskLabelField, TaskStep, Variant, team, tr, ui};
 use crate::ui::ButtonSize;
@@ -13,6 +14,8 @@ enum Page {
     List,
     Edit(Option<usize>),
     Paste,
+    Map,
+    Choose,
 }
 
 fn display_title(step: &TaskStep) -> String {
@@ -26,6 +29,10 @@ fn display_title(step: &TaskStep) -> String {
 #[derive(Clone, Copy)]
 struct Editor {
     store: Store,
+    message: fluxmail_proto::MessageId,
+    text: Signal<String>,
+    columns: Signal<sheet::Columns>,
+    sheet: Signal<Option<std::rc::Rc<crate::csv::Table>>>,
     account: AccountId,
     page: Signal<Page>,
     rows: Signal<Vec<TaskStep>>,
@@ -37,6 +44,7 @@ struct Editor {
 pub(super) fn review(
     store: Store,
     account: AccountId,
+    message: fluxmail_proto::MessageId,
     steps: Signal<Vec<TaskStep>>,
     busy: Signal<bool>,
     problem: Signal<Option<Message>>,
@@ -68,18 +76,21 @@ pub(super) fn review(
             let editor = Editor {
                 store,
                 account,
+                message,
+                text: signal(String::new()),
+                columns: signal(sheet::Columns::new(&[])),
+                sheet: signal(None),
                 page: signal(Page::List),
                 rows: signal(steps.get_untracked()),
                 filters: filter::Filters::new(),
                 cursor: signal(0),
                 removed: signal(None),
             };
-            let close = move || {
-                if editor.page.get_untracked() == Page::List {
-                    open.set(false);
-                } else {
-                    editor.page.set(Page::List);
-                }
+            let close = move || match editor.page.get_untracked() {
+                Page::List => open.set(false),
+                Page::Choose => editor.page.set(Page::Map),
+                Page::Map => editor.page.set(Page::Paste),
+                _ => editor.page.set(Page::List),
             };
             let apply = move || {
                 batch(|| {
@@ -103,6 +114,8 @@ pub(super) fn review(
                         Page::List => editor.list(close, apply).into_element(),
                         Page::Edit(index) => editor.edit(index, close).into_element(),
                         Page::Paste => editor.paste(close).into_element(),
+                        Page::Map => editor.mapping().into_element(),
+                        Page::Choose => editor.choose().into_element(),
                     })
                 }));
             ui::modal(
@@ -124,6 +137,8 @@ impl Page {
             Self::Edit(None) => "office.action.add",
             Self::Edit(Some(_)) => "office.action.edit",
             Self::Paste => "office.paste.title",
+            Self::Map => "office.sheet.map",
+            Self::Choose => "office.sheet.review",
         }
     }
 }
@@ -155,7 +170,11 @@ impl Editor {
                     .child(
                         ui::button(Variant::Outline, tr("office.paste.open"))
                             .disabled(move || self.full())
-                            .on_press(move || self.page.set(Page::Paste)),
+                            .on_press(move || {
+                                self.text.set(String::new());
+                                self.sheet.set(None);
+                                self.page.set(Page::Paste);
+                            }),
                     )
                     .child(self.filters.toggle(self.rows))
                     .child(when(
@@ -310,6 +329,9 @@ impl Editor {
                 self.rows.update(|rows| {
                     if let Some(step) = rows.get_mut(index) {
                         step.done = !step.done;
+                        if step.done {
+                            step.remind_at = None;
+                        }
                     }
                 })
             },
@@ -341,6 +363,22 @@ impl Editor {
                     }))
                     .child(dynamic(move || {
                         let step = self.rows.with(|rows| rows.get(index).cloned())?;
+                        let lines = [
+                            step.due
+                                .and_then(ui::message_date)
+                                .map(|date| nsh_core::t!("organizer.due", date = date)),
+                            step.remind_at
+                                .and_then(ui::message_date)
+                                .map(|time| nsh_core::t!("organizer.task.alarm_at", time = time)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                        (!lines.is_empty())
+                            .then(|| ui::caption(move || lines.join(" · ")).into_element())
+                    }))
+                    .child(dynamic(move || {
+                        let step = self.rows.with(|rows| rows.get(index).cloned())?;
                         let person = step.person;
                         (!person.is_empty()).then(|| {
                             ui::caption(move || {
@@ -368,6 +406,8 @@ impl Editor {
         let title = signal(old.title.clone());
         let person = signal(old.person.clone());
         let done = signal(old.done);
+        let deadline = signal(old.due);
+        let alarm = signal(old.remind_at);
         let problem = signal(None::<Message>);
         let save = move || {
             // A pre-existing unreadable field may be left untouched while
@@ -383,10 +423,24 @@ impl Editor {
                     }
                 }
             };
+            let due = deadline.get_untracked();
+            let remind_at = alarm.get_untracked().filter(|_| !done.get_untracked());
+            if let Some(at) = remind_at {
+                if due.is_some_and(|end| at > end) {
+                    problem.set(Some(Message::Label("organizer.task.after_due")));
+                    return;
+                }
+                if ui::now_seconds().is_some_and(|now| at <= now) {
+                    problem.set(Some(Message::Label("organizer.task.past")));
+                    return;
+                }
+            }
             let item = TaskStep {
                 title: title.get_untracked().trim().to_owned(),
                 person,
                 done: done.get_untracked(),
+                due,
+                remind_at,
             };
             if !item.is_valid()
                 || (item.title != old.title && !TaskStep::has_visible_text(&item.title))
@@ -453,7 +507,33 @@ impl Editor {
                                 move || done.get(),
                                 move |value| done.set(value),
                             ))
-                            .child(remove),
+                            .child(remove)
+                            .child(
+                                ui::form()
+                                    .row(
+                                        ui::date_time_field(
+                                            "office.step_time.due",
+                                            deadline,
+                                            "calendar.pick_time",
+                                        )
+                                        .past()
+                                        .clearable()
+                                        .inline(),
+                                    )
+                                    .row_when(
+                                        move || !done.get(),
+                                        move || {
+                                            ui::date_time_field(
+                                                "office.step_time.alarm",
+                                                alarm,
+                                                "organizer.task.no_alarm",
+                                            )
+                                            .clearable()
+                                            .inline()
+                                        },
+                                    )
+                                    .footer(tr("office.step_time.hint")),
+                            ),
                     ),
             )
             .child(dynamic(move || {
