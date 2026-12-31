@@ -81,9 +81,9 @@ fn valid(hold: &CalendarHold, now: i64) -> bool {
             .all(|(a, b)| a.end <= b.start)
 }
 
-/// Re-read real calendar rows after the review dialog. Use each slot's
-/// own window so a meeting proposed for next year cannot make us expand
-/// a year of daily occurrences. Whole-day boundaries are civil midnights.
+/// Re-read the calendar after review. Nearby proposals share the extra
+/// day on each side needed for civil midnights. Keep distant proposals
+/// separate so we never expand recurrences throughout a long gap.
 fn available(
     storage: &Locked<'_>,
     holds: &[CalendarHold],
@@ -104,7 +104,19 @@ fn available(
         {
             return Ok(false);
         }
-        let (left, right) = (from.saturating_sub(DAY), to.saturating_add(DAY));
+    }
+    let window = |slot: &CalendarSlot| {
+        let (from, to) = slot.span();
+        (from.saturating_sub(DAY), to.saturating_add(DAY))
+    };
+    for group in slots.chunk_by(|a, b| window(a).1 >= window(b).0) {
+        // Meeting times are ordered, but their travel buffers need not be.
+        let (left, right) = group
+            .iter()
+            .map(window)
+            .fold((i64::MAX, i64::MIN), |(left, right), (from, to)| {
+                (left.min(from), right.max(to))
+            });
         for event in storage.calendar_events(left, right)? {
             let Some(calendar) = calendars
                 .iter()
@@ -124,7 +136,7 @@ fn available(
                 } else {
                     (item.start, item.end)
                 };
-                if !item.blocks_time(None) || !slot.overlaps(start, end) {
+                if !item.blocks_time(None) || !group.iter().any(|slot| slot.overlaps(start, end)) {
                     continue;
                 }
                 if let Some(account) = calendar.account

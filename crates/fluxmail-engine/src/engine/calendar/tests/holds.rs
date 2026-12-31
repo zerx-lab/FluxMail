@@ -301,3 +301,67 @@ fn expiry_covers_the_longest_gap_but_never_extends_the_chosen_deadline() {
     fx.clock.set(offer.expires);
     assert!(held(&app).is_empty());
 }
+
+#[test]
+fn reservations_keep_gaps_and_recheck_a_distant_series_at_local_midnight() {
+    let (fx, engine) = engine();
+    let mut proposal = offer(&fx);
+    let day = 86_400;
+    let midnight = (fx.clock.now().div_euclid(day) + 3) * day;
+    let shanghai = midnight - 8 * 3600;
+    let slot = |start| CalendarSlot {
+        start,
+        end: start + 1800,
+        before: 300,
+        after: 300,
+    };
+    let near = slot(shanghai - 7200);
+    let later = slot(shanghai - 2100);
+    let far = slot(shanghai + 364 * day - 2100);
+    proposal.slots = vec![near, later, far];
+    let meeting = CalendarEventDraft {
+        transparent: None,
+        id: None,
+        recurrence_id: None,
+        calendar: local_calendar(&engine),
+        summary: "Between alternatives".into(),
+        description: None,
+        location: None,
+        start: at(near.span().1),
+        end: Some(at(later.span().0)),
+        recurrence: None,
+        exdates: vec![],
+        overrides: vec![],
+        reminders: vec![],
+        attendees: vec![],
+        message: None,
+    };
+    for draft in [
+        meeting.clone(),
+        CalendarEventDraft {
+            summary: "Weekly closure".into(),
+            start: EventTime {
+                all_day: true,
+                ..at(midnight)
+            },
+            end: None,
+            recurrence: Some("FREQ=WEEKLY;COUNT=53".into()),
+            ..meeting
+        },
+    ] {
+        engine
+            .execute(Command::SaveCalendarEvent { draft })
+            .unwrap();
+    }
+    for index in [1, 2] {
+        let mut overlap = proposal.clone();
+        overlap.slots.get_mut(index).unwrap().after += 1;
+        assert!(matches!(
+            add(&engine, &overlap),
+            Err(Error::CalendarChanged)
+        ));
+    }
+    assert!(held(&engine).is_empty());
+    add(&engine, &proposal).unwrap();
+    assert_eq!(held(&engine).first().unwrap().slots, proposal.slots);
+}
