@@ -118,6 +118,10 @@ pub enum AttachmentOrder {
 #[serde(default)]
 pub struct AttachmentFilter {
     pub account: Option<AccountId>,
+    /// Restrict the catalog to this stored message, applying all other
+    /// predicates to its files. Archived stand-ins are not stored messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<MessageId>,
     /// Each term must occur in the message context or in the same filename.
     #[debug(skip)]
     pub query: String,

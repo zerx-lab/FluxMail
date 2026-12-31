@@ -117,8 +117,7 @@ impl Catalog {
 
     fn page(
         &mut self,
-        scope: Option<AccountId>,
-        query: &str,
+        filter: &fluxmail_proto::AttachmentFilter,
         offset: u32,
         limit: u32,
     ) -> AttachmentResults {
@@ -135,12 +134,15 @@ impl Catalog {
             .messages
             .iter()
             .filter_map(|(id, names)| {
+                if filter.message.is_some_and(|message| message.get() != *id) {
+                    return None;
+                }
                 let account = if self.other_account_message == Some(*id) {
                     AccountId::new(2)
                 } else {
                     ACCOUNT
                 };
-                if scope.is_some_and(|wanted| account != wanted) {
+                if filter.account.is_some_and(|wanted| account != wanted) {
                     return None;
                 }
                 let attachments: Vec<_> = names
@@ -150,7 +152,7 @@ impl Catalog {
                     .collect();
                 let matched: Vec<_> = attachments
                     .iter()
-                    .filter(|file| file.name.as_ref().unwrap().contains(query))
+                    .filter(|file| file.name.as_ref().unwrap().contains(&filter.query))
                     .map(|file| file.part.clone())
                     .collect();
                 (!matched.is_empty()).then(|| AttachmentMatch {
@@ -172,8 +174,8 @@ impl Catalog {
             })
             .collect();
         let mut hits = hits;
-        if scope.is_none_or(|wanted| wanted == ACCOUNT) {
-            hits.extend(OLD_MAIL.with_borrow(|old| old.listed(self, query)));
+        if filter.message.is_none() && filter.account.is_none_or(|wanted| wanted == ACCOUNT) {
+            hits.extend(OLD_MAIL.with_borrow(|old| old.listed(self, &filter.query)));
         }
         let end = offset + limit;
         AttachmentResults {
@@ -418,7 +420,7 @@ impl Backend for Scripted {
                     }
                     let (page, delay) = CATALOG.with_borrow_mut(|catalog| {
                         (
-                            catalog.page(filter.account, &filter.query, offset, limit),
+                            catalog.page(&filter, offset, limit),
                             std::mem::take(&mut catalog.delay_next_page),
                         )
                     });
@@ -1215,6 +1217,48 @@ fn new_mail_does_not_fail_a_batch_and_lost_files_are_counted() {
         .unwrap();
     assert_eq!(names(rest.path()), ["a.txt", "slow-b.txt"]);
     app.wait_for("2 selected").unwrap();
+}
+
+#[test]
+fn saving_one_selected_message_does_not_page_through_newer_mail() {
+    let output = tempdir().unwrap();
+    let selected = ["slow-report.txt", "summary.txt"];
+    let mut app = center(&[(1004, &selected)]).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.wait_for("2 selected").unwrap();
+    let letters: Vec<_> = (1..=2004)
+        .rev()
+        .map(|id| {
+            let files: &[&str] = if id == 1004 {
+                &selected
+            } else if id == 2004 {
+                &["newest.txt"]
+            } else {
+                &["other.txt"]
+            };
+            (id, files)
+        })
+        .collect();
+    app.send_host_event("mail", serde_json::to_string(&letters).unwrap().into())
+        .unwrap();
+    app.wait_for(&preview("newest.txt")).unwrap();
+    app.wait_for("2 selected").unwrap();
+    app.run_for(SEARCH).unwrap();
+    send(&mut app, "count-queries").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    app.run_for(DOWNLOAD / 3).unwrap();
+    send(&mut app, "report-queries").unwrap();
+    app.wait_for("Result pages: 1, scans: 0").unwrap();
+    app.wait_for("Saved 2 attachments").unwrap();
+    assert_eq!(names(output.path()), selected);
+    for name in selected {
+        assert_eq!(
+            std::fs::read(output.path().join(name)).unwrap(),
+            content(name)
+        );
+    }
 }
 
 #[test]

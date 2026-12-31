@@ -414,7 +414,17 @@ pub trait Storage: Send {
     fn message_files(
         &self,
         message: MessageId,
-    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError>;
+    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError> {
+        let filter = fluxmail_proto::AttachmentFilter {
+            message: Some(message),
+            ..Default::default()
+        };
+        Ok(self
+            .attachment_results(&filter, 0, 1)?
+            .groups
+            .pop()
+            .filter(|hit| hit.group.message.id == message))
+    }
 
     /// Message changes only. Filling a derived entry, or the caches it is made
     /// from, changes the result revision but must not start another pass.

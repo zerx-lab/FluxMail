@@ -5249,6 +5249,7 @@ mod tests {
         round_trip(&Event::AttachmentUsageChanged);
         round_trip(&Query::AttachmentResults {
             filter: crate::AttachmentFilter {
+                message: Some(MessageId::new(314)),
                 query: "成本 budget".into(),
                 dates: Some((-1, 1)),
                 sent: Some(false),

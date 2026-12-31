@@ -130,13 +130,14 @@ impl Engine {
         }
         let filter = AttachmentFilter {
             account: Some(message.account),
+            message: Some(message.id),
             dates: Some((message.date, message.date)),
             ..AttachmentFilter::default()
         };
         let listed = self
             .shared
             .lock()?
-            .attachment_results(&filter, 0, Self::MAX_PAGE_SIZE)?
+            .attachment_results(&filter, 0, 1)?
             .groups
             .into_iter()
             .find(|listed| listed.group.message.id == message.id);
