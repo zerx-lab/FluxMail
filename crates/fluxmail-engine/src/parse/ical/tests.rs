@@ -908,8 +908,9 @@ fn exported_at(name: &str, walls: &[i64]) -> String {
     String::from_utf8(crate::invites::write_file("", &events).unwrap()).unwrap()
 }
 
-/// The `STANDARD` and `DAYLIGHT` parts of `file`, each with its start and rule.
-fn observances(file: &str) -> Vec<(String, String, Option<String>)> {
+/// The `STANDARD` and `DAYLIGHT` parts of `file`, each with its start, rule and
+/// the offset it changes to.
+fn observances(file: &str) -> Vec<(String, String, Option<String>, String)> {
     let roots = components(file.as_bytes()).unwrap();
     let zone = roots[0].children("VTIMEZONE").next().unwrap();
     zone.children
@@ -919,6 +920,7 @@ fn observances(file: &str) -> Vec<(String, String, Option<String>)> {
                 part.name.clone(),
                 part.line("DTSTART").unwrap().value.clone(),
                 part.line("RRULE").map(|line| line.value.clone()),
+                part.line("TZOFFSETTO").unwrap().value.clone(),
             )
         })
         .collect()
@@ -979,7 +981,7 @@ fn a_written_zone_names_its_yearly_rules() {
             "{berlin:?}"
         );
     }
-    let latest = |parts: &[(String, String, Option<String>)]| {
+    let latest = |parts: &[(String, String, Option<String>, String)]| {
         parts
             .iter()
             .filter(|part| part.0 == "STANDARD")
@@ -1008,4 +1010,23 @@ fn a_written_zone_names_its_yearly_rules() {
     );
     assert_eq!(latest(&mexico).1, "20221030T020000");
     assert_eq!(latest(&mexico).2, None);
+    // Whether the last change went to summer or standard time, and whether
+    // others look like it.
+    for (name, walls, offset) in [
+        ("Europe/Istanbul", vec![utc(2026, 6, 1, 9, 0)], "+0300"),
+        ("America/Vancouver", vec![utc(2027, 1, 15, 9, 0)], "-0700"),
+        (
+            "America/Sao_Paulo",
+            vec![utc(2015, 6, 1, 9, 0), utc(2026, 6, 1, 9, 0)],
+            "-0300",
+        ),
+    ] {
+        let parts = observances(&exported_at(name, &walls));
+        let held = latest(&parts);
+        assert_eq!(
+            (held.2.as_deref(), held.3.as_str()),
+            (None, offset),
+            "{name}: {parts:?}"
+        );
+    }
 }

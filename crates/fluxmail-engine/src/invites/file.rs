@@ -211,25 +211,27 @@ fn definition(out: &mut String, name: &str, (first, last): (i64, i64)) -> Option
     for (run, mut onsets) in runs {
         let open = run.last.year() >= open_year;
         // Once changes are over, the last one stands alone, so that what
-        // holds since has the latest start.
-        let over = !open && !run.summer && final_change == Some(run.last_at);
-        let alone = if over { onsets.pop() } else { None };
-        let kind = (run.summer, run.from, run.to);
-        let key = (run.summer, run.from.seconds(), run.to.seconds());
-        let mut by_date = |onsets: Vec<String>| {
+        // holds since has the latest start. It is the standard time from
+        // then on, though a zone that stayed on summer time calls it that.
+        if !open
+            && final_change == Some(run.last_at)
+            && let Some(last) = onsets.pop()
+        {
+            observance(out, (false, run.from, run.to), &[last], None)?;
+        }
+        if onsets.is_empty() {
+            continue;
+        }
+        if run.changes > 1 && rules < MAX_RULES {
+            rules += 1;
+            let kind = (run.summer, run.from, run.to);
+            observance(out, kind, &onsets, run.rule(open).as_deref())?;
+        } else {
+            let key = (run.summer, run.from.seconds(), run.to.seconds());
             let entry = dated
                 .entry(key)
                 .or_insert_with(|| (run.from, run.to, Vec::new()));
             entry.2.extend(onsets);
-        };
-        if let Some(alone) = alone {
-            by_date(vec![alone]);
-        }
-        if run.changes > 1 && rules < MAX_RULES {
-            rules += 1;
-            observance(out, kind, &onsets, run.rule(open).as_deref())?;
-        } else {
-            by_date(onsets);
         }
     }
     for ((summer, ..), (from, to, mut onsets)) in dated {
