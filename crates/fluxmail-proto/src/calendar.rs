@@ -15,6 +15,55 @@ id!(
     CalendarEventId
 );
 
+/// A proposed meeting with private buffers. All values are UTC seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSlot {
+    pub start: i64,
+    pub end: i64,
+    pub before: u16,
+    pub after: u16,
+}
+
+impl CalendarSlot {
+    pub fn span(self) -> (i64, i64) {
+        (
+            self.start.saturating_sub(i64::from(self.before)),
+            self.end.saturating_add(i64::from(self.after)),
+        )
+    }
+
+    pub fn overlaps(self, from: i64, to: i64) -> bool {
+        let (start, end) = self.span();
+        start < to && end > from
+    }
+}
+
+/// Local availability reservation. Two to five alternatives become one
+/// protected time when the writer decides. None of this is an event or a
+/// message, so exports, alarms and outgoing draft bodies never include it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarHold {
+    /// Zero on creation. An immutable database key on reads.
+    pub id: i64,
+    pub account: AccountId,
+    pub identity: crate::IdentityId,
+    pub sender: crate::EmailAddress,
+    pub mailbox: String,
+    pub label: String,
+    pub expires: i64,
+    pub slots: Vec<CalendarSlot>,
+}
+
+impl core::fmt::Debug for CalendarHold {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CalendarHold")
+            .field("id", &self.id)
+            .field("account", &self.account)
+            .field("slots", &self.slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// What an iTIP message asks of its recipient (the `METHOD` of the
 /// iCalendar object, RFC 5546 section 1.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

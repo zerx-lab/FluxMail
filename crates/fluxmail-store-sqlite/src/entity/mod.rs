@@ -28,6 +28,7 @@ pub mod attachment_send;
 pub mod autocrypt_peer;
 pub mod calendar;
 pub mod calendar_event;
+pub mod calendar_hold;
 pub mod calendar_parking;
 pub mod calendar_reminder_fire;
 pub mod calendar_source_link;

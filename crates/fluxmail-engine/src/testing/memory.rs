@@ -100,6 +100,8 @@ struct StorageData {
     invitations: HashMap<(AccountId, String, String), InvitationRecord>,
     invitation_proofs: HashMap<(AccountId, String, String), crate::InvitationProof>,
     calendars: Vec<Calendar>,
+    calendar_holds: Vec<fluxmail_proto::CalendarHold>,
+    last_hold: i64,
     calendar_events: Vec<CalendarEvent>,
     calendar_sources: calendar_sources::Links,
     calendar_reminder_fires: HashMap<(CalendarEventId, i64, u32), crate::CalendarReminderFire>,
@@ -1778,6 +1780,7 @@ impl Storage for MemoryStorage {
         data.last_sync.remove(&id);
         let before = data.accounts.len();
         data.accounts.retain(|account| account.id != id);
+        data.calendar_holds.retain(|hold| hold.account != id);
         data.prefer_encrypt.remove(&id);
         data.contact_scans.remove(&id);
         data.answered_receipts.retain(|(owner, ..)| *owner != id);
@@ -5851,6 +5854,7 @@ impl Storage for MemoryStorage {
             return Ok(false);
         };
         data.identities.retain(|identity| identity.id != id);
+        data.calendar_holds.retain(|hold| hold.identity != id);
         data.dkim_setups.retain(|setup| setup.identity != id);
         if gone.is_default
             && let Some(next) = data
@@ -6853,6 +6857,55 @@ impl Storage for MemoryStorage {
             return Ok(false);
         }
         data.invitation_proofs.insert(key, proof);
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn calendar_holds(&self, now: i64) -> Result<Vec<fluxmail_proto::CalendarHold>, StorageError> {
+        Ok(locked(&self.0)
+            .calendar_holds
+            .iter()
+            .filter(|hold| hold.expires > now)
+            .cloned()
+            .collect())
+    }
+
+    fn change_calendar_hold(
+        &mut self,
+        now: i64,
+        expected: Option<&fluxmail_proto::CalendarHold>,
+        next: Option<&fluxmail_proto::CalendarHold>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if let Some(next) = next
+            && (next.expires <= now || next.id != expected.map_or(0, |hold| hold.id))
+        {
+            return Ok(false);
+        }
+        match (expected, next) {
+            (None, Some(next)) => {
+                let mut saved = next.clone();
+                data.last_hold += 1;
+                saved.id = data.last_hold;
+                data.calendar_holds.push(saved);
+            }
+            (Some(expected), replacement) if expected.expires > now => {
+                let Some(current) = data
+                    .calendar_holds
+                    .iter_mut()
+                    .find(|hold| *hold == expected)
+                else {
+                    return Ok(false);
+                };
+                if let Some(replacement) = replacement {
+                    *current = replacement.clone();
+                } else {
+                    data.calendar_holds.retain(|hold| hold != expected);
+                }
+            }
+            _ => return Ok(false),
+        }
+        data.calendar_holds.retain(|hold| hold.expires > now);
         data.writes += 1;
         Ok(true)
     }

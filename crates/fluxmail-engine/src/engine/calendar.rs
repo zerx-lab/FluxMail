@@ -2,6 +2,7 @@
 //! expanding and reminding what is in them.
 
 mod files;
+mod holds;
 mod reminders;
 
 use std::collections::HashSet;
@@ -1318,6 +1319,7 @@ mod tests {
     mod deferred;
     mod deletion;
     mod files;
+    mod holds;
     use crate::Clock;
     use crate::testing::{Fixture, manual_sync};
     use fluxmail_proto::{

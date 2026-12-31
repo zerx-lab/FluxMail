@@ -1932,6 +1932,19 @@ pub trait Storage: Send {
 
     // Calendars
 
+    /// Unexpired local holds, oldest first. The engine additionally scopes
+    /// these to the active mailbox and identity under its storage lock.
+    fn calendar_holds(&self, now: i64) -> Result<Vec<fluxmail_proto::CalendarHold>, StorageError>;
+
+    /// Insert a new hold (id zero), or compare and shrink/release an
+    /// existing one. A stale or expired reservation must never be replaced.
+    fn change_calendar_hold(
+        &mut self,
+        now: i64,
+        expected: Option<&fluxmail_proto::CalendarHold>,
+        next: Option<&fluxmail_proto::CalendarHold>,
+    ) -> Result<bool, StorageError>;
+
     /// Every calendar, oldest first.
     fn calendars(&self) -> Result<Vec<Calendar>, StorageError>;
 

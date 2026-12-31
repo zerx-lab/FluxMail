@@ -729,6 +729,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CALENDAR_SOURCE_LINKS_STEP,
     KEPT_RECORDS_STEP,
     "ALTER TABLE calendar_events ADD COLUMN transparent INTEGER NOT NULL DEFAULT 0;",
+    "CREATE TABLE calendar_holds (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        identity_id INTEGER NOT NULL REFERENCES identities (id) ON DELETE CASCADE,
+        expires INTEGER NOT NULL,
+        data TEXT NOT NULL
+    ) STRICT;",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored

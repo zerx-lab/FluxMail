@@ -2163,6 +2163,23 @@ impl Storage for SqliteStorage {
             .run(move |db| invitations::confirm(db, &record, proof))
     }
 
+    fn calendar_holds(&self, now: i64) -> Result<Vec<fluxmail_proto::CalendarHold>, StorageError> {
+        self.worker.run(move |db| calendar::calendar_holds(db, now))
+    }
+
+    fn change_calendar_hold(
+        &mut self,
+        now: i64,
+        expected: Option<&fluxmail_proto::CalendarHold>,
+        next: Option<&fluxmail_proto::CalendarHold>,
+    ) -> Result<bool, StorageError> {
+        let expected = expected.cloned();
+        let next = next.cloned();
+        self.worker.run(move |db| {
+            calendar::change_calendar_hold(db, now, expected.as_ref(), next.as_ref())
+        })
+    }
+
     fn calendars(&self) -> Result<Vec<Calendar>, StorageError> {
         self.worker.run(calendar::calendars)
     }

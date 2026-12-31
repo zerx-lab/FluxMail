@@ -12732,6 +12732,58 @@ fn a_domain_is_what_follows_the_last_at_sign() {
 }
 
 #[test]
+fn calendar_holds_persist_compare_and_release_without_calendar_rows() {
+    use fluxmail_proto::{CalendarHold, CalendarSlot};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("holds.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let (account, identity) = db
+        .insert_account_with_identity(&new_account("Ada", "ada@example.org"))
+        .unwrap();
+    let hold = CalendarHold {
+        id: 0,
+        account: account.id,
+        identity: identity.id,
+        sender: identity.address,
+        mailbox: account.mailbox_fingerprint(),
+        label: "On-site review".into(),
+        expires: 1500,
+        slots: vec![
+            CalendarSlot {
+                start: 1300,
+                end: 1700,
+                before: 300,
+                after: 0,
+            },
+            CalendarSlot {
+                start: 1800,
+                end: 2000,
+                before: 0,
+                after: 0,
+            },
+        ],
+    };
+    assert!(db.change_calendar_hold(300, None, Some(&hold)).unwrap());
+    drop(db);
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let old = db.calendar_holds(1000).unwrap().into_iter().next().unwrap();
+    assert_eq!(old.slots, hold.slots);
+    assert!(old.id > 0);
+    let mut kept = old.clone();
+    kept.slots.truncate(1);
+    assert!(
+        db.change_calendar_hold(1000, Some(&old), Some(&kept))
+            .unwrap()
+    );
+    assert!(!db.change_calendar_hold(1000, Some(&old), None).unwrap());
+    assert_eq!(db.calendar_holds(1499).unwrap(), vec![kept]);
+    assert!(db.calendar_holds(1500).unwrap().is_empty());
+    assert!(db.calendar_events(0, 3000).unwrap().is_empty());
+    db.delete_account(account.id).unwrap();
+    assert!(db.calendar_holds(500).unwrap().is_empty());
+}
+
+#[test]
 fn calendars_and_events_persist_range_filtered_events_and_overrides() {
     use fluxmail_proto::{
         CalendarEvent, CalendarEventId, CalendarKind, EventOverride, EventReminder, EventStatus,

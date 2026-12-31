@@ -366,6 +366,7 @@ impl Engine {
                 .contact_group_review(id, &scope)
                 .map(Response::ContactGroupReview),
             Query::Calendars => self.calendars().map(Response::Calendars),
+            Query::CalendarHolds => self.calendar_holds().map(Response::CalendarHolds),
             Query::CalendarImportPreview { calendar, data } => self
                 .calendar_import(calendar, &data.0, None)
                 .map(Response::CalendarImportPreview),
@@ -760,6 +761,15 @@ impl Engine {
             } => self
                 .calendar_import(calendar, &data.0, Some(expected))
                 .map(drop),
+            Command::HoldCalendarTimes { hold, zone } => self.hold_calendar_times(*hold, &zone),
+            Command::ChooseCalendarTime {
+                expected,
+                start,
+                zone,
+            } => self.decide_calendar_hold(*expected, Some((start, zone))),
+            Command::ReleaseCalendarTimes { expected } => {
+                self.decide_calendar_hold(*expected, None)
+            }
             Command::SaveCalendarEvent { draft } => self.save_calendar_event(draft),
             Command::RespondToCalendarInvitation {
                 occurrence,

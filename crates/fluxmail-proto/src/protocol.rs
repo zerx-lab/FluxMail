@@ -613,6 +613,8 @@ pub enum Query {
     /// Every calendar: the local ones and each account's invitation calendar,
     /// oldest first.
     Calendars,
+    /// Current local options for the active mailbox of each account.
+    CalendarHolds,
     /// Read an iCalendar file without changing a calendar or sending invitations.
     CalendarImportPreview {
         calendar: CalendarId,
@@ -990,6 +992,7 @@ pub enum Response {
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
     Calendars(Vec<Calendar>),
+    CalendarHolds(Vec<crate::CalendarHold>),
     CalendarImportPreview(crate::CalendarImport),
     CalendarExport(Bytes),
     CalendarShare(Bytes),
@@ -1947,6 +1950,20 @@ pub enum Command {
     /// invitation calendars stay; refusing the rest.
     DeleteCalendar {
         id: CalendarId,
+    },
+    /// Reserve alternatives locally, without sending or adding calendar events.
+    HoldCalendarTimes {
+        hold: Box<crate::CalendarHold>,
+        zone: String,
+    },
+    /// Retain just the selected opening after a fresh availability check.
+    ChooseCalendarTime {
+        expected: Box<crate::CalendarHold>,
+        start: i64,
+        zone: String,
+    },
+    ReleaseCalendarTimes {
+        expected: Box<crate::CalendarHold>,
     },
     /// Adds new UIDs to a writable local calendar in one transaction.
     /// A changed preview refuses the write. Existing events are never replaced.
@@ -5648,6 +5665,42 @@ mod tests {
                 account: None,
             }
         );
+    }
+
+    #[test]
+    fn local_calendar_holds_round_trip_without_logging_private_labels() {
+        let hold = crate::CalendarHold {
+            id: 1,
+            account: AccountId::new(7),
+            identity: IdentityId::new(3),
+            sender: crate::EmailAddress::parse("ada@example.org").unwrap(),
+            mailbox: "fingerprint".to_owned(),
+            label: "Private topic".to_owned(),
+            expires: 1234,
+            slots: vec![crate::CalendarSlot {
+                start: 1000,
+                end: 1600,
+                before: 300,
+                after: 0,
+            }],
+        };
+        round_trip(&Query::CalendarHolds);
+        round_trip(&Response::CalendarHolds(vec![hold.clone()]));
+        let command = Command::HoldCalendarTimes {
+            hold: Box::new(hold.clone()),
+            zone: "Europe/London".to_owned(),
+        };
+        round_trip(&command);
+        let log = format!("{command:?}");
+        assert!(!log.contains("Private topic") && !log.contains("ada@example.org"));
+        round_trip(&Command::ChooseCalendarTime {
+            expected: Box::new(hold.clone()),
+            start: 1000,
+            zone: "UTC".to_owned(),
+        });
+        round_trip(&Command::ReleaseCalendarTimes {
+            expected: Box::new(hold),
+        });
     }
 
     #[test]
