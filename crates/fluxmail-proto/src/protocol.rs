@@ -376,7 +376,7 @@ pub enum Query {
     },
     /// Check only downloaded Sent headers and local outgoing replies.
     ReplyActivity {
-        original: MessageId,
+        source: crate::ReplySource,
     },
     /// An account's local junk filter: whether it is on and how much it has
     /// learned.
@@ -6373,7 +6373,8 @@ mod tests {
     fn direct_reply_activity_and_reviewed_timing_round_trip() {
         let original = MessageId::new(2);
         let evidence = crate::ReplyActivity {
-            original,
+            source: crate::ReplySource::Original(original),
+            parent: Some("ticket@example.org".to_owned()),
             account: AccountId::new(1),
             comparable: true,
             queued: vec![OutboxId::new(5)],
@@ -6383,7 +6384,12 @@ mod tests {
                 date: 100,
             }],
         };
-        round_trip(&Query::ReplyActivity { original });
+        for source in [
+            evidence.source,
+            crate::ReplySource::SavedDraft(MessageId::new(3)),
+        ] {
+            round_trip(&Query::ReplyActivity { source });
+        }
         round_trip(&Response::ReplyActivity(evidence.clone()));
         for timing in [
             crate::ReplyTiming::Now,

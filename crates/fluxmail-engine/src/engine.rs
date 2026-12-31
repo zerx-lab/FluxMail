@@ -325,8 +325,8 @@ impl Engine {
                 .correspondence_stats(people)
                 .map(Response::CorrespondenceStats),
             Query::MessageSummary { id } => self.message_summary(id).map(Response::MessageSummary),
-            Query::ReplyActivity { original } => {
-                self.reply_activity(original).map(Response::ReplyActivity)
+            Query::ReplyActivity { source } => {
+                self.reply_activity(source).map(Response::ReplyActivity)
             }
             Query::JunkFilter { account } => self.junk_filter(account).map(Response::JunkFilter),
             Query::SyncStates => {

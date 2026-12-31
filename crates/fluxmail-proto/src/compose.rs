@@ -12,17 +12,37 @@ id! {
     OutboxId
 }
 
+/// A reply can be restored before the original message has synced. In that
+/// case the saved draft's first In-Reply-To is the key used when sending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplySource {
+    Original(MessageId),
+    SavedDraft(MessageId),
+}
+
 /// Only local evidence directly linked to one original. A subject match,
 /// a reply to a different branch, and saving a draft do not count.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyActivity {
-    pub original: MessageId,
+    pub source: ReplySource,
+    /// The direct parent header, also bound to the final review.
+    #[debug(skip)]
+    pub parent: Option<String>,
     pub account: AccountId,
     pub sent: Vec<SentReply>,
     pub queued: Vec<OutboxId>,
-    /// The source has a Message-ID and this mailbox has a Sent folder.
+    /// The original is held here with its Message-ID and there is a Sent folder.
     /// This makes a local comparison possible, not a claim about server state.
     pub comparable: bool,
+}
+
+impl ReplyActivity {
+    /// A plain saved draft has no parent. A new reply may have been
+    /// composed directly from an original with no usable Message-ID.
+    pub fn is_reply(&self) -> bool {
+        matches!(self.source, ReplySource::Original(_)) || self.parent.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

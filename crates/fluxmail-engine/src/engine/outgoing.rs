@@ -965,7 +965,7 @@ impl Engine {
                 }
                 match &check {
                     Some(DraftCheck::Reply(expected)) => {
-                        if reply_activity::read(&**storage, expected.original)? != **expected {
+                        if reply_activity::read(&**storage, expected.source)? != **expected {
                             return Err(Error::ReplyActivityChanged);
                         }
                     }

@@ -3,85 +3,110 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    Draft, MailboxRole, MessageId, OutboxKind, ReplyActivity, ReplyTiming, SentReply,
+    Draft, MailboxRole, MessageId, OutboxKind, OutboxState, ReplyActivity, ReplySource,
+    ReplyTiming, SentReply,
 };
 
 use super::{DraftCheck, Engine, Hold, Schedule, announce_queued, invalid};
 use crate::{Error, Storage};
 
-pub(super) fn read(storage: &dyn Storage, original: MessageId) -> Result<ReplyActivity, Error> {
+fn message(source: ReplySource) -> MessageId {
+    match source {
+        ReplySource::Original(id) | ReplySource::SavedDraft(id) => id,
+    }
+}
+
+fn parent(storage: &dyn Storage, source: ReplySource) -> Result<Option<String>, Error> {
+    Ok(storage
+        .message_links(message(source))?
+        .and_then(|links| match source {
+            ReplySource::Original(_) => links.message_id,
+            ReplySource::SavedDraft(_) => links.in_reply_to.into_iter().next(),
+        })
+        .filter(|id| !id.trim().is_empty()))
+}
+
+pub(super) fn read(storage: &dyn Storage, source: ReplySource) -> Result<ReplyActivity, Error> {
+    let id = message(source);
     let account = storage
-        .message_location(original)?
-        .ok_or(Error::MessageNotFound(original))?
+        .message_location(id)?
+        .ok_or(Error::MessageNotFound(id))?
         .account;
-    let header = storage
-        .message_links(original)?
-        .and_then(|links| links.message_id)
-        .filter(|id| !id.trim().is_empty());
-    let folders: HashSet<_> = storage
-        .mailboxes(Some(account))?
-        .into_iter()
-        .filter(|folder| folder.mailbox.role == MailboxRole::Sent)
-        .map(|folder| folder.mailbox.id)
-        .collect();
-    let mut sent = Vec::new();
-    if let Some(key) = header.as_deref() {
+    let mut review = ReplyActivity {
+        source,
+        parent: parent(storage, source)?,
+        account,
+        sent: Vec::new(),
+        queued: Vec::new(),
+        comparable: false,
+    };
+    if !review.is_reply() {
+        return Ok(review);
+    }
+    if let Some(key) = review.parent.as_deref() {
+        let folders: HashSet<_> = storage
+            .mailboxes(Some(account))?
+            .into_iter()
+            .filter(|folder| folder.mailbox.role == MailboxRole::Sent)
+            .map(|folder| folder.mailbox.id)
+            .collect();
+        review.comparable = !folders.is_empty()
+            && (matches!(source, ReplySource::Original(_))
+                || crate::engine::editable::with_message_id(storage, account, key)?
+                    .is_some_and(|held| held != id));
         let replies = storage.direct_replies(account, key)?;
-        for message in storage.summaries(&replies)? {
-            if message.id != original
-                && message.account == account
-                && !message.flags.draft
-                && folders.contains(&message.mailbox)
+        for summary in storage.summaries(&replies)? {
+            if summary.id != id
+                && summary.account == account
+                && !summary.flags.draft
+                && folders.contains(&summary.mailbox)
             {
-                sent.push(SentReply {
-                    id: message.id,
-                    mailbox: message.mailbox,
-                    date: message.date,
+                review.sent.push(SentReply {
+                    id: summary.id,
+                    mailbox: summary.mailbox,
+                    date: summary.date,
                 });
             }
         }
     }
-    sent.sort_by_key(|row| (row.date, row.id));
-    let mut queued = Vec::new();
+    review.sent.sort_by_key(|row| (row.date, row.id));
     for entry in storage.outbox(Some(account))? {
         if entry.item.kind != OutboxKind::Send
+            || entry.item.state == OutboxState::Returned
             || entry.receipt_for.is_some()
             || entry.dispatch.is_some()
         {
             continue;
         }
-        let Some(parent) = entry.reply_of else {
+        // Mirror store_draft: a restored answer can have no local reply_of
+        // and still carry the first In-Reply-To from its saved draft.
+        let Some(other) = entry
+            .reply_of
+            .map(ReplySource::Original)
+            .or_else(|| entry.replaces.map(ReplySource::SavedDraft))
+        else {
             continue;
         };
-        if parent == original
-            || (header.is_some()
+        if source == other
+            || (review.parent.is_some()
                 && storage
-                    .message_location(parent)?
-                    .is_some_and(|source| source.account == account)
-                && storage
-                    .message_links(parent)?
-                    .and_then(|links| links.message_id)
-                    == header)
+                    .message_location(message(other))?
+                    .is_some_and(|location| location.account == account)
+                && parent(storage, other)? == review.parent)
         {
-            queued.push(entry.item.id);
+            review.queued.push(entry.item.id);
         }
     }
-    queued.sort_unstable();
-    Ok(ReplyActivity {
-        original,
-        account,
-        sent,
-        queued,
-        comparable: header.is_some() && !folders.is_empty(),
-    })
+    review.queued.sort_unstable();
+    Ok(review)
 }
 
 impl Engine {
     pub(in crate::engine) fn reply_activity(
         &self,
-        original: MessageId,
+        source: ReplySource,
     ) -> Result<ReplyActivity, Error> {
-        read(&*self.shared.lock()?, original)
+        read(&*self.shared.lock()?, source)
     }
 
     pub(in crate::engine) fn send_reviewed_reply(
@@ -91,7 +116,15 @@ impl Engine {
         timing: ReplyTiming,
         reviewed: &ReplyActivity,
     ) -> Result<(), Error> {
-        if draft.reply_of != Some(reviewed.original) {
+        let matches_source = match reviewed.source {
+            ReplySource::Original(id) => draft.reply_of == Some(id),
+            ReplySource::SavedDraft(id) => {
+                draft.reply_of.is_none()
+                    && replaces == Some(id)
+                    && draft.account == reviewed.account
+            }
+        };
+        if !matches_source || !reviewed.is_reply() {
             return Err(Error::ReplyActivityChanged);
         }
         let hold = match timing {
