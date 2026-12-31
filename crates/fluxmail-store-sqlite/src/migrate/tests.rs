@@ -76,6 +76,45 @@ fn object_exists(path: &Path, name: &str) -> bool {
         > 0
 }
 
+#[test]
+fn calendars_from_the_kept_records_release_stay_opaque_on_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calendar.sqlite");
+    let last = MIGRATIONS
+        .iter()
+        .position(|&sql| sql == KEPT_RECORDS_STEP)
+        .unwrap();
+    let released = MIGRATIONS.get(..=last).unwrap_or_default();
+    let mut db = Connection::open(&path).unwrap();
+    prepare(&mut db, released, Some(&path)).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('calendar_events') WHERE name = 'transparent'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    db.execute(
+        "INSERT INTO calendar_events (
+        calendar_id, uid, summary, start_json, end_json, start_seconds, end_seconds,
+        exdates, overrides, status, organizer, attendees, reminders, created, updated
+    ) VALUES (1, 'legacy', 'Birthday', '{}', '{}', 0, 3600, '[]', '[]', 'confirmed',
+        'null', '[]', '[]', 0, 0)",
+        [],
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, Some(&path)).unwrap();
+    let row: (String, bool) = db
+        .query_row(
+            "SELECT summary, transparent FROM calendar_events WHERE uid = 'legacy'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, ("Birthday".to_owned(), false));
+}
+
 /// Fails the build of anyone who edits an entity and forgets the migration
 /// step that makes the same change: the entities are what the code reads
 /// and writes, the steps are what ships.

@@ -727,8 +727,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CALENDAR_PARKING_STEP,
     DELEGATED_MARKS_STEP,
     CALENDAR_SOURCE_LINKS_STEP,
-    "ALTER TABLE calendar_events ADD COLUMN transparent INTEGER NOT NULL DEFAULT 0;",
     KEPT_RECORDS_STEP,
+    "ALTER TABLE calendar_events ADD COLUMN transparent INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored
