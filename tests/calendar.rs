@@ -1687,6 +1687,35 @@ fn drag_answering(app: &mut Headless, from: &str, by: Point<Points>, button: &st
 }
 
 #[test]
+fn an_event_without_length_can_be_renamed_and_dragged() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = database(dir.path());
+        let calendar = personal(&mut db);
+        let mut event = hour_long(calendar, "Deadline", 9);
+        event.end = event.start.clone();
+        db.insert_calendar_event(&event).unwrap();
+    }
+    let mut app = open(dir.path());
+    let chip = "role:button[/Deadline/]";
+    edit(&mut app, chip);
+    app.type_text("label:Title", " for the report").unwrap();
+    save(&mut app);
+    app.wait_for(chip).unwrap();
+    app.press("role:tab[Week]").unwrap();
+    app.wait_for(chip).unwrap();
+    app.scroll("id:calendar-hours", px(384.0)).unwrap();
+    drag(&mut app, chip, point(px(0.0), px(96.0)));
+    app.wait_for("role:button[/11:00 AM.*Deadline/]").unwrap();
+
+    drop(app);
+    let events = stored(dir.path());
+    assert_ne!(events[0].summary, "Deadline");
+    assert_eq!(events[0].start.seconds, NEW_YEAR + 11 * HOUR);
+    assert_eq!(events[0].end, events[0].start);
+}
+
+#[test]
 fn dragging_one_of_a_series_asks_whether_all_go() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());

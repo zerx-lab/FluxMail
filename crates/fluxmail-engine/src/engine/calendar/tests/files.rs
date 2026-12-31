@@ -646,3 +646,63 @@ fn a_file_pays_for_what_reading_its_moved_instances_and_long_texts_costs() {
     let review = import(&engine, calendar, &data);
     assert_eq!((review.add, review.skipped), (2, 2));
 }
+
+#[test]
+fn an_event_without_length_reminds_at_its_start_once_and_can_be_edited() {
+    let (fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let start = fx.clock.now() + 600;
+    let written = jiff::Timestamp::from_second(start)
+        .unwrap()
+        .strftime("%Y%m%dT%H%M%SZ");
+    let data = file(&format!(
+        "BEGIN:VEVENT\nUID:moment\nSUMMARY:Deadline\nDTSTART:{written}\nDTEND:{written}\n\
+         BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:PT0S\nEND:VALARM\nEND:VEVENT"
+    ));
+    import(&engine, calendar, &data);
+    let events = engine.subscribe();
+    let check = || {
+        let mut storage = engine.shared.lock().unwrap();
+        check_reminders(&engine.shared, &mut storage).unwrap()
+    };
+    assert_eq!(check(), Some(start));
+    // The timer fires a moment late.
+    fx.clock.set(start + 5);
+    check();
+    check();
+    let fired = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| matches!(event, Event::CalendarReminder { .. }))
+        .count();
+    assert_eq!(fired, 1);
+
+    let found = occurrences(&engine, start, start + 1);
+    let held = engine
+        .calendar_event(found.first().unwrap().event)
+        .unwrap()
+        .unwrap();
+    let save = |end: i64| {
+        engine.execute(Command::SaveCalendarEvent {
+            draft: CalendarEventDraft {
+                id: Some(held.id),
+                recurrence_id: None,
+                calendar,
+                summary: "Due".to_owned(),
+                description: None,
+                location: None,
+                start: held.start.clone(),
+                end: Some(EventTime {
+                    seconds: end,
+                    ..held.start.clone()
+                }),
+                recurrence: None,
+                exdates: Vec::new(),
+                overrides: Vec::new(),
+                reminders: held.reminders.clone(),
+                attendees: Vec::new(),
+                message: None,
+            },
+        })
+    };
+    assert!(save(start - 60).is_err());
+    save(start).unwrap();
+}

@@ -203,7 +203,10 @@ impl Engine {
         validate_time(&draft.start)?;
         let end = draft.end.unwrap_or_else(|| default_end(&draft.start));
         validate_time(&end)?;
-        if end.seconds <= draft.start.seconds {
+        // A time of day may end as it starts; a whole day ends after it.
+        if end.seconds < draft.start.seconds
+            || (draft.start.all_day && end.seconds == draft.start.seconds)
+        {
             return Err(invalid("the event must end after it starts"));
         }
         if end.all_day != draft.start.all_day {

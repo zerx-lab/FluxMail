@@ -673,7 +673,8 @@ impl Fields {
         (days.0 <= days.1).then_some(days)
     }
 
-    /// The time taken, `None` while it does not end after it starts.
+    /// The time taken, `None` while it ends before it starts, or a whole day
+    /// with it.
     fn interval(&self) -> Option<(i64, i64)> {
         if self.all_day {
             let (first, last) = self.days()?;
@@ -683,7 +684,7 @@ impl Fields {
             ));
         }
         let (start, end) = (self.start?, self.end?);
-        (start < end).then_some((start, end))
+        (start <= end).then_some((start, end))
     }
 
     /// When it takes place, as it is saved: by the clocks the series `event`
@@ -739,6 +740,13 @@ impl Fields {
         }
         let calendar = self.calendar.ok_or("calendar.calendar_required")?;
         let event = edit.event();
+        // Only an event that came without length is saved without one.
+        if !self.all_day
+            && self.start == self.end
+            && (event.is_none() || initial.start != initial.end)
+        {
+            return Err("calendar.end_after_start");
+        }
         let (mut start, mut end) = self.times(event).ok_or("calendar.end_after_start")?;
         let day = own_day(&start).ok_or("calendar.end_after_start")?;
         if scope == Scope::Occurrence

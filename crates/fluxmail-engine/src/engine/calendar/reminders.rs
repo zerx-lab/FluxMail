@@ -20,6 +20,9 @@ pub(super) fn zone(event: &CalendarEvent) -> TimeZone {
     }
 }
 
+/// How long past its moment an event without length still reminds.
+const MOMENT_SECONDS: i64 = 15 * 60;
+
 /// The UTC midnight of a whole-day event names its date. Its actual
 /// reminder and expiry use local midnight, including on short or long days.
 pub(super) fn times(item: &CalendarOccurrence, zone: &TimeZone) -> (i64, i64) {
@@ -28,6 +31,8 @@ pub(super) fn times(item: &CalendarOccurrence, zone: &TimeZone) -> (i64, i64) {
             local_day_start(item.start, zone),
             local_day_start(item.end, zone),
         )
+    } else if item.end <= item.start {
+        (item.start, item.start.saturating_add(MOMENT_SECONDS))
     } else {
         (item.start, item.end)
     }
