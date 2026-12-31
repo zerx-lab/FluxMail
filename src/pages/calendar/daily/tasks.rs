@@ -157,6 +157,15 @@ impl Task {
     }
 }
 
+/// The deadlines `filter` asks for, for rows read before the clock moved.
+pub(super) fn admits(filter: TaskFilter, due: i64) -> bool {
+    match filter {
+        TaskFilter::DueBy(at) => due <= at,
+        TaskFilter::DueWithin { after, through } => after < due && due <= through,
+        _ => true,
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Request {
     scope: Rc<Scope>,
@@ -174,10 +183,11 @@ struct Page {
 }
 
 impl Request {
-    /// Indexing a message can advance the mail revision without changing
-    /// what this page asks for. Keep its rows mounted through that read.
+    /// The mail revision advances as messages are indexed, and the filter
+    /// follows the minute, without changing which page this is. Keep its
+    /// rows, and the focus on them, mounted through that read.
     fn same_page(&self, other: &Self) -> bool {
-        self.scope == other.scope && self.filter == other.filter && self.cursors == other.cursors
+        self.scope == other.scope && self.cursors == other.cursors
     }
 
     async fn read(self, store: Store) -> Result<Rc<Page>, Message> {
@@ -286,16 +296,27 @@ impl Pager {
                     .as_ref()
                     .filter(|page| page.request.same_page(&expected))
             {
-                rows = vec![Row::Tasks(group, today, Some(page.total))];
-                if page.total == 0 {
+                // A page read a minute ago can hold a task that has come
+                // due since: it has left this group before the next read.
+                let tasks: Vec<_> = page
+                    .tasks
+                    .iter()
+                    .filter(|task| admits(expected.filter, task.due))
+                    .collect();
+                let gone = page.tasks.len() - tasks.len();
+                let total = page
+                    .total
+                    .saturating_sub(u32::try_from(gone).unwrap_or(u32::MAX));
+                rows = vec![Row::Tasks(group, today, Some(total))];
+                if total == 0 {
                     rows.push(Row::Note(match group {
                         Group::Day => "calendar.team.daily.none",
                         Group::Late => "calendar.team.daily.no_late",
                     }));
                 }
                 rows.extend(
-                    page.tasks
-                        .iter()
+                    tasks
+                        .into_iter()
                         .cloned()
                         .map(|task| Row::Task(group, task)),
                 );
@@ -303,19 +324,8 @@ impl Pager {
                     rows.push(Row::Turn(group, Turn(Rc::clone(page))));
                 }
             } else {
-                // Replacing 25 rows with one spinner clamps the scroll
-                // position to the top. A changed deadline window can keep
-                // the slots, but never previous subjects or actions. A
-                // changed account, delegation or date keeps no slots.
-                if let Some(old) = page.filter(|old| {
-                    old.request.scope == expected.scope && old.request.cursors == expected.cursors
-                }) {
-                    rows.extend(
-                        old.tasks
-                            .iter()
-                            .map(|task| Row::Checking(group, task.message)),
-                    );
-                }
+                // A changed account, delegation, date or page keeps nothing
+                // of the one before it.
                 rows.push(Row::Loading(group));
             }
             rows
@@ -323,8 +333,16 @@ impl Pager {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct Turn(Rc<Page>);
+
+/// Only what the pager shows and asks for: a read that turns the same way
+/// keeps its buttons, and the focus on them.
+impl PartialEq for Turn {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.request.same_page(&other.0.request) && self.0.next == other.0.next
+    }
+}
 
 impl Turn {
     pub(super) fn index(&self) -> usize {

@@ -6317,6 +6317,39 @@ fn day_plan_follows_the_second_local_hour_and_midnight_but_keeps_a_chosen_date()
 }
 
 #[test]
+fn a_day_plan_keeps_its_task_controls_while_the_clock_moves_on() {
+    use fluxmail_proto::TaskStatus::Open;
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    personal(&mut db);
+    daily_mail(
+        &mut db,
+        "ada@example.org",
+        &[
+            ("Soon due", NEW_YEAR + 12 * HOUR + 90, Open),
+            ("Review quote", NEW_YEAR + 15 * HOUR, Open),
+        ],
+    );
+    drop(db);
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+    cfg.clock =
+        Clock::manual(UNIX_EPOCH + Duration::from_secs((NEW_YEAR + 12 * HOUR).unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Day plan]");
+    app.wait_for("Mail due later today · 2").unwrap();
+    let edit = "role:button[/^Edit follow-up for Review quote /]";
+    app.wait_for(edit).unwrap();
+    let control = app.screen().press_target(edit).unwrap();
+    // A minute on the first deadline has passed, the second task is as before.
+    app.fast_forward(Duration::from_secs(120)).unwrap();
+    app.wait_for("Overdue mail tasks · 1").unwrap();
+    app.wait_for("Mail due later today · 1").unwrap();
+    assert_eq!(app.screen().press_target(edit).unwrap(), control);
+}
+
+#[test]
 fn phone_day_plan_pages_real_tasks_and_never_reuses_a_cursor_in_another_mailbox() {
     use fluxmail_proto::TaskStatus::Open;
     let dir = tempdir().unwrap();

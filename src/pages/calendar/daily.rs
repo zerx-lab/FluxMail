@@ -160,7 +160,6 @@ enum Row {
     Note(&'static str),
     Tasks(Group, bool, Option<u32>),
     Task(Group, Rc<Task>),
-    Checking(Group, MessageId),
     Retry(Group),
     Loading(Group),
     Turn(Group, Turn),
@@ -186,7 +185,6 @@ impl Row {
             Self::Note(key) => RowKey::Note(key),
             Self::Tasks(group, ..) => RowKey::Tasks(*group),
             Self::Task(group, task) => RowKey::Task(*group, task.message),
-            Self::Checking(group, id) => RowKey::Task(*group, *id),
             Self::Retry(group) => RowKey::Retry(*group),
             Self::Loading(group) => RowKey::Loading(*group),
             Self::Turn(group, _) => RowKey::Turn(*group),
@@ -361,7 +359,6 @@ fn render(planner: Planner, records: Records, tasks: Tasks, row: Row) -> AnyElem
             group == Group::Late,
         )
         .into_element(),
-        Row::Checking(..) => view().h(TASK_HEIGHT).into_element(),
         Row::Retry(group) => view()
             .px_4()
             .py_2()

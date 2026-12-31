@@ -5,7 +5,7 @@ use jiff::{civil::Date, tz::TimeZone};
 
 use super::{
     mailbox, selected_mailbox,
-    tasks::{Bounds, Group},
+    tasks::{Bounds, Group, admits},
 };
 
 #[test]
@@ -49,6 +49,22 @@ fn a_day_plan_uses_local_midnights_and_exclusive_deadline_filters() {
     }
     let apia = TimeZone::get("Pacific/Apia").unwrap();
     assert!(Bounds::of(Date::constant(2011, 12, 30), &apia).is_none());
+}
+
+#[test]
+fn a_task_due_this_second_leaves_later_today_for_overdue() {
+    let bounds = Bounds::of(Date::constant(2026, 3, 9), &TimeZone::UTC).unwrap();
+    let now = Date::constant(2026, 3, 9)
+        .at(12, 0, 0, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+        .as_second();
+    let holds = |group, due| admits(bounds.filter(group, now).unwrap(), due);
+    for (due, later, overdue) in [(now, false, true), (now + 1, true, false)] {
+        assert_eq!(holds(Group::Day, due), later, "{due}");
+        assert_eq!(holds(Group::Late, due), overdue, "{due}");
+    }
 }
 
 #[test]
