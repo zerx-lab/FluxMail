@@ -199,6 +199,17 @@ fn selection_bar(
                     },
                 ))
                 .child(when(
+                    move || !controls.picker && selected.get() == 2,
+                    move || {
+                        menu_item(
+                            Some(Icon::FileText),
+                            tr("attachments.versions.open"),
+                            move || act(Action::CompareVersions),
+                        )
+                        .disabled(move || busy.get() || unready.get())
+                    },
+                ))
+                .child(when(
                     move || !controls.picker && status.single_message.get(),
                     move || {
                         view()
