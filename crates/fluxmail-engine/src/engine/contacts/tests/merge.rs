@@ -88,6 +88,7 @@ fn attempt(rig: &Rig, source: &ContactMergeSource) -> (MergeRequest, ContactMerg
             .collect();
         ids.push(person.id);
         rows.push(MergeRow {
+            personal_file: None,
             to: Correspondent {
                 name: Some(person.name.clone()),
                 address,

@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{ContactRosterWrite, StorageError, engine::outgoing::validate_address};
 
-pub(super) fn key(address: &str) -> Option<String> {
+pub(in crate::engine) fn key(address: &str) -> Option<String> {
     let address = address.trim();
     validate_address(address).ok()?;
     let (local, domain) = address.rsplit_once('@')?;

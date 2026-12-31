@@ -366,6 +366,7 @@ fn outbox(rig: &Rig) -> Vec<OutboxItem> {
 fn row(address: &str, pairs: &[(&str, &str)]) -> MergeRow {
     MergeRow {
         to: person(address),
+        personal_file: None,
         values: values(pairs),
     }
 }
@@ -646,6 +647,65 @@ fn a_mail_merge_rejects_a_changed_sender_before_queuing_any_row() {
         .unwrap_err();
     assert!(matches!(error, Error::OutgoingInvalid(_)), "{error}");
     assert!(outbox(&rig).is_empty());
+}
+
+#[test]
+fn mail_merge_binds_personal_files_before_queuing_and_never_crosses_recipients() {
+    let (rig, sent) = Rig::sending(rig::server());
+    add(&rig, "Statements", &greeting()).unwrap();
+    let file_row = |address: &str, name: &str, value: u8| {
+        let mut item = row(address, &[]);
+        item.personal_file = Some(fluxmail_proto::MergeFile {
+            address: address.into(),
+            name: name.into(),
+            data: Bytes(vec![value; 17]),
+        });
+        item
+    };
+    let ada = file_row("ada@example.org", "ada.pdf", 7);
+    let ben = file_row("ben@example.org", "ben.pdf", 5);
+    let queue = |other| {
+        rig.engine.execute(Command::SendMerge {
+            receipt: None,
+            request: MergeRequest {
+                template: templates(&rig).first().unwrap().id,
+                checked_attachments: vec![],
+                account: rig.account,
+                identity: None,
+                expected_sender: None,
+                expected_mailbox: None,
+                compose: ComposeId(505),
+                rows: vec![ada.clone(), other],
+            },
+        })
+    };
+    let mut changed = ben.clone();
+    changed.to = person("new@example.org");
+    for invalid in [
+        changed,
+        row("ben@example.org", &[]),
+        file_row("ben@example.org", "ADA.pdf", 3),
+        file_row("ADA@example.org", "ben.pdf", 4),
+        file_row("ben@example.org", "../b.pdf", 4),
+    ] {
+        assert!(queue(invalid).is_err());
+    }
+    assert!(sent.all().is_empty());
+    queue(ben).unwrap();
+    rig.sync();
+    let all = sent.all();
+    assert_eq!(all.len(), 2);
+    for (envelope, raw) in &all {
+        let recipient = envelope.recipients.first().unwrap();
+        let is_ada = recipient == "ada@example.org";
+        assert_eq!(raw.contains("ada.pdf"), is_ada);
+        assert_eq!(raw.contains("ben.pdf"), !is_ada);
+        let message = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .unwrap();
+        let attachment = message.attachments().next().unwrap();
+        assert_eq!(attachment.decoded(), vec![if is_ada { 7 } else { 5 }; 17]);
+    }
 }
 
 #[test]

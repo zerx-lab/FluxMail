@@ -6174,7 +6174,11 @@ mod tests {
             expected_sender: Some("ada@example.org".into()),
             expected_mailbox: None,
             compose: ComposeId(100),
-            rows: vec![MergeRow { to: ada, values }],
+            rows: vec![MergeRow {
+                to: ada,
+                values,
+                personal_file: None,
+            }],
         };
         let legacy = Command::SendMerge {
             request: merge.clone(),

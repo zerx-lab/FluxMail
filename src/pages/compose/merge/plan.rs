@@ -133,6 +133,7 @@ impl Plan {
             }
             let name = cell(mapping.name);
             plan.rows.push(MergeRow {
+                personal_file: None,
                 to: Correspondent {
                     name: (!name.is_empty()).then(|| name.to_owned()),
                     address,

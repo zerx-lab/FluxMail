@@ -421,6 +421,7 @@ mod tests {
 
     fn run(count: usize) -> Run {
         let row = MergeRow {
+            personal_file: None,
             to: Correspondent {
                 name: None,
                 address: "ada@example.org".to_owned(),

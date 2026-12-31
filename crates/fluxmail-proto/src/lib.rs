@@ -177,7 +177,9 @@ pub use settings::{
 };
 pub use submission::{HoldLimit, SubmissionCapabilities};
 pub use tag::{Tag, TagId, is_keyword_atom};
-pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest};
+pub use template::{
+    MergeFile, MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest,
+};
 pub use transfer::{
     ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
     BackupItem, BackupReason, ExportFilter, ExportProgress, ExportReport, ExportRequest,
