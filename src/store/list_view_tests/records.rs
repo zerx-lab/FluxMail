@@ -1,4 +1,5 @@
-//! Same login and row IDs; only the delegated mailbox has changed.
+//! The record dialogs and the organizer over changing mail. In the delegated
+//! tests only the mailbox changes: login and row IDs stay.
 use super::*;
 use fluxmail_proto::{MailTask, MessageRecord};
 
@@ -10,6 +11,29 @@ const APPLY: &str = "role:button[Apply changes]";
 fn press(app: &mut Headless, name: &str) {
     app.wait_for(name).unwrap();
     app.press(name).unwrap();
+}
+
+#[test]
+fn retrying_a_record_that_could_not_be_read_loads_it() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    SqliteStorage::open(&dir.path().join("fluxmail.sqlite"))
+        .unwrap()
+        .set_message_record(
+            MESSAGE,
+            &MessageRecord {
+                task: Some(MailTask::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    press(&mut app, "role:button[Mail organizer]");
+    app.wait_for("id:organizer-rows >> text:Dome schedule")
+        .unwrap();
+    app.send_host_event("fail-record", json!(null)).unwrap();
+    press(&mut app, "id:organizer-rows >> text:Dome schedule");
+    press(&mut app, "role:dialog >> role:button[Try again]");
+    app.wait_for(SAVE).unwrap();
 }
 
 #[test]

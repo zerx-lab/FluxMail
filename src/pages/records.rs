@@ -196,9 +196,11 @@ pub(crate) fn record_dialog() -> impl IntoElement {
             };
             let id = request.message;
             let loaded = signal(None);
+            // Retry goes away with the error it sits under, so the load
+            // cannot belong to it.
             let reload = move || {
                 loaded.set(None);
-                spawn(async move {
+                store.run_operation(async move {
                     loaded.try_set(Some(store.message_record(id).await));
                 });
             };

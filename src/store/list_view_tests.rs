@@ -61,6 +61,8 @@ thread_local! {
     /// A saved search restored with server lookup enabled. The local engine
     /// supplies its real matches and the scripted server supplies the status.
     static SEARCH_ONLINE: Cell<bool> = const { Cell::new(false) };
+    /// The next read of a message's record fails.
+    static FAIL_RECORD: Cell<bool> = const { Cell::new(false) };
 }
 
 struct HoldingBackend(SharedBackend);
@@ -75,6 +77,9 @@ impl Backend for HoldingBackend {
         }
         if matches!(&query, Query::Organizer(_)) {
             team::before_page();
+        }
+        if matches!(&query, Query::MessageRecord(_)) && FAIL_RECORD.replace(false) {
+            return Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "not ready")) });
         }
         if matches!(&query, Query::ValidateAttachments { files } if files.len() == 2) {
             team::attachments::before_commit();
@@ -258,6 +263,7 @@ fn ListApp() -> impl IntoElement {
         }]));
         nav.select_mailbox(crate::nav::Mailbox::SmartFolder(id));
     });
+    on_host_event("fail-record", |_| FAIL_RECORD.set(true));
     on_host_event("search-online", |event| {
         SEARCH_ONLINE.set(event.as_bool().unwrap());
     });
