@@ -6775,6 +6775,63 @@ fn reserve_two_options(dir: &Path) -> CalendarId {
 }
 
 #[test]
+fn review_probe_open_invitation_drops_expired_conflicts() {
+    let dir = tempdir().unwrap();
+    let calendar = reserve_two_options(dir.path());
+    let now = NEW_YEAR + 8 * HOUR;
+    {
+        let mut db = database(dir.path());
+        let prior = db.calendar_holds(now).unwrap().pop().unwrap();
+        let mut expiring = prior.clone();
+        expiring.expires = now + 120;
+        assert!(
+            db.change_calendar_hold(now, Some(&prior), Some(&expiring))
+                .unwrap()
+        );
+        db.insert_calendar_event(&CalendarEvent {
+            attendees: vec![person(
+                "guest@example.org",
+                ParticipationStatus::NeedsAction,
+            )],
+            ..hour_long(calendar, "Roadmap", 9)
+        })
+        .unwrap();
+    }
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(now.unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/, Roadmap, /]";
+    app.wait_for(event).unwrap();
+    app.right_click(event).unwrap();
+    app.press("role:menuitem[New invitation]").unwrap();
+    app.wait_for("role:button[Open draft]").unwrap();
+    app.press("role:button[Open draft]").unwrap();
+    let edit = "role:button[Edit meeting]";
+    let conflict = "Other events at this time on your visible calendars · 1";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(conflict).unwrap();
+    app.fast_forward(Duration::from_secs(60)).unwrap();
+    assert!(has(&app, conflict));
+    app.fast_forward(Duration::from_secs(180)).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    assert!(
+        database(dir.path())
+            .calendar_holds(now + 240)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !has(&app, conflict),
+        "Meeting editor still shows the expired reservation as a conflict"
+    );
+    app.wait_for("text:/^No other overlaps on your visible calendars/")
+        .unwrap();
+}
+
+#[test]
 fn private_time_holds_reopen_on_phone_and_keep_only_the_reviewed_unsent_meeting() {
     let dir = tempdir().unwrap();
     reserve_two_options(dir.path());
@@ -7377,4 +7434,132 @@ fn the_agenda_names_the_actual_end_after_a_short_spring_day() {
         .unwrap();
     app.wait_for("text:Until Mon, 12:15 AM").unwrap();
     assert!(!has(&app, "text:Until 12:15 AM"));
+}
+
+#[test]
+fn review_probe_schedule_change_identifies_the_excluded_shift() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("roster.ics");
+    let write = |day: &str| {
+        let file = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:review@office\r\n\
+             SUMMARY:Weekly desk shift\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             RRULE:FREQ=WEEKLY;COUNT=6\r\nEXDATE:203001{day}T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        std::fs::write(&path, file).unwrap();
+    };
+    write("09");
+    let mut app = open(dir.path());
+    let import = |app: &mut Headless| {
+        app.on_open_dialog(vec![path.to_owned()]).unwrap();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+    };
+    app.answer_dialogs_myself();
+    import(&mut app);
+    app.wait_until("schedule review", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".to_owned()))
+        .unwrap();
+    app.wait_for("Imported 1 event").unwrap();
+    let before = stored(dir.path()).first().unwrap().clone();
+    assert_eq!(before.exdates.len(), 1);
+    write("16");
+    import(&mut app);
+    app.wait_for("role:switch[Apply this change]").unwrap();
+    let shown = app.screen().texts().join(" ");
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    let after = stored(dir.path()).first().unwrap().clone();
+    assert_ne!(before.exdates, after.exdates);
+    assert!(
+        shown.contains("Jan 9") && shown.contains("Jan 16"),
+        "Skip dates updated but hidden in the preview: {shown}"
+    );
+    assert!(shown.contains("No longer excluded · Wednesday, Jan 9"));
+    assert!(shown.contains("Excluded · Wednesday, Jan 16"));
+}
+
+#[test]
+fn a_phone_can_compare_changed_shift_details_beyond_the_eighth_exception() {
+    use std::fmt::Write as _;
+
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let path = dir.path().join("desk.ics");
+    let write = |updated| {
+        let mut data = String::from(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:desk@office\r\n\
+             SUMMARY:Desk shifts\r\nDTSTART:20300101T090000Z\r\nDTEND:20300101T100000Z\r\n\
+             RRULE:FREQ=DAILY;COUNT=12\r\nEND:VEVENT\r\n",
+        );
+        for day in 2..=10 {
+            let start = format!("203001{day:02}T090000Z");
+            write!(
+                data,
+                "BEGIN:VEVENT\r\nUID:desk@office\r\nRECURRENCE-ID:{start}\r\n"
+            )
+            .unwrap();
+            if updated && day == 2 {
+                data.push_str("STATUS:CANCELLED\r\n");
+            } else {
+                let room = if updated { "East" } else { "West" };
+                let hour = if updated && day == 10 { 11 } else { 10 };
+                write!(data, "DTSTART:{start}\r\nDTEND:203001{day:02}T{hour}0000Z\r\nLOCATION:{room} {day}\r\n").unwrap();
+            }
+            data.push_str("END:VEVENT\r\n");
+        }
+        data.push_str("END:VCALENDAR\r\n");
+        std::fs::write(&path, data).unwrap();
+    };
+
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.idiom = Idiom::Phone;
+    cfg.environment.os = Os::Android;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Date and calendars]");
+    let import = |app: &mut Headless| {
+        app.on_open_dialog(vec![path.clone()]).unwrap();
+        press_option(app, "role:button[Actions for Personal]");
+        app.press("Import or update a schedule…").unwrap();
+        app.wait_for("label:Schedule name").unwrap();
+        app.type_text("label:Schedule name", "Reception").unwrap();
+        press_option(app, "role:button[Choose file]");
+    };
+    write(false);
+    import(&mut app);
+    press_option(&mut app, "role:switch[Add this event]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for_gone("role:button[Apply (1)]", TIMEOUT)
+        .unwrap();
+    let original = stored(dir.path());
+    assert_eq!(original.first().unwrap().overrides.len(), 9);
+
+    write(true);
+    import(&mut app);
+    app.wait_for("Exceptions · 1 of 3").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .join(" ")
+            .contains("In the file · Cancelled")
+    );
+    let next = "role:button[Next page of exceptions]";
+    press_option(&mut app, next);
+    press_option(&mut app, next);
+    app.wait_for("Exceptions · 3 of 3").unwrap();
+    let shown = app.screen().texts().join(" ");
+    for detail in ["West 10", "East 10", "10:00 AM", "11:00 AM"] {
+        assert!(shown.contains(detail), "{detail} missing in {shown}");
+    }
+    press_option(&mut app, "role:button[Previous page of exceptions]");
+    app.wait_for("Exceptions · 2 of 3").unwrap();
+    assert!(!app.screen().texts().join(" ").contains("East 10"));
+    press_option(&mut app, "role:button[Cancel]");
+    assert_eq!(stored(dir.path()), original);
 }

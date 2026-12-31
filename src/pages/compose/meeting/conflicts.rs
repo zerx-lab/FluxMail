@@ -1,6 +1,8 @@
 //! Look only at the writer's visible calendars. Do not disclose titles or
 //! notes of an overlapping event in the confirmation or the outgoing message.
 
+use std::time::Duration;
+
 use crate::nav::MeetingSource;
 use fluxmail_proto::{CalendarOccurrence, EventTime};
 use jiff::tz::TimeZone;
@@ -87,32 +89,34 @@ impl Window {
         } else {
             Vec::new()
         };
-        let count = rows
+        let mut count = rows
             .iter()
             .filter(|event| {
                 self.overlaps(event)
                     && event.blocks_time(calendar_answer(event, &calendars, &addresses))
             })
             .count();
+        let holds = store.calendar_holds().await?;
         let now = ui::now_seconds().ok_or(Message::Label("office.meeting.unchecked"))?;
-        let reserved = store
-            .calendar_holds()
-            .await?
-            .into_iter()
-            .filter(|hold| hold.expires > now && self.source != Some(MeetingSource::Hold(hold.id)))
-            .filter(|hold| {
-                hold.slots
+        let mut next_expiry: Option<i64> = None;
+        for hold in holds {
+            if hold.expires > now
+                && self.source != Some(MeetingSource::Hold(hold.id))
+                && hold
+                    .slots
                     .iter()
                     .any(|slot| slot.overlaps(self.interval.start, self.interval.end))
-            })
-            .count();
-        let count = count + reserved;
+            {
+                count += 1;
+                next_expiry = Some(next_expiry.map_or(hold.expires, |at| at.min(hold.expires)));
+            }
+        }
         Ok(if self.revision != store.calendar_revision() {
             Check::Unknown
         } else if count == 0 {
             Check::Clear
         } else {
-            Check::Overlap(count)
+            Check::Overlap { count, next_expiry }
         })
     }
 }
@@ -122,7 +126,10 @@ enum Check {
     Hidden,
     Unknown,
     Clear,
-    Overlap(usize),
+    Overlap {
+        count: usize,
+        next_expiry: Option<i64>,
+    },
 }
 
 impl Check {
@@ -131,7 +138,7 @@ impl Check {
             Self::Hidden => nsh_core::t!("office.meeting.hidden"),
             Self::Unknown => nsh_core::t!("office.meeting.unchecked"),
             Self::Clear => nsh_core::t!("office.meeting.checked"),
-            Self::Overlap(count) => nsh_core::t!("office.meeting.busy", count = count),
+            Self::Overlap { count, .. } => nsh_core::t!("office.meeting.busy", count = count),
         }
     }
 }
@@ -169,8 +176,23 @@ pub(super) fn notice(
             }
             answer
         };
+        // Expiry does not publish a calendar edit. Only arm a timer for
+        // holds that actually affect this window. Its owner goes away on
+        // a time change, a new result or dismissal of the meeting editor.
+        if let Check::Overlap {
+            next_expiry: Some(at),
+            ..
+        } = check
+            && let Some(now) = ui::now(TimeZone::UTC)
+        {
+            let millis = at
+                .saturating_mul(1000)
+                .saturating_sub(now.timestamp().as_millisecond());
+            let delay = Duration::from_millis(u64::try_from(millis).unwrap_or_default());
+            set_timeout(delay, move || found.refetch());
+        }
         Some(match check {
-            Check::Overlap(_) => ui::caution(move || check.text()).into_element(),
+            Check::Overlap { .. } => ui::caution(move || check.text()).into_element(),
             _ => ui::note(move || check.text()).into_element(),
         })
     })
@@ -185,7 +207,7 @@ pub(super) async fn warning(
 ) -> Option<String> {
     let window = Window::new(store, source, &invitation.start, invitation.end.as_ref()?)?;
     match window.lookup(store).await.unwrap_or(Check::Unknown) {
-        check @ (Check::Overlap(_) | Check::Unknown) => Some(check.text()),
+        check @ (Check::Overlap { .. } | Check::Unknown) => Some(check.text()),
         Check::Clear | Check::Hidden => None,
     }
 }

@@ -92,7 +92,9 @@ pub(in crate::engine) fn times(
         }
         times = recurrence::expand(&event, from, to, &reader)
             .into_iter()
-            .filter(|item| item.status != EventStatus::Cancelled)
+            // Calendar expansion includes ongoing appointments. This preview
+            // lists starts, including a moved instance at the exact cutoff.
+            .filter(|item| item.start >= from && item.status != EventStatus::Cancelled)
             .take(5)
             .map(|item| CalendarPreviewTime {
                 start: item.start,
@@ -118,6 +120,47 @@ mod tests {
             seconds: text.parse::<Timestamp>().unwrap().as_second(),
             all_day: false,
         }
+    }
+
+    #[test]
+    fn review_probe_next_starts_exclude_occurrences_already_underway() {
+        let rule = CalendarPattern {
+            rule: "FREQ=DAILY;COUNT=2".to_owned(),
+            start: utc("2030-01-02T09:00Z"),
+            end: utc("2030-01-02T10:00Z"),
+            exdates: vec![],
+            exceptions: vec![],
+        };
+        let from = utc("2030-01-03T09:30Z").seconds;
+        let slots = times(rule, from, "UTC").unwrap();
+        assert!(
+            slots.is_empty(),
+            "No future start after {from}, got {slots:?}"
+        );
+    }
+
+    #[test]
+    fn preview_counts_five_actual_starts_including_a_move_to_the_cutoff() {
+        let rule = CalendarPattern {
+            rule: "FREQ=DAILY;COUNT=6".to_owned(),
+            start: utc("2030-01-02T09:00Z"),
+            end: utc("2030-01-02T10:00Z"),
+            exdates: vec![],
+            exceptions: vec![PatternException {
+                instance: utc("2030-01-03T09:00Z"),
+                start: Some(utc("2030-01-02T09:30Z")),
+                end: None,
+                cancelled: false,
+            }],
+        };
+        let from = utc("2030-01-02T09:30Z").seconds;
+        let slots = times(rule, from, "UTC").unwrap();
+        assert_eq!(slots.len(), 5);
+        assert_eq!(slots.first().unwrap().start, from);
+        assert_eq!(
+            slots.last().unwrap().start,
+            utc("2030-01-07T09:00Z").seconds
+        );
     }
 
     #[test]
