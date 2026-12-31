@@ -173,6 +173,101 @@ fn queued_mail_and_drafts_follow_a_native_mailbox_or_protocol_change_only_after_
 }
 
 #[test]
+fn changing_a_microsoft_delegate_cannot_relabel_cached_mail_even_without_a_queue() {
+    use crate::{MailboxRecord, NewMessage};
+    use fluxmail_proto::MailboxRole;
+
+    let graph = |address: Option<&str>| {
+        ServerSettings::Graph(GraphSettings {
+            mailbox: address.map(|address| EmailAddress::parse(address).unwrap()),
+        })
+    };
+    let team = graph(Some("team@example.com"));
+    let own = graph(None);
+    for (previous, next) in [
+        (own.clone(), team.clone()),
+        (team.clone(), own.clone()),
+        (team.clone(), graph(Some("billing@example.com"))),
+        (settings(), team.clone()),
+        (team, settings()),
+    ] {
+        let (engine, mut fx, id) = setup();
+        fx.storage.set_account_settings(id, &previous).unwrap();
+        let current = || fx.storage.account(id).unwrap().unwrap();
+        assert!(check(&fx.storage, &current(), &next, None).is_ok());
+        let inbox = fx
+            .storage
+            .insert_mailbox(
+                id,
+                &MailboxRecord {
+                    remote: "old-inbox".into(),
+                    path: vec!["Inbox".into()],
+                    role: MailboxRole::Inbox,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap()
+            .mailbox
+            .id;
+        fx.storage
+            .insert_messages(
+                inbox,
+                vec![NewMessage {
+                    uid: 1,
+                    subject: "Private report".into(),
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap();
+        let current = fx.storage.account(id).unwrap().unwrap();
+        assert!(check(&fx.storage, &current, &previous, None).is_ok());
+        assert!(review(&engine, id, &next).is_empty());
+        let secret = (next.auth() == Auth::Password).then(|| PASSWORD.to_owned());
+        for command in [
+            Command::ConfigureAccount {
+                id,
+                settings: next.clone(),
+                secret: secret.clone(),
+            },
+            Command::ConfigureAccountChecked {
+                id,
+                previous: Box::new(previous.clone()),
+                settings: next.clone(),
+                secret: secret.clone(),
+                expected: vec![],
+            },
+            Command::OpenMailbox {
+                id,
+                settings: next.clone(),
+                secret,
+                abandon: vec![],
+            },
+        ] {
+            assert!(matches!(
+                engine.execute(command),
+                Err(Error::GraphMailboxInUse)
+            ));
+        }
+        // A worker may have cached the first folder while login was being verified.
+        assert!(matches!(
+            engine.store_settings(id, &next, &[]),
+            Err(Error::GraphMailboxInUse)
+        ));
+        assert_eq!(
+            fx.storage.account(id).unwrap().unwrap().settings,
+            Some(previous)
+        );
+        assert_eq!(
+            fx.storage.mailbox(inbox).unwrap().unwrap().mailbox.account,
+            id
+        );
+        assert_eq!(fx.server.connects(), 0);
+    }
+}
+
+#[test]
 fn confirming_a_protocol_change_keeps_local_delivery_on_its_original_schedule() {
     let (engine, mut fx, id) = setup();
     let previous = ServerSettings::Jmap(jmap());
