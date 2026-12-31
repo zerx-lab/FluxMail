@@ -5413,6 +5413,38 @@ fn a_flag_changed_back_during_an_upload_is_sent_once_the_message_is_there() {
 }
 
 #[test]
+fn abandoning_a_store_search_discards_the_reply_and_never_asks_the_next_folder() {
+    let rig = Rig::new(Placement::Direct);
+    let approval = crate::driver::SearchApproval::default();
+    let stop = approval.abandon.clone();
+    let criteria = SearchCriteria::default();
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 0),
+            folder("other", "Other", None, 0),
+        ]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::Delta("other", None, delta(vec![], "o", false, false)),
+        Action::DuringSearch(Box::new(move || stop.abandon())),
+        Action::Search("in", criteria.clone(), vec![item("private", 1)]),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let request = Request::Search {
+        approval: Some(approval),
+        mailboxes: vec![inbox, rig.mailbox("other").mailbox.id],
+        criteria,
+        limit: 10,
+    };
+    assert!(matches!(
+        rig.driver(&script).serve(&rig.ctx(), &request),
+        Err(Error::SearchStopped)
+    ));
+    assert!(!holds(&rig, inbox, "private"));
+    script.assert_done();
+}
+
+#[test]
 fn a_checked_store_search_stops_before_the_next_folder_when_the_first_times_out() {
     use crate::driver::{SearchApproval, SearchTarget};
 
@@ -5423,11 +5455,14 @@ fn a_checked_store_search_stops_before_the_next_folder_when_the_first_times_out(
         .clone()
         .set_account_settings(rig.account, &settings)
         .unwrap();
-    let approval = SearchApproval::new(Arc::new(SearchTarget {
-        account: rig.account,
-        address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
-        settings,
-    }));
+    let approval = SearchApproval {
+        target: Some(Arc::new(SearchTarget {
+            account: rig.account,
+            address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
+            settings,
+        })),
+        ..SearchApproval::default()
+    };
     let expires = approval.expired.clone();
     let criteria = SearchCriteria {
         subject: Some("report".to_owned()),
@@ -5469,11 +5504,14 @@ fn checked_store_search_cannot_store_an_answer_after_the_delegated_mailbox_chang
     let mut storage = rig.fixture.storage.clone();
     let account = rig.account;
     storage.set_account_settings(account, &settings).unwrap();
-    let approval = SearchApproval::new(Arc::new(SearchTarget {
-        account,
-        address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
-        settings,
-    }));
+    let approval = SearchApproval {
+        target: Some(Arc::new(SearchTarget {
+            account,
+            address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
+            settings,
+        })),
+        ..SearchApproval::default()
+    };
     let criteria = SearchCriteria {
         subject: Some("report".to_owned()),
         ..SearchCriteria::default()
@@ -7727,6 +7765,73 @@ fn a_server_search_does_not_repeat_a_message_by_another_copy_on_the_next_page() 
     assert_eq!(first, [labelled]);
     let (second, _) = page(Some(next.unwrap()));
     assert_eq!(second, [remote_message(&fx, all, "report old").unwrap()]);
+    script.assert_done();
+}
+
+#[test]
+fn a_newer_server_copy_cannot_hide_the_only_local_hit_or_the_hit_between_them() {
+    let criteria = SearchCriteria {
+        subject: Some("report".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let rest = SearchCriteria {
+        before: Some(21),
+        ..criteria.clone()
+    };
+    let all = RemoteFolder {
+        role: Some(MailboxRole::All),
+        ..folder("all", "All Mail", None, 2)
+    };
+    let new = item("report", 30);
+    let middle = item("report from server", 20);
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 0),
+            all,
+            folder("work", "Work", None, 1),
+        ]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::Delta("all", None, delta(vec![new.clone()], "a", false, false)),
+        Action::Delta(
+            "work",
+            None,
+            delta(vec![item("report", 10)], "w", false, false),
+        ),
+        Action::Hits("all", criteria.clone(), vec![new.clone()], vec![]),
+        Action::Hits("all", criteria.clone(), vec![new, middle.clone()], vec![]),
+        Action::Hits("all", rest.clone(), vec![middle.clone()], vec![]),
+        Action::Hits("all", rest, vec![middle], vec![]),
+    ]);
+    let (fx, engine, _events, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
+    let work = remote_mailbox(&fx, account, "work");
+    let labelled = remote_message(&fx, work, "report").unwrap();
+    let page = |remote, cursor| {
+        let Response::Search(found) = engine
+            .query(Query::Search(fluxmail_proto::Search {
+                scope: fluxmail_proto::SearchScope::Account(account),
+                criteria: criteria.clone(),
+                remote,
+                limit: 1,
+                cursor,
+            }))
+            .unwrap()
+        else {
+            panic!("not a search answer")
+        };
+        found
+    };
+    assert_eq!(page(false, None).messages.first().unwrap().id, labelled);
+    let first = page(true, None);
+    assert_eq!(
+        first.messages.first().unwrap().subject,
+        "report from server"
+    );
+    let second = page(true, Some(first.next.unwrap()));
+    assert_eq!(second.messages.first().unwrap().id, labelled);
+    assert!(second.next.is_none());
     script.assert_done();
 }
 

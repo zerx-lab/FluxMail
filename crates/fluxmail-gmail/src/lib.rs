@@ -24,7 +24,7 @@ use failures::Failures;
 use fluxmail_engine::{
     AddressBookSession, ArchivePage, BackfillPage, Clock, Delta, Envelope, IdleOutcome, Interrupt,
     Login, Lookup, PubSub, RemoteEdit, RemoteError, RemoteErrorKind, RemoteFolder, RemoteItem,
-    ServerRule, StoreConnector, StoreFeatures, StoreSession, SystemClock,
+    SearchHits, ServerRule, StoreConnector, StoreFeatures, StoreSession, SystemClock,
 };
 use fluxmail_net::Network;
 use fluxmail_proto::{
@@ -539,9 +539,31 @@ impl StoreSession for Session {
         criteria: &SearchCriteria,
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
+        self.search_hits_while(folder, criteria, limit, &|| true)
+            .map(|hits| hits.items)
+    }
+    fn search_hits_while(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<SearchHits, RemoteError> {
         self.sync_cache.invalidate_messages();
-        self.http
-            .search(|| sync::search(&self.http, &mut self.sync_cache, folder, criteria, limit))
+        let items = self.http.search(|| {
+            sync::search(
+                &self.http,
+                &mut self.sync_cache,
+                folder,
+                criteria,
+                limit,
+                waiting,
+            )
+        })?;
+        Ok(SearchHits {
+            items,
+            snippets: Vec::new(),
+        })
     }
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
         Err(unsupported("Gmail REST does not expose storage quota"))

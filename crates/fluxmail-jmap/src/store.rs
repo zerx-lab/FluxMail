@@ -275,7 +275,17 @@ impl StoreSession for JmapSession {
         criteria: &SearchCriteria,
         limit: u32,
     ) -> Result<SearchHits, RemoteError> {
-        JmapSession::search_hits(self, folder, criteria, limit)
+        self.search_hits_while(folder, criteria, limit, &|| true)
+    }
+
+    fn search_hits_while(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<SearchHits, RemoteError> {
+        JmapSession::search_hits(self, folder, criteria, limit, waiting)
     }
 
     fn send_receipt(&mut self, receipt: &RemoteReceipt<'_>) -> Result<(), RemoteError> {

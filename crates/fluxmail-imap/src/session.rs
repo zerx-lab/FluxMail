@@ -576,15 +576,64 @@ so mailbox names cannot be exchanged with it",
         Ok(answer)
     }
 
+    fn search_while(
+        &mut self,
+        criteria: &SearchCriteria,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<Vec<Uid>, RemoteError> {
+        let search = search::command(criteria, self.features, Return::All)?;
+        let answer = self.search_paged_while(&search.command, usize::MAX, waiting)?;
+        if !waiting() {
+            return Ok(Vec::new());
+        }
+        let found = expand(&Self::ranges_of(&answer))?;
+        let Some(wanted) = search.attachments else {
+            return Ok(found);
+        };
+        // The server cannot search for attachments: read the structures.
+        let commands: Vec<Command<'_>> = self
+            .sets(&found)
+            .iter()
+            .map(|set| Command::new("UID FETCH").arg(set).arg("BODYSTRUCTURE"))
+            .collect();
+        let mut with_attachments: HashSet<Uid> = HashSet::new();
+        for answer in self.exec_all(&commands)? {
+            for line in &answer.untagged {
+                if let Some(Response::Fetch(fetch)) = response::parse(line)
+                    && let (Some(uid), Some(structure)) = (fetch.uid, &fetch.structure)
+                    && structure.has_attachments()
+                {
+                    with_attachments.insert(uid);
+                }
+            }
+        }
+        Ok(found
+            .into_iter()
+            .filter(|uid| with_attachments.contains(uid) == wanted)
+            .collect())
+    }
+
     /// The answers of a `UID SEARCH`, paged under a message limit until
     /// `wanted` uids are found or none are left: the uids below are asked
     /// for with the key `UID` added to `search`.
     fn search_paged(&mut self, search: &Command<'_>, wanted: usize) -> Result<Answer, RemoteError> {
+        self.search_paged_while(search, wanted, &|| true)
+    }
+
+    fn search_paged_while(
+        &mut self,
+        search: &Command<'_>,
+        wanted: usize,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<Answer, RemoteError> {
         let answer = self.exchange_paged(
             search,
             1,
             |top| search.clone().arg(&format!("UID 1:{top}")),
             |lines| {
+                if !waiting() {
+                    return true;
+                }
                 wanted < usize::MAX
                     && lines
                         .iter()
@@ -1704,33 +1753,7 @@ impl MailSession for ImapSession {
     }
 
     fn search(&mut self, criteria: &SearchCriteria) -> Result<Vec<Uid>, RemoteError> {
-        let search = search::command(criteria, self.features, Return::All)?;
-        let answer = self.search_paged(&search.command, usize::MAX)?;
-        let found = expand(&Self::ranges_of(&answer))?;
-        let Some(wanted) = search.attachments else {
-            return Ok(found);
-        };
-        // The server cannot search for attachments: read the structures.
-        let commands: Vec<Command<'_>> = self
-            .sets(&found)
-            .iter()
-            .map(|set| Command::new("UID FETCH").arg(set).arg("BODYSTRUCTURE"))
-            .collect();
-        let mut with_attachments: HashSet<Uid> = HashSet::new();
-        for answer in self.exec_all(&commands)? {
-            for line in &answer.untagged {
-                if let Some(Response::Fetch(fetch)) = response::parse(line)
-                    && let (Some(uid), Some(structure)) = (fetch.uid, &fetch.structure)
-                    && structure.has_attachments()
-                {
-                    with_attachments.insert(uid);
-                }
-            }
-        }
-        Ok(found
-            .into_iter()
-            .filter(|uid| with_attachments.contains(uid) == wanted)
-            .collect())
+        self.search_while(criteria, &|| true)
     }
 
     fn search_newest(
@@ -1738,7 +1761,16 @@ impl MailSession for ImapSession {
         criteria: &SearchCriteria,
         count: u32,
     ) -> Result<Vec<Uid>, RemoteError> {
-        if count == 0 {
+        self.search_newest_while(criteria, count, &|| true)
+    }
+
+    fn search_newest_while(
+        &mut self,
+        criteria: &SearchCriteria,
+        count: u32,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<Vec<Uid>, RemoteError> {
+        if count == 0 || !waiting() {
             return Ok(Vec::new());
         }
         let wanted = usize::try_from(count).unwrap_or(usize::MAX);
@@ -1768,7 +1800,7 @@ impl MailSession for ImapSession {
             newest.sort_unstable();
             return Ok(newest);
         }
-        let found = self.search(criteria)?;
+        let found = self.search_while(criteria, waiting)?;
         Ok(found
             .get(found.len().saturating_sub(wanted)..)
             .unwrap_or_default()
