@@ -1132,9 +1132,22 @@ impl Store {
     }
 
     fn update_outbox(self, items: Vec<OutboxItem>) {
-        compose::pass_compose_ids(&items);
+        let active = |id| {
+            items
+                .iter()
+                .any(|item| item.id == id && item.state != OutboxState::Returned)
+        };
+        self.outbox_failures
+            .with(|known| known.retain(|id, _| active(*id)));
+        self.notifications.clear_outbox(|id| !active(id));
+        self.observe_outbox(&items);
+        self.outbox.set(items);
+    }
+
+    fn observe_outbox(self, items: &[OutboxItem]) {
+        compose::pass_compose_ids(items);
         self.known_outbox.with(|known| {
-            for item in &items {
+            for item in items {
                 let recipients: String = item
                     .to
                     .iter()
@@ -1150,15 +1163,7 @@ impl Store {
                 );
             }
         });
-        let active = |id| {
-            items
-                .iter()
-                .any(|item| item.id == id && item.state != OutboxState::Returned)
-        };
-        self.outbox_failures
-            .with(|known| known.retain(|id, _| active(*id)));
-        self.notifications.clear_outbox(|id| !active(id));
-        for item in &items {
+        for item in items {
             if let OutboxState::Failed(failure) = &item.state {
                 let reason = if item.invitation_reply.is_some() && !item.accepted {
                     describe(failure).for_invitation_reply()
@@ -1180,7 +1185,6 @@ impl Store {
                 }
             }
         }
-        self.outbox.set(items);
     }
 
     fn report_pending_failures(self, account: AccountId, operations: &[PendingOperation]) {

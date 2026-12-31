@@ -1057,8 +1057,7 @@ impl Engine {
             Cancellation::Undo | Cancellation::Discard => {
                 give_up_filing(storage, &entry)?;
                 reopen_receipt(storage, &entry)?;
-                storage.delete_outbox(id)?;
-                announce_outbox(storage)
+                remove_entry(storage, &entry, Removal::Discard)
             }
         }
     }
@@ -1594,22 +1593,47 @@ fn reopen_receipt(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), E
 /// Removes an entry whose last attempt reached nobody. It is announced as
 /// taken back unless an earlier one may have reached someone.
 fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
-    let id = entry.item.id;
     give_up_filing(storage, entry)?;
     reopen_receipt(storage, entry)?;
-    // A failed read after deletion would lose the writer's only copy and
-    // leave a caller thinking the cancellation failed. The lock keeps the
-    // rest of the snapshot current through deletion and publication.
-    let mut items = outbox_items(&**storage)?;
-    items.retain(|item| item.id != id);
-    if storage.delete_outbox(id)? {
+    remove_entry(storage, entry, Removal::Cancel)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Sent,
+    Discard,
+    Cancel,
+}
+
+fn remove_entry(
+    storage: &mut Locked<'_>,
+    entry: &OutboxEntry,
+    reason: Removal,
+) -> Result<(), Error> {
+    let id = entry.item.id;
+    // While a draft can still be taken back, do the fallible read before
+    // deleting the writer's only copy.
+    let snapshot = if reason == Removal::Cancel {
+        let mut items = outbox_items(&**storage)?;
+        items.retain(|item| item.id != id);
+        Some(items)
+    } else {
+        None
+    };
+    let undone = reason == Removal::Cancel && !entry.uncertain;
+    if !storage.delete_outbox(id)? {
+        return Ok(());
+    }
+    if let Some(items) = snapshot {
         storage.publish(Event::OutboxChanged(items));
-        if !entry.uncertain {
-            storage.publish(Event::OutgoingCanceled {
-                id,
-                account: entry.item.account,
-            });
-        }
+    } else {
+        announce_outbox(storage)?;
+    }
+    if undone {
+        storage.publish(Event::OutgoingCanceled {
+            id,
+            account: entry.item.account,
+        });
     }
     Ok(())
 }

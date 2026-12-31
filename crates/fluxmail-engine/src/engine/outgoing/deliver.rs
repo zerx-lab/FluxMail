@@ -2824,8 +2824,7 @@ fn finish(
             message: saved.ok_or_else(|| protocol("the draft was not cached"))?,
         },
     };
-    storage.delete_outbox(id)?;
-    announce_outbox(storage)?;
+    super::remove_entry(storage, entry, super::Removal::Sent)?;
     storage.publish(event);
     Ok(())
 }
