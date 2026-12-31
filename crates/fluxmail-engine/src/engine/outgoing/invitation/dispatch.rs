@@ -46,8 +46,10 @@ impl InvitationDispatch {
         } else {
             storage.invitation(account, &choice.uid, "")?
         };
+        // An earlier copy of the version held still asks the same thing: only
+        // a higher `SEQUENCE` leaves nothing of it to answer.
         if held.as_ref().is_some_and(|r| {
-            (r.cancelled && r.sequence >= choice.sequence) || invites::outdated(r, &request)
+            r.sequence > choice.sequence || (r.cancelled && r.sequence == choice.sequence)
         }) || series
             .as_ref()
             .is_some_and(|r| r.cancelled && r.sequence >= choice.sequence)
@@ -60,6 +62,9 @@ impl InvitationDispatch {
         // A routine RSVP alters just the answer, even if a local deletion
         // takes place while delivery is pending.
         let attendance_only = from_calendar
+            || held
+                .as_ref()
+                .is_some_and(|r| invites::outdated(r, &request))
             || (!request.state.refused
                 && match &held {
                     Some(record) => !deleted_here(storage, account, record)?,
@@ -136,8 +141,15 @@ impl InvitationDispatch {
         let Some(held) = storage.invitation(account, &self.choice.uid, &key)? else {
             return Ok(false);
         };
+        // Answering an earlier copy leaves the later stamp held before.
+        let stamp = self
+            .version
+            .filter(|(sequence, _)| *sequence == self.choice.sequence)
+            .map_or(self.request.stamp, |(_, stamp)| {
+                stamp.max(self.request.stamp)
+            });
         Ok(!held.cancelled
-            && version(&held) == (self.choice.sequence, self.request.stamp)
+            && version(&held) == (self.choice.sequence, stamp)
             && held.response == Some(self.choice.response)
             && person(&held, &self.attendee.address).is_some_and(|answer| {
                 answer.stamp == at && answer.participant.status == self.attendee.status
@@ -182,11 +194,13 @@ pub(in crate::engine::outgoing) fn verify(
     let same_organizer = reply.request.organizer.as_ref().is_some_and(|organizer| {
         matches!(entry.envelope.recipients.as_slice(), [to] if compose::wire_address(&organizer.address) == *to)
     });
+    // The invitation's row may be gone by now, expunged or synced anew under
+    // another id; the answer stands without it.
     if !same_sender
         || !same_organizer
         || storage
             .message_location(reply.choice.message)?
-            .is_none_or(|m| m.account != account)
+            .is_some_and(|m| m.account != account)
         || !reply.current(storage, account)?
     {
         return Err(Error::CalendarChanged);
@@ -208,11 +222,14 @@ pub(in crate::engine::outgoing) fn confirmed(
     if replay && !reply.recorded(storage, account, entry.item.queued_at)? {
         return Ok(());
     }
+    let message = storage
+        .message_location(reply.choice.message)?
+        .map(|_| reply.choice.message);
     let mut request = reply.request.clone();
     record_answer(
         storage,
         account,
-        reply.choice.message,
+        message,
         &mut request,
         (reply.attendee.clone(), reply.choice.response),
         entry.item.queued_at,

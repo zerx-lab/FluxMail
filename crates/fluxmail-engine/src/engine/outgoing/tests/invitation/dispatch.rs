@@ -169,3 +169,56 @@ fn an_accepted_reply_repairs_an_interrupted_calendar_write_but_never_reverts_a_n
     assert_eq!(inbox.standing(ADA), [ParticipationStatus::Accepted; 3]);
     assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 2);
 }
+
+#[test]
+fn an_earlier_copy_of_the_same_version_can_still_be_answered() {
+    use crate::engine::outgoing::invitation::dispatch::confirmed;
+    let inbox = Inbox::open();
+    let first = original(&inbox);
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(1, 2, "20261216T11", WEEKLY)]),
+    );
+    let starts = inbox.starts();
+    let id = failed_reply(&inbox, first, InvitationResponse::Accepted);
+    let shown = inbox.shown().first().unwrap().event;
+    let mut storage = inbox.engine.shared.lock().unwrap();
+    let before = storage.calendar_event(shown).unwrap().unwrap();
+    let accepted = storage
+        .set_outbox_progress(id, None, Some(&crate::OutboxPhase::Submitted))
+        .unwrap()
+        .unwrap();
+    confirmed(&mut storage, &accepted).unwrap();
+    // A crash before the calendar write is still repaired.
+    assert!(storage.update_calendar_event(&before).unwrap());
+    confirmed(&mut storage, &accepted).unwrap();
+    storage.delete_outbox(id).unwrap();
+    drop(storage);
+    assert_eq!(inbox.record().response, Some(InvitationResponse::Accepted));
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::Accepted; 3]);
+    // The schedule stays that of the later copy.
+    assert_eq!(inbox.starts(), starts);
+}
+
+#[test]
+fn a_queued_answer_is_still_sent_after_the_invitation_mail_is_gone() {
+    let inbox = Inbox::open();
+    let message = original(&inbox);
+    let id = failed_reply(&inbox, message, InvitationResponse::Accepted);
+    inbox.fixture.server.expunge("INBOX", 1);
+    sync(&inbox.engine, &inbox.events, inbox.account);
+    let location = inbox
+        .engine
+        .shared
+        .lock()
+        .unwrap()
+        .message_location(message);
+    assert_eq!(location.unwrap(), None);
+    inbox.engine.execute(Command::RetryOutgoing { id }).unwrap();
+    until(&inbox.events, |event| {
+        matches!(event, Event::MessageSent { .. })
+    });
+    assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 2);
+    assert_eq!(inbox.record().response, Some(InvitationResponse::Accepted));
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::Accepted; 3]);
+}

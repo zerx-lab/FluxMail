@@ -483,7 +483,7 @@ impl Engine {
 fn record_answer(
     storage: &mut Locked<'_>,
     account: AccountId,
-    message: MessageId,
+    message: Option<MessageId>,
     invitation: &mut Invitation,
     (me, response): (Participant, InvitationResponse),
     now: i64,
@@ -511,15 +511,7 @@ fn record_answer(
         invitation.method = InvitationMethod::Reply;
         invitation.attendees = vec![me];
     }
-    mirror_invitation(
-        storage,
-        account,
-        Some(message),
-        invitation,
-        &[],
-        &record,
-        now,
-    )?;
+    mirror_invitation(storage, account, message, invitation, &[], &record, now)?;
     Ok(())
 }
 
