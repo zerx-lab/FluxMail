@@ -8,7 +8,7 @@ pub(in crate::engine) fn times(
     from: i64,
     zone: &str,
 ) -> Result<Vec<CalendarPreviewTime>, Error> {
-    let reader = TimeZone::get(zone).map_err(|_| invalid("unknown preview time zone"))?;
+    let reader = viewer_zone(zone).map_err(|_| invalid("unknown preview time zone"))?;
     let bad = || invalid("invalid date or rule in calendar preview");
     Timestamp::from_second(from).map_err(|_| bad())?;
     let all_day = pattern.start.all_day;
@@ -137,6 +137,39 @@ mod tests {
             slots.is_empty(),
             "No future start after {from}, got {slots:?}"
         );
+    }
+
+    #[test]
+    fn fixed_viewer_offsets_expand_floating_starts_before_testing_the_cutoff() {
+        let floating = |time| EventTime {
+            zone: EventZone::Floating,
+            ..utc(time)
+        };
+        let rule = CalendarPattern {
+            rule: "FREQ=DAILY;COUNT=2".to_owned(),
+            start: floating("2030-01-02T09:00Z"),
+            end: floating("2030-01-02T10:00Z"),
+            exdates: vec![],
+            exceptions: vec![],
+        };
+        for (zone, first) in [
+            ("+05:30", "2030-01-02T03:30Z"),
+            ("-03:30", "2030-01-02T12:30Z"),
+            ("+08:00", "2030-01-02T01:00Z"),
+        ] {
+            let start = utc(first).seconds;
+            let times = times(rule.clone(), start + 1_800, zone).unwrap();
+            assert_eq!(times.len(), 1);
+            assert_eq!(times.first().unwrap().start, start + 86_400);
+        }
+        for invalid in [
+            "+05:60",
+            "+01:15 extra",
+            "-06:00[Europe/Paris]",
+            "GMT+05:30",
+        ] {
+            assert!(times(rule.clone(), rule.start.seconds, invalid).is_err());
+        }
     }
 
     #[test]

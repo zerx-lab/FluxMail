@@ -130,7 +130,7 @@ fn busy_days(planner: Planner, first: Memo<Date>) -> Memo<Rc<BTreeSet<Date>>> {
     let days = resource(
         move || {
             matches!(store.load(), Load::Ready).then(|| {
-                let zone = ui::local_zone().iana_name().map(str::to_owned);
+                let zone = ui::calendar_zone(&ui::local_zone());
                 (first.get(), zone, store.calendar_revision())
             })
         },

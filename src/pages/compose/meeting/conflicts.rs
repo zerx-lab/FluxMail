@@ -78,7 +78,7 @@ impl Window {
             .calendar_events(
                 self.interval.start.saturating_sub(DAY),
                 self.interval.end.saturating_add(DAY),
-                self.zone.iana_name().map(str::to_owned),
+                ui::calendar_zone(&self.zone),
             )
             .await?;
         let addresses = if rows

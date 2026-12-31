@@ -317,7 +317,10 @@ fn edit(
             } else {
                 nsh_core::t!(
                     "office.meeting.zone",
-                    zone = ui::local_zone().iana_name().unwrap_or("UTC")
+                    zone = model::zone_label(
+                        &ui::local_zone(),
+                        fields.start.get().unwrap_or_default()
+                    )
                 )
             }
         }))

@@ -82,7 +82,7 @@ async fn answer_selected(
     current: impl Fn() -> bool,
 ) -> Result<(), Message> {
     let store = planner.store;
-    let zone = ui::local_zone().iana_name().map(str::to_owned);
+    let zone = ui::calendar_zone(&ui::local_zone());
     let mut scope = CalendarReplyScope::Occurrence;
     if occurrence.recurring {
         let event = store

@@ -21,6 +21,21 @@ pub(crate) fn local_zone() -> TimeZone {
     system_zone().unwrap_or(TimeZone::UTC)
 }
 
+/// Reader zone on the calendar protocol. The device may only supply a
+/// fixed offset. Never freeze a named zone at today's offset for a series.
+pub(crate) fn calendar_zone(zone: &TimeZone) -> Option<String> {
+    if let Some(name) = zone.iana_name() {
+        return Some(name.to_owned());
+    }
+    let offset = zone.to_fixed_offset().ok()?;
+    (offset.seconds() % 60 == 0).then(|| {
+        Timestamp::UNIX_EPOCH
+            .to_zoned_datetime(zone.clone())
+            .strftime("%:z")
+            .to_string()
+    })
+}
+
 /// The zone a platform calls `name`: an IANA name, or an offset from UTC.
 fn zone_named(name: &str) -> Option<TimeZone> {
     // Android's `GMT+01:00` is an hour east of UTC; read whole it would be a
@@ -358,7 +373,20 @@ pub(crate) fn message_date(seconds: i64) -> Option<SharedString> {
 mod tests {
     use jiff::tz::{self, TimeZone};
 
-    use super::zone_named;
+    use super::{calendar_zone, zone_named};
+
+    #[test]
+    fn fixed_viewer_zone_keeps_the_platform_sign_and_named_zone_rules() {
+        for (device, expected) in [
+            ("GMT+05:30", "+05:30"),
+            ("GMT-03:30", "-03:30"),
+            ("GMT+08:00", "+08:00"),
+            ("Europe/Berlin", "Europe/Berlin"),
+        ] {
+            let zone = zone_named(device).unwrap();
+            assert_eq!(calendar_zone(&zone).as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn a_platform_zone_is_a_name_or_an_offset() {

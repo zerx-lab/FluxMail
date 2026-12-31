@@ -41,7 +41,7 @@ impl Engine {
         response: InvitationResponse,
     ) -> Result<(), Error> {
         let zone = zone
-            .map_or(Ok(TimeZone::UTC), TimeZone::get)
+            .map_or(Ok(TimeZone::UTC), crate::engine::calendar::viewer_zone)
             .map_err(|_| Error::CalendarChanged)?;
         let (event, account) = {
             let storage = self.shared.lock()?;

@@ -326,7 +326,7 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
         None => people::suggested_sender(&senders, calendar.account, &roster.people),
     };
     let labels = sender_labels(&senders, &accounts);
-    let zone = ui::local_zone().iana_name().map(str::to_owned);
+    let zone = ui::calendar_zone(&ui::local_zone());
     let current = store
         .calendar_events(event.start, event.start.saturating_add(1), zone)
         .await?;
@@ -762,7 +762,7 @@ fn form(
                 }
                 let mut files = Vec::new();
                 if share {
-                    let zone = ui::local_zone().iana_name().map(str::to_owned);
+                    let zone = ui::calendar_zone(&ui::local_zone());
                     let bytes = store
                         .calendar_share((*event).clone(), zone, include_location)
                         .await?;

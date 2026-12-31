@@ -24,6 +24,16 @@ use crate::invites;
 use crate::recurrence::{self, same_instance};
 use crate::shared::Locked;
 
+/// A calendar reader may have only a fixed device offset. Accept the
+/// signed HH:MM form here, without treating arbitrary POSIX TZ rules as
+/// calendar names or changing the validation of an event's own TZID.
+pub(super) fn viewer_zone(name: &str) -> Result<TimeZone, jiff::Error> {
+    if matches!(name.as_bytes(), [b'+' | b'-', _, _, b':', _, _]) {
+        return jiff::fmt::temporal::DateTimeParser::new().parse_time_zone(name);
+    }
+    TimeZone::get(name)
+}
+
 static UID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The longest event title or calendar name kept.
@@ -81,7 +91,7 @@ impl Engine {
         }
         let reader = zone
             .as_deref()
-            .and_then(|name| TimeZone::get(name).ok())
+            .and_then(|name| viewer_zone(name).ok())
             .unwrap_or(TimeZone::UTC);
         let storage = self.shared.lock()?;
         let calendars = storage.calendars()?;

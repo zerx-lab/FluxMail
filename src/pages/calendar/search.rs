@@ -92,7 +92,7 @@ pub(super) fn dialog(planner: Planner) -> impl IntoElement {
             let (from, to) = range
                 .instants()
                 .ok_or(Message::Label("calendar.load_failed"))?;
-            let zone = ui::local_zone().iana_name().map(str::to_owned);
+            let zone = ui::calendar_zone(&ui::local_zone());
             // Whole-day dates are stored at UTC midnight. Near New Year a
             // neighbouring year's day can overlap this local year in UTC.
             let found = store.calendar_events(from, to, zone).await?;

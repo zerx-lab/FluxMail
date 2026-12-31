@@ -97,8 +97,13 @@ pub(super) fn in_time(invite: &NewInvitation, send_at: i64, here: TimeZone) -> b
 
 pub(super) fn zone() -> String {
     let zone = ui::local_zone();
-    zone.iana_name()
-        .map_or_else(|| nsh_core::t!("office.meeting.local"), str::to_owned)
+    if let Some(name) = zone.iana_name() {
+        return name.to_owned();
+    }
+    ui::calendar_zone(&zone).map_or_else(
+        || nsh_core::t!("office.meeting.local"),
+        |offset| nsh_core::t!("calendar.zone.fixed", offset = offset),
+    )
 }
 
 pub(super) fn preview(invite: &NewInvitation) -> String {
