@@ -37,6 +37,33 @@ fn retrying_a_record_that_could_not_be_read_loads_it() {
 }
 
 #[test]
+fn the_organizer_shows_and_updates_its_page_while_mail_keeps_changing() {
+    const REFRESH: &str = "role:button[Refresh organizer]";
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let mut record = MessageRecord {
+        task: Some(MailTask::default()),
+        ..Default::default()
+    };
+    db.set_message_record(MESSAGE, &record).unwrap();
+    // Changes come more often than a page takes to read.
+    app.send_host_event("arrive-amid-changes", json!(null))
+        .unwrap();
+    press(&mut app, "role:button[Mail organizer]");
+    app.wait_for("id:organizer-rows >> text:Dome schedule")
+        .unwrap();
+    record.task.as_mut().unwrap().note = "Confirm the dome".into();
+    db.set_message_record(MESSAGE, &record).unwrap();
+    app.wait_for("id:organizer-rows >> text:/Confirm the dome/")
+        .unwrap();
+    for _ in 0..5 {
+        app.wait(APART).unwrap();
+        assert!(app.screen().enabled(REFRESH).unwrap());
+    }
+}
+
+#[test]
 fn delegated_record_switch_clears_the_nested_editor_but_renaming_keeps_its_input() {
     let dir = tempdir().unwrap();
     let mut app = start(dir.path());

@@ -77,6 +77,13 @@ impl Backend for HoldingBackend {
         }
         if matches!(&query, Query::Organizer(_)) {
             team::before_page();
+            if ARRIVED.get() {
+                let answer = self.0.request(query);
+                return Box::pin(async move {
+                    timer(SLOW_READ).await;
+                    answer.await
+                });
+            }
         }
         if matches!(&query, Query::MessageRecord(_)) && FAIL_RECORD.replace(false) {
             return Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "not ready")) });

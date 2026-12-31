@@ -70,6 +70,8 @@ struct Center {
     month: Signal<Option<receipts::Month>>,
     cursors: Signal<Vec<OrganizerCursor>>,
     page: Signal<Rc<OrganizerPage>>,
+    /// The query and reload count that `page` answers.
+    answered: Signal<Option<(OrganizerQuery, u32)>>,
     chosen: Signal<HashSet<MessageId>>,
     scheduling: Signal<Option<Rc<Vec<OrganizerItem>>>>,
     team: Signal<team::Values>,
@@ -134,6 +136,7 @@ impl Center {
             task_undo: signal(Rc::new(Vec::new())),
             guard: scope::Guard::new(),
             cache: signal(None),
+            answered: signal(None),
             feedback: signal(HashMap::new()),
             summary: signal(String::new()),
             issue: signal(None),
@@ -177,6 +180,7 @@ impl Center {
     fn reset_rows(self) {
         self.chosen.set(HashSet::new());
         self.page.set(Rc::new(OrganizerPage::default()));
+        self.answered.set(None);
         self.issue.set(None);
         self.summary.set(String::new());
     }
@@ -415,26 +419,26 @@ fn panel(state: Center) -> impl IntoElement {
             }
         });
     });
+    // The mail and file revisions the latest load read, and what asks for
+    // another one.
+    let started = stored(None::<(u64, Option<u64>)>);
+    let again = signal(0_u64);
     let reader = resource(
         move || {
             if outdated.get() {
                 return None;
             }
-            let query = state.query();
-            let attachments = matches!(
-                query.view,
-                OrganizerView::Expenses(_) | OrganizerView::Cleanup(_)
-            )
-            .then(|| store.attachment_revision());
-            Some((
-                query,
-                store.mail_revision(),
-                attachments,
-                state.reload.get(),
-            ))
+            again.with(|_| ());
+            Some((state.query(), state.reload.get()))
         },
-        move |(query, _, _, _), _| async move {
+        move |(query, reload), _| async move {
             let storage = matches!(query.view, OrganizerView::Cleanup(_));
+            let files = storage || matches!(query.view, OrganizerView::Expenses(_));
+            started.replace(Some((
+                store.mail_revision(),
+                files.then(|| store.attachment_revision()),
+            )));
+            let question = (query.clone(), reload);
             let grouped = query.view.groups_subscriptions();
             let account = query.account;
             let page = store.organizer_page(query).await?;
@@ -453,11 +457,32 @@ fn panel(state: Center) -> impl IntoElement {
                     })
                 });
                 state.page.set(Rc::new(page));
+                state.answered.set(Some(question));
             });
             Ok::<(), Message>(())
         },
     );
-    let disabled = move || busy.get() || reader.loading() || reader.error().is_some();
+    // A resource drops its running load for a new one, so mail that keeps
+    // changing would never let a page finish. What changes during a load is
+    // read by one more after it.
+    effect(move || {
+        let (mail, files) = (store.mail_revision(), store.attachment_revision());
+        if !reader.loading()
+            && started.get().is_some_and(|(read_mail, read_files)| {
+                read_mail != mail || read_files.is_some_and(|read| read != files)
+            })
+        {
+            again.update(|turn| *turn = turn.wrapping_add(1));
+        }
+    });
+    // Reading the same question again leaves the rows and paging usable.
+    let waiting = computed(move || {
+        reader.loading()
+            && state
+                .answered
+                .with(|answered| answered.as_ref() != Some(&(state.query(), state.reload.get())))
+    });
+    let disabled = move || busy.get() || waiting.get() || reader.error().is_some();
     // Keep the list mounted across a refresh. Rebuilding it on every
     // indexing update can steal a press, focus or the scroll position
     // even when the message ids are unchanged.
@@ -580,7 +605,7 @@ fn panel(state: Center) -> impl IntoElement {
                         .child(
                             view().flex_1().min_w(px(0.0)).child(
                                 ui::caption(move || {
-                                    if reader.loading() && !has_rows.get() {
+                                    if waiting.get() {
                                         return nsh_core::t!("mail.loading");
                                     }
                                     state.page.with(|page| {
@@ -614,7 +639,7 @@ fn panel(state: Center) -> impl IntoElement {
                         )
                         .child(
                             ui::icon_button(Icon::Refresh, "organizer.refresh")
-                                .disabled(move || busy.get() || reader.loading())
+                                .disabled(move || busy.get() || waiting.get())
                                 .on_press(move || state.refresh()),
                         ),
                 ),
@@ -638,7 +663,7 @@ fn panel(state: Center) -> impl IntoElement {
                         .into_element(),
                 );
             }
-            Some(if reader.loading() {
+            Some(if waiting.get() {
                 ui::loading_state("mail.loading").into_element()
             } else {
                 view()
