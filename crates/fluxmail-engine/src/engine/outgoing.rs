@@ -967,10 +967,11 @@ impl Engine {
                             return Err(Error::ReplyActivityChanged);
                         }
                     }
-                    Some(DraftCheck::Merge { contacts, .. }) => {
-                        if let Some(contacts) = contacts {
-                            contacts.check(storage)?;
-                        }
+                    Some(DraftCheck::Merge {
+                        contacts: Some(contacts),
+                        ..
+                    }) => {
+                        contacts.check(storage)?;
                     }
                     Some(DraftCheck::Revision(expected)) => {
                         if meeting.is_none() {
@@ -982,7 +983,7 @@ impl Engine {
                             self.shared.clock.now(),
                         )?;
                     }
-                    None => {}
+                    Some(DraftCheck::Merge { contacts: None, .. }) | None => {}
                 }
                 Ok(None)
             },
