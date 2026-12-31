@@ -1197,12 +1197,13 @@ fn comparing_document_versions_swaps_the_baseline_and_keeps_selection_on_phone()
         );
         let mut app = start(dir.path(), phone);
         if phone {
-            app.set_viewport(Size::new(px(360.0), px(640.0))).unwrap();
             click(&mut app, "role:tab[Attachments]");
             app.wait_for("second.txt").unwrap();
             click(&mut app, "id:attachment-select-mode");
             click(&mut app, FIRST);
             click(&mut app, "id:attachment-select-file >> nth=1");
+            app.wait_for("2 selected").unwrap();
+            app.set_viewport(Size::new(px(360.0), px(640.0))).unwrap();
         } else {
             click(&mut app, CENTER);
             app.wait_for("second.txt").unwrap();
