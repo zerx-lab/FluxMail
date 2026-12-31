@@ -53,6 +53,7 @@ pub mod key_setting;
 pub mod local_rule;
 pub mod mailbox;
 pub mod mailbox_notification;
+pub mod merge_delivery;
 pub mod message;
 pub mod message_body;
 pub mod message_link;

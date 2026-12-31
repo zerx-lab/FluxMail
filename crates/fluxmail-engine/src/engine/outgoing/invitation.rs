@@ -454,6 +454,7 @@ impl Engine {
             Vec::new(),
             &[],
             None,
+            None,
             |storage| {
                 if let Some(target) = &target {
                     target.check(storage, account, message, &identity, &invitation)?;

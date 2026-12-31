@@ -1582,7 +1582,36 @@ pub trait Storage: Send {
         dispatch: Option<InvitationDispatch>,
         supersedes: Option<OutboxId>,
         meeting: Option<InvitationProof>,
+    ) -> Result<OutboxEntry, StorageError> {
+        self.enqueue_recorded(new, copies, dispatch, supersedes, meeting, None)
+    }
+
+    /// Insert both the outgoing entry and its optional merge record, or neither.
+    fn enqueue_recorded(
+        &mut self,
+        new: NewOutbox,
+        copies: Vec<NewCopy>,
+        dispatch: Option<InvitationDispatch>,
+        supersedes: Option<OutboxId>,
+        meeting: Option<InvitationProof>,
+        merge: Option<NewMerge>,
     ) -> Result<OutboxEntry, StorageError>;
+
+    fn merge_history(
+        &self,
+        account: AccountId,
+        mailbox: &str,
+        before: Option<OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, StorageError>;
+
+    fn confirm_merge(
+        &mut self,
+        account: AccountId,
+        mailbox: &str,
+        id: OutboxId,
+        previous: Option<i64>,
+        confirmed_at: Option<i64>,
+    ) -> Result<bool, StorageError>;
 
     /// The raw bytes of the copy `recipient` gets of the entry's message.
     fn outbox_copy_raw(
@@ -1655,7 +1684,17 @@ pub trait Storage: Send {
     fn set_outbox_uncertain(&mut self, id: OutboxId) -> Result<(), StorageError>;
 
     /// Removes the entry; `Ok(false)` when there is none with `id`.
-    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError>;
+    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
+        self.finish_outbox(id, fluxmail_proto::MergeStatus::Unknown)
+    }
+
+    /// Only the caller with evidence of acceptance or cancellation supplies
+    /// a final status. A disappearing entry is never proof of delivery.
+    fn finish_outbox(
+        &mut self,
+        id: OutboxId,
+        status: fluxmail_proto::MergeStatus,
+    ) -> Result<bool, StorageError>;
 
     // Keys
 
@@ -2953,6 +2992,83 @@ pub struct QueuedOp {
     /// The person gave the operation up: the driver takes back what it did
     /// here instead of sending it.
     pub discarded: bool,
+}
+
+/// Minimal local metadata for the merge journal. The engine generates the
+/// Message-ID and binds the mailbox at the same lock as outbox insertion.
+pub struct NewMerge {
+    pub first: Option<OutboxId>,
+    pub identity: IdentityId,
+    pub sender: String,
+    pub message_id: String,
+    pub mailbox: String,
+}
+
+impl NewMerge {
+    /// Do not parse ordinary mail or large attachments to update a journal.
+    /// Only cache explicit, locally available multipart reports.
+    pub fn report(raw: &[u8]) -> Option<fluxmail_proto::Report> {
+        let marker = b"multipart/report";
+        if raw.len() > 4 * 1024 * 1024
+            || !raw
+                .split(|byte| *byte == b'\n')
+                .take_while(|line| !line.is_empty() && *line != b"\r")
+                .any(|line| {
+                    line.windows(marker.len())
+                        .any(|part| part.eq_ignore_ascii_case(marker))
+                })
+        {
+            return None;
+        }
+        crate::parse::report(raw)
+    }
+
+    pub fn apply_report(
+        row: &mut fluxmail_proto::MergeDelivery,
+        message_id: &str,
+        report: &fluxmail_proto::Report,
+    ) -> bool {
+        if report.original_message_id.as_deref() != Some(message_id) {
+            return false;
+        }
+        let old = (row.bounced, row.receipt);
+        for recipient in &report.recipients {
+            let address = recipient
+                .original_recipient
+                .as_deref()
+                .unwrap_or(&recipient.address);
+            if !crate::compose::same_address(address, &row.recipient.address) {
+                continue;
+            }
+            match report.kind {
+                fluxmail_proto::ReportKind::Delivery => {
+                    row.bounced |= recipient.action == Some(fluxmail_proto::DeliveryAction::Failed)
+                }
+                fluxmail_proto::ReportKind::Receipt => {
+                    row.receipt |= recipient.disposition.is_some()
+                }
+            }
+        }
+        old != (row.bounced, row.receipt)
+    }
+
+    pub fn delivery(&self, item: &OutboxItem) -> Option<fluxmail_proto::MergeDelivery> {
+        let [recipient] = item.to.as_slice() else {
+            return None;
+        };
+        Some(fluxmail_proto::MergeDelivery {
+            id: item.id,
+            identity: self.identity,
+            sender: self.sender.clone(),
+            recipient: recipient.clone(),
+            subject: item.subject.clone(),
+            queued_at: item.queued_at,
+            status: fluxmail_proto::MergeStatus::Unknown,
+            bounced: false,
+            receipt: false,
+            confirmed_at: None,
+        })
+    }
 }
 
 /// A message to put in the outbox.

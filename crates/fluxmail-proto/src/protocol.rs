@@ -754,6 +754,11 @@ pub enum Query {
     KeyPublications,
     /// The message templates, by name regardless of case.
     Templates,
+    /// Latest local batch for this mailbox, strictly before the cursor if set.
+    MergeHistory {
+        account: AccountId,
+        before: Option<OutboxId>,
+    },
     /// A local group or a team viewed from one sending identity. No
     /// message is created, and no remote directory lookup is performed.
     ContactMergeReview {
@@ -1019,6 +1024,7 @@ pub enum Response {
     Keyservers(Vec<Keyserver>),
     KeyPublications(Vec<KeyPublication>),
     Templates(Vec<Template>),
+    MergeHistory(Option<crate::MergeHistory>),
     ContactMergeReview(#[debug(skip)] crate::ContactMergeReview),
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
@@ -2261,6 +2267,13 @@ pub enum Command {
     RemoveTemplate {
         id: TemplateId,
     },
+    /// Record or undo a manual confirmation using the value last reviewed.
+    ConfirmMergeDelivery {
+        account: AccountId,
+        id: OutboxId,
+        previous: Option<i64>,
+        confirmed: bool,
+    },
     /// Sends a template to many people, one message each: for every row the
     /// template's subject and bodies are filled with the row's values, and
     /// the message goes to the row's address alone (the template's own
@@ -2737,6 +2750,9 @@ pub enum Event {
     /// The message templates after a change made here, by name, replacing
     /// what was known.
     TemplatesChanged(Vec<Template>),
+    MergeHistoryChanged {
+        account: AccountId,
+    },
     /// The reply reminders after a change made here, replacing what was
     /// known.
     ReplyRemindersChanged(Vec<ReplyReminder>),

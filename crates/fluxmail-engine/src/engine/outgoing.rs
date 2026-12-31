@@ -260,6 +260,11 @@ fn retry_plan(
     RetryPlan::Reset(phase)
 }
 
+struct MergeSubmission<'a> {
+    first: Option<OutboxId>,
+    check: Option<&'a mut super::contacts::MergeCheck>,
+}
+
 impl Engine {
     pub(super) fn forwarded_message(&self, id: MessageId) -> Result<Bytes, Error> {
         Ok(without_blind(self.message_source(id)?.raw))
@@ -450,7 +455,11 @@ impl Engine {
         queued: &mut Vec<OutboxId>,
     ) -> Result<(), Error> {
         let result = drafts.into_iter().try_for_each(|draft| {
-            let id = self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
+            let merge = MergeSubmission {
+                first: queued.first().copied(),
+                check: check.as_mut(),
+            };
+            let id = self.store_draft(draft, None, OutboxKind::Send, None, None, Some(merge))?;
             // Record the committed prefix even when the final announcement
             // fails, or a worker has already filed and removed this entry.
             queued.push(id);
@@ -560,14 +569,14 @@ impl Engine {
         kind: OutboxKind,
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
-        merge: Option<&mut super::contacts::MergeCheck>,
+        merge: Option<MergeSubmission<'_>>,
     ) -> Result<OutboxId, Error> {
         let sending = kind == OutboxKind::Send;
         let known = self
             .shared
             .submissions
             .smtp_features(draft.account, self.shared.clock.now());
-        let (identity, reply, can_reuse, original_settings) = {
+        let (identity, reply, can_reuse, batch, original_settings) = {
             let mut storage = self.shared.lock()?;
             let account = configured(&*storage, draft.account)?;
             // The settings event can still be on its way to the editor.
@@ -614,6 +623,9 @@ impl Engine {
                     && draft.protection.is_none()
                     && matches!(account.settings, Some(ServerSettings::Imap(_)))
                     && known.is_none_or(|features| features.burl_imap),
+                merge
+                    .as_ref()
+                    .map(|merge| (merge.first, account.mailbox_fingerprint())),
                 account.settings,
             )
         };
@@ -890,6 +902,13 @@ impl Engine {
             copies,
             &sources,
             meeting,
+            batch.map(|(first, mailbox)| crate::NewMerge {
+                first,
+                mailbox,
+                identity: identity.id,
+                sender: identity.address.as_str().to_owned(),
+                message_id: outgoing.message_id,
+            }),
             |storage| {
                 let current = configured(&**storage, draft.account)?;
                 check_mailbox(&current, draft.expected_mailbox.as_deref())?;
@@ -910,13 +929,13 @@ impl Engine {
                 {
                     return Err(sender_changed());
                 }
-                if let Some(check) = &merge {
+                if let Some(check) = merge.as_ref().and_then(|row| row.check.as_ref()) {
                     check.check(storage)?;
                 }
                 Ok(None)
             },
         )?;
-        if let Some(check) = merge {
+        if let Some(check) = merge.and_then(|row| row.check) {
             check.queued(&storage);
         }
         Ok(id)
@@ -1415,7 +1434,7 @@ pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error>
 /// [`enqueue`], for a caller that has more to do with the entry.
 pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
     let account = new.account;
-    let (id, _) = store_copies(shared, new, Vec::new(), &[], None, |_| Ok(None))?;
+    let (id, _) = store_copies(shared, new, Vec::new(), &[], None, None, |_| Ok(None))?;
     announce_queued(shared, account)?;
     Ok(id)
 }
@@ -1437,6 +1456,7 @@ fn store_copies<'a>(
     mut copies: Vec<NewCopy>,
     sources: &[fluxmail_proto::AttachmentRef],
     meeting: Option<crate::InvitationProof>,
+    merge: Option<crate::NewMerge>,
     check: impl FnOnce(&Locked<'_>) -> Result<Option<crate::InvitationDispatch>, Error>,
 ) -> Result<(OutboxId, Locked<'a>), Error> {
     let account = new.account;
@@ -1495,7 +1515,7 @@ fn store_copies<'a>(
         Some(reply) => reply.replacement(&storage, account)?,
         None => None,
     };
-    let entry = storage.enqueue_outbox_work(new, copies, dispatch, supersedes, meeting)?;
+    let entry = storage.enqueue_recorded(new, copies, dispatch, supersedes, meeting, merge)?;
     // Link under the same lock as enqueue: even a worker already draining
     // this account cannot claim the message before the links are recorded.
     if !sources.is_empty()
@@ -1602,7 +1622,12 @@ fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Er
     // rest of the snapshot current through deletion and publication.
     let mut items = outbox_items(&**storage)?;
     items.retain(|item| item.id != id);
-    if storage.delete_outbox(id)? {
+    let status = if entry.uncertain {
+        fluxmail_proto::MergeStatus::Unknown
+    } else {
+        fluxmail_proto::MergeStatus::Canceled
+    };
+    if storage.finish_outbox(id, status)? {
         storage.publish(Event::OutboxChanged(items));
         if !entry.uncertain {
             storage.publish(Event::OutgoingCanceled {

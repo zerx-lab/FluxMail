@@ -728,6 +728,16 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     DELEGATED_MARKS_STEP,
     CALENDAR_SOURCE_LINKS_STEP,
     KEPT_RECORDS_STEP,
+    "CREATE TABLE merge_deliveries (
+        id INTEGER PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        mailbox TEXT NOT NULL,
+        batch INTEGER NOT NULL,
+        message_id TEXT NOT NULL,
+        delivery TEXT NOT NULL
+    );
+    CREATE INDEX merge_delivery_batch ON merge_deliveries (account_id, mailbox, batch, id);
+    CREATE INDEX merge_delivery_report ON merge_deliveries (account_id, mailbox, message_id);",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored

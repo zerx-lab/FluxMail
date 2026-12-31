@@ -502,6 +502,9 @@ impl Engine {
             Query::SavedSearches => self.saved_searches().map(Response::SavedSearches),
             Query::Tags => self.tags().map(Response::Tags),
             Query::Templates => self.templates().map(Response::Templates),
+            Query::MergeHistory { account, before } => self
+                .merge_history(account, before)
+                .map(Response::MergeHistory),
             Query::ContactMergeReview { source } => self
                 .contact_merge_review(&source)
                 .map(Response::ContactMergeReview),
@@ -941,6 +944,12 @@ impl Engine {
             Command::AddTemplate { name, draft } => self.add_template(&name, draft),
             Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, draft),
             Command::RemoveTemplate { id } => self.remove_template(id),
+            Command::ConfirmMergeDelivery {
+                account,
+                id,
+                previous,
+                confirmed,
+            } => self.confirm_merge(account, id, previous, confirmed),
             Command::SendMerge { request, receipt } => self.send_merge(request, None, receipt),
             Command::SendContactMerge {
                 request,

@@ -29,6 +29,7 @@ mod keys;
 mod local_rules;
 mod mailboxes;
 mod marks;
+mod merge;
 mod messages;
 mod migrate;
 mod network;
@@ -1759,16 +1760,41 @@ impl Storage for SqliteStorage {
 
     // Outbox
 
-    fn enqueue_outbox_work(
+    fn enqueue_recorded(
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
         dispatch: Option<fluxmail_engine::InvitationDispatch>,
         supersedes: Option<OutboxId>,
         meeting: Option<fluxmail_engine::InvitationProof>,
+        merge: Option<fluxmail_engine::NewMerge>,
     ) -> Result<OutboxEntry, StorageError> {
         self.worker
-            .run(move |db| outbox::enqueue(db, new, copies, dispatch, supersedes, meeting))
+            .run(move |db| outbox::enqueue(db, new, copies, dispatch, supersedes, meeting, merge))
+    }
+
+    fn merge_history(
+        &self,
+        account: AccountId,
+        mailbox: &str,
+        before: Option<OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, StorageError> {
+        let mailbox = mailbox.to_owned();
+        self.worker
+            .run(move |db| merge::history(db, account, &mailbox, before))
+    }
+
+    fn confirm_merge(
+        &mut self,
+        account: AccountId,
+        mailbox: &str,
+        id: OutboxId,
+        previous: Option<i64>,
+        confirmed_at: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let mailbox = mailbox.to_owned();
+        self.worker
+            .run(move |db| merge::confirm(db, account, &mailbox, id, previous, confirmed_at))
     }
 
     fn outbox_copy_raw(
@@ -1840,8 +1866,12 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| outbox::set_uncertain(db, id))
     }
 
-    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
-        self.worker.run(move |db| outbox::delete(db, id))
+    fn finish_outbox(
+        &mut self,
+        id: OutboxId,
+        status: fluxmail_proto::MergeStatus,
+    ) -> Result<bool, StorageError> {
+        self.worker.run(move |db| merge::finish(db, id, status))
     }
 
     // Keys

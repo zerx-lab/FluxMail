@@ -143,3 +143,40 @@ impl MergeRequest {
     /// Length of the client's random identifier for a single queue attempt.
     pub const RECEIPT_BYTES: usize = 16;
 }
+
+/// One local merge submission. Its first outbox id identifies the batch even
+/// after the entries leave the queue. Never contains files, bodies or paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeHistory {
+    pub batch: crate::OutboxId,
+    pub rows: Vec<MergeDelivery>,
+    pub has_older: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeDelivery {
+    pub id: crate::OutboxId,
+    pub identity: IdentityId,
+    pub sender: String,
+    pub recipient: Correspondent,
+    pub subject: String,
+    pub queued_at: i64,
+    pub status: MergeStatus,
+    /// A DSN naming this message and recipient reported permanent failure.
+    pub bounced: bool,
+    /// An MDN was received. This does not imply that a person read the mail.
+    pub receipt: bool,
+    /// Set explicitly by the sender, never inferred from a receipt.
+    pub confirmed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStatus {
+    Waiting,
+    Failed,
+    /// The sending service accepted the submission, not proof of reading.
+    Sent,
+    Canceled,
+    Unknown,
+}

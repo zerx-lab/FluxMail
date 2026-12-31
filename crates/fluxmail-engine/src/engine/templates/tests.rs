@@ -526,6 +526,42 @@ fn merge_receipt_survives_final_announcement_failure_and_a_delivery_before_readb
         assert!(outbox(&rig).is_empty());
         let delivered = sent.all().len();
         assert_eq!(delivered, if fail_at_end { 2 } else { 1 });
+        let Response::MergeHistory(Some(history)) = rig
+            .engine
+            .query(Query::MergeHistory {
+                account: rig.account,
+                before: None,
+            })
+            .unwrap()
+        else {
+            panic!("committed batch missing")
+        };
+        assert_eq!(history.rows.len(), delivered);
+        assert!(history.rows.iter().all(
+            |row| row.status == fluxmail_proto::MergeStatus::Sent && row.confirmed_at.is_none()
+        ));
+        let confirm = Command::ConfirmMergeDelivery {
+            account: rig.account,
+            id: history.batch,
+            previous: None,
+            confirmed: true,
+        };
+        rig.engine.execute(confirm.clone()).unwrap();
+        assert!(rig.engine.execute(confirm).is_err());
+        let latest = rig
+            .engine
+            .merge_history(rig.account, None)
+            .unwrap()
+            .unwrap();
+        assert!(latest.rows.first().unwrap().confirmed_at.is_some());
+        assert!(!latest.rows.first().unwrap().receipt);
+        assert!(
+            latest
+                .rows
+                .iter()
+                .skip(1)
+                .all(|row| row.confirmed_at.is_none())
+        );
         let events = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
         let sent_ids = events
             .iter()

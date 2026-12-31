@@ -22,6 +22,56 @@ const MAX_NAME_CHARS: usize = 256;
 const MAX_MERGE_ROWS: usize = fluxmail_proto::ContactMergeReview::MAX_ROWS;
 
 impl Engine {
+    pub(super) fn merge_history(
+        &self,
+        account: fluxmail_proto::AccountId,
+        before: Option<fluxmail_proto::OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, Error> {
+        use fluxmail_proto::{FailureKind, MergeStatus, OutboxState};
+        let storage = self.shared.lock()?;
+        let mailbox = configured(&*storage, account)?.mailbox_fingerprint();
+        let Some(mut history) = storage.merge_history(account, &mailbox, before)? else {
+            return Ok(None);
+        };
+        let live: BTreeMap<_, _> = storage
+            .outbox(Some(account))?
+            .into_iter()
+            .map(|entry| (entry.item.id, entry))
+            .collect();
+        for row in &mut history.rows {
+            if let Some(entry) = live.get(&row.id) {
+                row.status = match &entry.item.state {
+                    _ if entry.delivered || entry.item.accepted => MergeStatus::Sent,
+                    _ if entry.uncertain => MergeStatus::Unknown,
+                    OutboxState::Failed(error) if error.kind == FailureKind::Unconfirmed => {
+                        MergeStatus::Unknown
+                    }
+                    OutboxState::Failed(_) => MergeStatus::Failed,
+                    OutboxState::Queued | OutboxState::Working => MergeStatus::Waiting,
+                    OutboxState::Returned => MergeStatus::Canceled,
+                };
+            }
+        }
+        Ok(Some(history))
+    }
+
+    pub(super) fn confirm_merge(
+        &self,
+        account: fluxmail_proto::AccountId,
+        id: fluxmail_proto::OutboxId,
+        previous: Option<i64>,
+        confirmed: bool,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let mailbox = configured(&*storage, account)?.mailbox_fingerprint();
+        let now = confirmed.then(|| self.shared.clock.now());
+        if !storage.confirm_merge(account, &mailbox, id, previous, now)? {
+            return Err(invalid("this batch or its confirmation has changed"));
+        }
+        storage.publish(Event::MergeHistoryChanged { account });
+        Ok(())
+    }
+
     pub(super) fn templates(&self) -> Result<Vec<Template>, Error> {
         Ok(self.shared.lock()?.templates()?)
     }
