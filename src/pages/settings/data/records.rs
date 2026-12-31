@@ -156,6 +156,15 @@ fn export_text(archive: &RecordArchive) -> String {
     lines.join("\n")
 }
 
+pub(super) fn unavailable_recipients(count: u32) -> String {
+    let key = if count == 1 {
+        "data.records.state.unverified_one"
+    } else {
+        "data.records.state.unverified"
+    };
+    nsh_core::t!(key, count = count)
+}
+
 fn preview_text(plan: &RecordImport) -> String {
     let review = nsh_core::t!(
         "data.records.preview",
@@ -190,6 +199,9 @@ fn preview_text(plan: &RecordImport) -> String {
             "data.records.state.outside_sent"
         };
         lines.push(nsh_core::t!(key, count = plan.outside_sent));
+    }
+    if plan.unverified_recipients > 0 {
+        lines.push(unavailable_recipients(plan.unverified_recipients));
     }
     lines.join("\n")
 }

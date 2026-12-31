@@ -1938,6 +1938,116 @@ fn an_all_parked_record_export_does_not_say_the_account_has_no_records() {
 }
 
 #[test]
+fn an_unverifiable_recipient_skips_only_the_reminder_in_the_preview_and_final_result() {
+    use fluxmail_proto::{MailTask, MessageRecord, ReplyReminder};
+    const SKIPPED: &str =
+        "Skipped 1 reply reminder because this device couldn’t verify all required recipients.";
+    let source = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    let path = output.path().join("handoff.json");
+    let mail = |dir: &Path, old: bool| {
+        let inbox = seed(dir).inbox;
+        let mut db = storage(dir);
+        let owner = db.mailbox(inbox).unwrap().unwrap().mailbox.account;
+        let sent = db
+            .create_local_mailbox(owner, vec!["Sent".into()], MailboxRole::Sent)
+            .unwrap()
+            .mailbox
+            .id;
+        let address = |value: &str| Correspondent {
+            name: None,
+            address: value.into(),
+        };
+        let sent_id = db
+            .insert_messages(
+                sent,
+                vec![NewMessage {
+                    from: Some(address(ADA)),
+                    to: vec![address(GRACE)],
+                    links: ThreadLinks {
+                        message_id: Some("work@example.org".into()),
+                        ..ThreadLinks::default()
+                    },
+                    ..message("Review our estimate", true)
+                }],
+            )
+            .unwrap()
+            .added
+            .first()
+            .unwrap()
+            .id;
+        if old {
+            db.set_message_record(
+                sent_id,
+                &MessageRecord {
+                    task: Some(MailTask {
+                        note: "Check the estimate".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.put_reply_reminder_for(
+                &ReplyReminder {
+                    message: sent_id,
+                    account: owner,
+                    due: 4_000_000_000,
+                    fired: false,
+                },
+                Some(&[GRACE.to_owned()]),
+            )
+            .unwrap();
+        } else {
+            account(&mut db, GRACE);
+        }
+        sent_id
+    };
+    mail(source.path(), true);
+    let id = mail(target.path(), false);
+    let mut app = open(source.path());
+    app.wait_for(SAVE_RECORDS).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.answer_dialogs_myself();
+    app.press(SAVE_RECORDS).unwrap();
+    app.press("role:menuitem[ada@example.org]").unwrap();
+    app.wait_until("requested record export", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Choose location".to_owned()))
+        .unwrap();
+    wait_for(&mut app, "Records exported · Messages included 1");
+    drop(app);
+    let mut app = open(target.path());
+    app.on_open_dialog(vec![path.clone()]).unwrap();
+    app.answer_dialogs_myself();
+    app.press(LOAD_RECORDS).unwrap();
+    app.wait_until("partial import review", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let review = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    assert!(review.contains("New follow-ups · 1") && review.contains(SKIPPED));
+    assert!(!review.contains(GRACE));
+    app.answer_dialog(DialogAnswer::Press("Add records".to_owned()))
+        .unwrap();
+    wait_for(&mut app, SKIPPED);
+    app.on_open_dialog(vec![path]).unwrap();
+    app.press(LOAD_RECORDS).unwrap();
+    wait_for(&mut app, "No records to add");
+    wait_for(&mut app, SKIPPED);
+    drop(app);
+    let db = storage(target.path());
+    assert_eq!(
+        db.message_record(id).unwrap().unwrap().task.unwrap().note,
+        "Check the estimate"
+    );
+    assert!(db.reply_reminders().unwrap().is_empty());
+}
+
+#[test]
 fn private_records_move_to_another_device_only_after_preview_and_do_not_overwrite() {
     let source = tempdir().unwrap();
     let target = tempdir().unwrap();

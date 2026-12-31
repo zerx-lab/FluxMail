@@ -458,6 +458,10 @@ pub struct RecordImport {
     /// A reply reminder requires a matching message in Sent.
     #[serde(default)]
     pub outside_sent: u32,
+    /// The destination cannot confirm the entire set of required people.
+    /// Never turn these into reminders which any reply could dismiss.
+    #[serde(default)]
+    pub unverified_recipients: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
