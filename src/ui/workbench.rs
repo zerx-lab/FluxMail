@@ -103,7 +103,6 @@ pub(crate) fn sidebar_toggle(
     };
     sized_icon_button(ButtonSize::Sm, Icon::PanelLeft, label)
         .expanded(move || Some(open()))
-        .tooltip(tip(label, Placement::Bottom))
         .on_press(toggle)
 }
 

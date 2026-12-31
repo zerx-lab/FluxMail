@@ -469,6 +469,7 @@ fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
 
     app.hover(SHOW_SIDEBAR).unwrap();
     app.wait_for("text:Show sidebar").unwrap();
+    assert_eq!(app.screen().count("text:Show sidebar"), Ok(1));
 
     app.press_key("space").unwrap();
 

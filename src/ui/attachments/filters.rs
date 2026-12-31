@@ -598,12 +598,6 @@ pub(super) fn preset_button(presets: Signal<bool>) -> impl IntoElement {
         tr("attachment_preset.title"),
     )
     .test_id("attachment-presets")
-    .when(is_desktop(), |button| {
-        button.tooltip(ui::tooltip::tip(
-            tr("attachment_preset.title"),
-            Placement::Bottom,
-        ))
-    })
     .on_press(move || presets.set(true))
 }
 

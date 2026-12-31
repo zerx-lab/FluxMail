@@ -726,7 +726,9 @@ pub(crate) fn animate_recipient_chips(row: ElementRef) {
     }
 }
 
-pub(crate) fn recipient_picker_button(label: impl Fn() -> String + 'static) -> ButtonElement {
+pub(crate) fn recipient_picker_button(
+    label: impl Fn() -> String + Clone + 'static,
+) -> ButtonElement {
     sized_icon_button(ButtonSize::Sm, Icon::Contacts, label)
 }
 

@@ -511,6 +511,16 @@ fn moved_sent_message_keeps_only_cancel_reminder() -> Result<(), String> {
 }
 
 #[test]
+fn an_icon_button_names_itself_in_a_tooltip() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    app.hover("role:button[Advanced search]").unwrap();
+    app.wait_for("text:Advanced search").unwrap();
+}
+
+#[test]
 fn advanced_search_validates_dates_reopens_and_saves_the_same_criteria() {
     let dir = tempdir().unwrap();
     seed(dir.path());

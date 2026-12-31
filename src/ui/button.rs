@@ -393,14 +393,19 @@ pub(crate) fn icon_button(glyph_icon: Icon, name: &'static str) -> ButtonElement
 }
 
 /// A square ghost button of `size` showing `glyph` alone, named `name` (a
-/// translated text, tracked) for screen readers and tests.
+/// translated text, tracked) for screen readers and tests, and in a tooltip
+/// on the desktops. A caller's own `tooltip` takes its place.
 pub(crate) fn sized_icon_button(
     size: ButtonSize,
     glyph_icon: Icon,
-    name: impl Fn() -> String + 'static,
+    name: impl Fn() -> String + Clone + 'static,
 ) -> ButtonElement {
+    let shown = name.clone();
     styled_with(Variant::Ghost, size, PRESS_SCALE_ICON)
         .accessibility_label(move || Some(SharedString::from(name())))
+        .when(is_desktop(), |button| {
+            button.tooltip(tip(shown, Placement::Bottom))
+        })
         .child(glyph(Variant::Ghost, size, glyph_icon))
 }
 
