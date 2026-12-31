@@ -7003,6 +7003,57 @@ fn london_can_offer_an_overnight_hour_to_shanghai_with_both_dates_in_the_draft()
 }
 
 #[test]
+fn an_android_offset_zone_labels_both_overnight_dates_without_claiming_the_local_clock_is_utc() {
+    for (offset, hours, london) in [
+        ("+05:30", "18:15-18:45", "Tuesday, Jan 1, 2030, 6:15 PM"),
+        ("-03:30", "03:15-03:45", "Wednesday, Jan 2, 2030, 3:15 AM"),
+    ] {
+        let dir = tempdir().unwrap();
+        offer_calendar(dir.path(), false);
+        let cfg = config(dir.path(), 1200.0, 800.0, &format!("GMT{offset}"));
+        let mut app = offering_times(cfg, true);
+        press_option(&mut app, "role:switch[Compare working hours]");
+        app.clear("label:Your hours").unwrap();
+        app.type_text("label:Your hours", "00:00-02:00,22:00-24:00")
+            .unwrap();
+        app.clear("label:Their hours").unwrap();
+        app.type_text("label:Their hours", hours).unwrap();
+        app.wait_for("role:button[/^Use .*Europe.London/]").unwrap();
+        let screen = app.screen().texts().join(" ");
+        assert!(
+            screen.contains(&format!("Your time zone is UTC{offset}.")),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("Times are in UTC{offset}.")),
+            "{screen}"
+        );
+        let local = format!(
+            "UTC{offset} · Tuesday, Jan 1, 2030, 11:45 PM (UTC{offset}) – Wednesday, Jan 2, 2030, 12:15 AM (UTC{offset})"
+        );
+        assert!(screen.contains(&local), "{screen}");
+        press_option(
+            &mut app,
+            "role:button[/^Use UTC.*Tuesday, Jan 1, 2030, 11:45 PM.*Wednesday, Jan 2, 2030, 12:15 AM.*Europe.London/]",
+        );
+        press_option(
+            &mut app,
+            "role:button[/^Use UTC.*Wednesday, Jan 2, 2030, 11:45 PM.*Thursday, Jan 3, 2030, 12:15 AM.*Europe.London/]",
+        );
+        press_option(&mut app, "role:button[Review (2/5)]");
+        let draft = save_times(app, dir.path(), true, "ada@example.org").replace(" \r\n", " ");
+        let first = format!(
+            "1. UTC{offset} · Tuesday, Jan 1, 2030, 11:45 PM – Wednesday, Jan 2, 2030, 12:15 AM (UTC{offset})"
+        );
+        assert!(draft.contains(&first), "{draft}");
+        assert!(
+            draft.contains(&format!("Europe/London · {london} (UTC+00:00)")),
+            "{draft}"
+        );
+    }
+}
+
+#[test]
 fn two_offices_on_a_phone_share_both_local_times_but_no_calendar_details() {
     let dir = tempdir().unwrap();
     offer_calendar(dir.path(), false);

@@ -606,6 +606,7 @@
   "calendar.zone.clock": "%{zone} · %{time}",
   "calendar.zone.date": "%{date} %{time}",
   "calendar.zone.offset": "%{time}（UTC%{offset}）",
+  "calendar.zone.fixed": "UTC%{offset}",
   "calendar.schedule.open": "导入或更新排班表…",
   "calendar.schedule.title": "排班表来源",
   "calendar.schedule.help": "给这份排班表取名，再选择 .ics 文件。以后收到新版时沿用相同名称，即使文件改名也能核对。其他来源不会被覆盖。",

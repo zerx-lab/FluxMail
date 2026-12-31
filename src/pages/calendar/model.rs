@@ -282,6 +282,21 @@ fn at_time(date: Date, hour: i8, minute: i8) -> Option<i64> {
         .map(|at| at.timestamp().as_second())
 }
 
+/// Android can provide only a fixed offset (for example GMT+05:30).
+/// This label is for display, never a replacement IANA identifier.
+pub(super) fn zone_label(zone: &TimeZone, at: i64) -> String {
+    if let Some(name) = zone.iana_name() {
+        return name.to_owned();
+    }
+    let local = Timestamp::from_second(at)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(zone.clone());
+    nsh_core::t!(
+        "calendar.zone.fixed",
+        offset = local.strftime("%:z").to_string()
+    )
+}
+
 /// The day of an instant in `zone`.
 pub(super) fn date_in(seconds: i64, zone: TimeZone) -> Option<Date> {
     Timestamp::from_second(seconds)
