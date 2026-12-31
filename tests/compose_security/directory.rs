@@ -16,6 +16,10 @@ const CAL: &str = "label:Cal, cal@client.org";
 const CHANGED: &str = "The directory, sender or template changed. Check your selection again. Already queued messages are unaffected.";
 
 fn directory_template(path: &Path) {
+    directory_template_with_files(path, vec![]);
+}
+
+fn directory_template_with_files(path: &Path, attachments: Vec<NewAttachment>) {
     let prior = Correspondent {
         name: None,
         address: "old@example.org".into(),
@@ -31,7 +35,7 @@ fn directory_template(path: &Path) {
                 subject: "Shift for {{name}}".into(),
                 text: Some("{{organization}} {{department}} {{title}} {{email}}".into()),
                 html: None,
-                attachments: vec![],
+                attachments,
             },
         )
         .unwrap();
@@ -100,6 +104,52 @@ fn open_lab(app: &mut Headless) {
     app.wait_for(LAB).unwrap();
     app.press(LAB).unwrap();
     app.wait_for(BEA).unwrap();
+}
+
+#[test]
+fn directory_merge_preserves_a_known_private_attachment_when_changing_source() {
+    let (dir, _) = seeded();
+    directory_template_with_files(
+        dir.path(),
+        vec![NewAttachment {
+            name: "policy.txt".into(),
+            mime_type: "text/plain".into(),
+            content_id: None,
+            content: AttachmentContent::Bytes(Bytes(b"Grace only".to_vec())),
+        }],
+    );
+    employee(dir.path(), "Bea", &["bea@example.org"]);
+    let grace = dir.path().join("grace.txt");
+    std::fs::write(&grace, "Grace only").unwrap();
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        concat!(
+            "Email,Name,Organization,Department,Title,Attachment filename\n",
+            "grace@example.org,Grace,Acme,Lab,Analyst,grace.txt",
+        ),
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    app.on_open_dialog(vec![grace]).unwrap();
+    app.press("role:button[Choose files and preview…]").unwrap();
+    let conflict = "text:/The individual file on line 2 is also in the template/";
+    app.wait_for(conflict).unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(TEAM).unwrap();
+    app.press(TEAM).unwrap();
+    app.wait_for(LAB).unwrap();
+    app.press(LAB).unwrap();
+    app.wait_for(BEA).unwrap();
+    app.press(BEA).unwrap();
+    app.press(USE_ONE).unwrap();
+    app.wait_for(PREVIEW).unwrap();
+    app.wait_for_gone(conflict, GONE).unwrap();
+    app.press(PREVIEW).unwrap();
+    app.wait_for(conflict).unwrap();
+    assert!(!app.shows("Shift for Bea"));
+    assert_eq!(queued(dir.path()), 0);
 }
 
 #[test]
