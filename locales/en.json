@@ -2666,7 +2666,7 @@
   "data.records.imported": "Records imported · Follow-ups %{tasks} · Receipts %{expenses}",
   "data.records.no_changes": "No records to add",
   "data.records.retry": "Mail may still be syncing or have several copies. You can import again after loading older mail.",
-  "data.records.no_account": "Add %{address}, open the mailbox used for export and sync the original mail before importing records. If an older export lacks a JMAP mailbox ID, export it again from the original mailbox.",
+  "data.records.no_account": "Add %{address}, open the mailbox used for export and sync the original mail before importing records. If an older export lacks a JMAP or Microsoft shared mailbox identifier, export it again from the original mailbox.",
   "data.records.wait_mailbox": "Sync the account first so FluxMail can identify the default JMAP mailbox. Then try transferring the records again.",
   "data.records.unlinked": "No records can be linked. Check the sender and message ID, and whether the mail is in Drafts, Spam or Trash.",
   "data.records.empty": "This account has no follow-ups, receipts, set-aside marks, snoozes or reply reminders to transfer.",

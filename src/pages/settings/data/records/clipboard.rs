@@ -75,7 +75,7 @@ impl Copies {
     async fn copy(self, batch: Batch) -> Result<(), Message> {
         let part = batch.parts.get(batch.index).ok_or(Message::MailOperation)?;
         let title = nsh_core::t!("data.records.copy.title", address = &batch.address);
-        let mut lines = Vec::new();
+        let mut lines = Vec::from_iter(super::destination(part.delegate.as_ref()));
         if batch.parts.len() > 1 {
             lines.push(nsh_core::t!(
                 "data.records.copy.position",

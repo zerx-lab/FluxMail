@@ -2813,7 +2813,7 @@
   "data.records.imported": "已添加 %{tasks} 项待办和 %{expenses} 项票据",
   "data.records.no_changes": "没有可新增的记录",
   "data.records.retry": "原信可能尚未同步或有多份副本。补齐历史邮件后可再次导入。",
-  "data.records.no_account": "请先添加 %{address}，打开导出时所用的邮箱并同步原信，再导入记录。若旧文件缺少 JMAP 邮箱标识，请从原邮箱重新导出。",
+  "data.records.no_account": "请先添加 %{address}，打开导出时所用的邮箱并同步原信，再导入记录。若旧文件缺少 JMAP 邮箱标识或微软共享邮箱地址，请从原邮箱重新导出。",
   "data.records.wait_mailbox": "请先同步账户，确认默认打开的 JMAP 邮箱后再迁移记录。",
   "data.records.unlinked": "没有可迁移的记录。请检查原信的唯一标识、发件人，以及邮件是否在草稿、垃圾邮件或废纸篓中。",
   "data.records.empty": "该账户没有可迁移的待办、票据、暂放、稍后处理或等待回复提醒。",

@@ -227,6 +227,7 @@ impl Archive {
             skipped,
             parked: self.parked,
             mailbox: self.mailbox.clone(),
+            delegate: self.target().delegate,
             states: RecordStateCounts::of(self.entries.iter().map(|entry| entry.state.clone())),
         })
     }
@@ -614,6 +615,7 @@ fn by_key<'a>(
 }
 
 fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
+    let target = file.target();
     let mut matching = storage.accounts()?.into_iter().filter(|a| {
         a.address
             .as_str()
@@ -621,7 +623,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     });
     let account = if let Some(who) = matching.next()
         && matching.next().is_none()
-        && transfer_target(storage, &who)?.same_as(&file.target())
+        && transfer_target(storage, &who)?.same_as(&target)
     {
         Some(who.id)
     } else {
@@ -629,6 +631,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     };
     let mut preview = RecordImport {
         address: file.address,
+        delegate: target.delegate,
         account,
         additions: Vec::new(),
         kept: 0,

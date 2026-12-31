@@ -472,6 +472,9 @@ pub struct RecordArchive {
     /// Binds the review to the open mailbox. Never added to the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<String>,
+    /// Show the actual delegated destination separately from the login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<crate::TransferDelegate>,
     #[serde(default)]
     pub states: RecordStateCounts,
 }
@@ -492,6 +495,8 @@ pub struct RecordAddition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordImport {
     pub address: EmailAddress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<crate::TransferDelegate>,
     pub account: Option<AccountId>,
     pub additions: Vec<RecordAddition>,
     /// Individual records or actions already present locally.

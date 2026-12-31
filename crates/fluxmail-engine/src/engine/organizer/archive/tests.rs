@@ -1324,6 +1324,16 @@ fn record_transfer_matches_the_graph_delegate_again_at_commit() {
     );
     let reviewed = preview();
     assert_eq!(reviewed.additions.len(), 1);
+    assert_eq!(
+        reviewed.delegate,
+        Some(TransferDelegate::Graph(
+            EmailAddress::parse("legal@example.org").unwrap()
+        ))
+    );
+    assert_eq!(
+        engine.record_archive(who).unwrap().delegate,
+        reviewed.delegate
+    );
     for other in [Some("sales@example.org"), None] {
         open(other);
         assert_eq!(preview().account, None);

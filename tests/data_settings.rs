@@ -2487,3 +2487,55 @@ fn record_file_picker_refuses_settings_backups_and_oversized_files() {
             .is_none()
     );
 }
+
+#[test]
+fn pasted_shared_records_show_the_delegate_and_recheck_it_after_confirmation() {
+    let dir = tempdir().unwrap();
+    let id = seed_record(dir.path(), false);
+    let mut app = open(dir.path());
+    app.answer_dialogs_myself();
+    let mut db = storage(dir.path());
+    let account = db.message_location(id).unwrap().unwrap().account;
+    let mut target = |address| {
+        db.set_account_settings(
+            account,
+            &ServerSettings::Graph(fluxmail_proto::GraphSettings {
+                mailbox: Some(EmailAddress::parse(address).unwrap()),
+            }),
+        )
+        .unwrap();
+    };
+    // The view still has the original login. Use the actual target read from
+    // storage for both the review and the final import.
+    target("travel-team@example.org");
+    let body = serde_json::json!({
+        "fluxmail_records": 1, "address": ADA, "graph_mailbox": "travel-team@example.org",
+        "entries": [{
+            "key": {"rfc_id":"ticket-321@example.org","sender":"travel@example.org","date":1700000000},
+            "folder": ["Receipts"],
+            "record": {"task":null,"expense":{"status":"submitted","hundredths":10025,
+                "currency":"CNY","number":"INV-123","note":"Train"}}
+        }]
+    });
+    app.set_clipboard(Some(body.to_string()));
+    app.press(PASTE_RECORDS).unwrap();
+    app.wait_until("preview shared records", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let review = app.pending_dialog().unwrap();
+    assert!(review.title.as_deref().unwrap().contains(ADA));
+    assert!(
+        review
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("travel-team@example.org")
+    );
+    target("another-team@example.org");
+    app.answer_dialog(DialogAnswer::Press("Add records".into()))
+        .unwrap();
+    app.wait_for("text:/Mail or records changed after preview/")
+        .unwrap();
+    assert!(db.message_record(id).unwrap().unwrap().expense.is_none());
+}
