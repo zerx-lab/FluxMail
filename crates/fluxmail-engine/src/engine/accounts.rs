@@ -4,6 +4,7 @@ mod outgoing_change;
 mod removal;
 
 use std::borrow::Cow;
+use std::sync::PoisonError;
 
 use fluxmail_proto::{
     AccountId, Auth, EmailAddress, Event, NewAccount, OAuthProvider, OutboxId, SearchScope,
@@ -357,12 +358,27 @@ impl Engine {
         removal::Assets::read(&*storage, id)?.impact(&*storage)
     }
 
+    /// Only a POP3 account is held: its downloads are the only copies a
+    /// removal would count, and they keep coming while it is asked about.
+    /// Quitting before the answer leaves the arrivals its rules were waiting
+    /// with unfiltered, which is not worth that risk for any other account.
     pub(super) fn hold_downloads(&self, id: AccountId, hold: bool) -> Result<(), Error> {
-        let changed = self.shared.lock()?.hold_downloads(id, hold);
+        let mut storage = self.shared.lock()?;
+        if hold
+            && !matches!(
+                storage.account(id)?.and_then(|row| row.settings),
+                Some(ServerSettings::Pop3(_))
+            )
+        {
+            return Ok(());
+        }
+        let changed = storage.hold_downloads(id, hold);
+        drop(storage);
         if hold {
             // What the rules are changing on one message is part of what
             // gets counted next.
-            drop(self.shared.rules_pass());
+            let pass = self.shared.rules_pass(id);
+            drop(pass.lock().unwrap_or_else(PoisonError::into_inner));
         } else if changed {
             // Takes up what a round left when it met the hold.
             self.shared.request_sync(id);
@@ -447,7 +463,7 @@ impl Engine {
             shared
                 .unlocked
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .retain(|key, _| !private.contains(key));
             for slot in private.into_iter().map(SecretSlot::PrivateKey).chain(
                 signing

@@ -52,7 +52,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, DraftHeader, EmailAddress, FlagChange, Identity,
@@ -341,8 +341,11 @@ pub(crate) fn run(
         } else {
             None
         };
-        let _pass = shared.rules_pass();
-        // A removal being confirmed has counted this mail where it is.
+        let pass = shared.rules_pass(account);
+        let _pass = pass.lock().unwrap_or_else(PoisonError::into_inner);
+        // A removal being confirmed has counted this mail where it is. The
+        // queue is in memory: quitting with a POP3 account's removal still
+        // being asked about leaves what waits here unfiltered.
         if run.ctx.lock()?.downloads_held(account) {
             let waiting: Vec<_> = messages.iter().skip(done).map(|left| left.id).collect();
             arrivals.retain(|id| !waiting.contains(id));

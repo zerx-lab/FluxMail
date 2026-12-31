@@ -1,7 +1,7 @@
 use fluxmail_proto::{
-    Command, EmailAddress, Endpoint, Event, IdentityFields, IdentityId, MailboxId, MailboxRole,
-    MatchKind, MessageFlags, MessageSummary, OutboxItem, OutboxState, Query, Response, Rule,
-    RuleAction, RuleCondition, Security, ServerSettings, SyncState, TextMatch, Vacation,
+    AccountId, Command, EmailAddress, Endpoint, Event, IdentityFields, IdentityId, MailboxId,
+    MailboxRole, MatchKind, MessageFlags, MessageSummary, OutboxItem, OutboxState, Query, Response,
+    Rule, RuleAction, RuleCondition, Security, ServerSettings, SyncState, TextMatch, Vacation,
 };
 
 use crate::engine::rig::{self, Rig, Sent};
@@ -25,6 +25,17 @@ impl Mail {
         fx.server.add_mailbox("Trash", Some(MailboxRole::Trash));
         let (rig, smtp) = Rig::sending(fx);
         Self { rig, smtp }
+    }
+
+    /// Sets the hold the engine sets only on a POP3 account, to see what the
+    /// rules do under it.
+    fn hold(&self) {
+        self.rig
+            .engine
+            .shared
+            .lock()
+            .unwrap()
+            .hold_downloads(self.rig.account, true);
     }
 
     /// A full round of the worker, which runs the rules on what the server
@@ -227,29 +238,60 @@ fn a_hold_keeps_the_rules_off_what_arrives_until_released() {
     let mail = Mail::start();
     let archive = mail.mailbox("Archive");
     mail.set_rules(vec![when("invoice", vec![RuleAction::MoveTo(archive)])]);
-    let hold = |hold| {
-        mail.rig
-            .engine
-            .execute(Command::HoldDownloads {
-                id: mail.rig.account,
-                hold,
-            })
-            .unwrap();
-    };
-    hold(true);
+    mail.hold();
     mail.deliver(&message("invoice", "bill@example.org", ""));
     mail.sync();
     assert_eq!(mail.subjects("INBOX"), ["invoice"]);
 
     // The release asks for the round that takes the mail up again.
     mail.rig.drain();
-    hold(false);
+    mail.rig
+        .engine
+        .execute(Command::HoldDownloads {
+            id: mail.rig.account,
+            hold: false,
+        })
+        .unwrap();
     let state = |wanted: SyncState| {
         mail.rig
             .until(|event| matches!(event, Event::SyncStateChanged(sync) if sync.state == wanted));
     };
     state(SyncState::Syncing);
     state(SyncState::Idle);
+    assert_eq!(mail.subjects("Archive"), ["invoice"]);
+}
+
+#[test]
+fn a_hold_changes_nothing_for_an_account_that_does_not_use_pop3() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    mail.set_rules(vec![when("invoice", vec![RuleAction::MoveTo(archive)])]);
+    mail.rig
+        .engine
+        .execute(Command::HoldDownloads {
+            id: mail.rig.account,
+            hold: true,
+        })
+        .unwrap();
+    mail.deliver(&message("invoice", "bill@example.org", ""));
+    mail.sync();
+    assert_eq!(mail.subjects("Archive"), ["invoice"]);
+}
+
+#[test]
+fn a_rule_pass_stuck_on_another_account_does_not_stall_this_one() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    mail.set_rules(vec![when("invoice", vec![RuleAction::MoveTo(archive)])]);
+    // As a pass waiting on a slow keychain would hold it.
+    let other = mail
+        .rig
+        .engine
+        .shared
+        .rules_pass(AccountId::new(mail.rig.account.get() + 1));
+    let _stuck = other.lock().unwrap();
+    mail.deliver(&message("invoice", "bill@example.org", ""));
+    mail.sync();
     assert_eq!(mail.subjects("Archive"), ["invoice"]);
 }
 
@@ -284,13 +326,7 @@ fn a_hold_set_during_a_pass_leaves_the_rest_of_it_queued() {
         &mut |id, _| {
             // The question is asked while the second message is read.
             if id == second {
-                mail.rig
-                    .engine
-                    .execute(Command::HoldDownloads {
-                        id: mail.rig.account,
-                        hold: true,
-                    })
-                    .unwrap();
+                mail.hold();
             }
             Ok(read.next().unwrap().clone().into_bytes())
         },

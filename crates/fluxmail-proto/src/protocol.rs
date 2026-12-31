@@ -1121,8 +1121,9 @@ pub enum Command {
     /// rules off what already arrived, while its removal is being confirmed,
     /// so that what [`Query::AccountRemovalImpact`] counted stays true;
     /// `hold: false` lets both go on. A request that has to download fails
-    /// with [`FailureKind::DownloadsHeld`](crate::FailureKind). The engine
-    /// does not store the hold: a restart releases it.
+    /// with [`FailureKind::DownloadsHeld`](crate::FailureKind). Holding any
+    /// other account changes nothing. The engine does not store the hold: a
+    /// restart releases it.
     HoldDownloads {
         id: AccountId,
         hold: bool,

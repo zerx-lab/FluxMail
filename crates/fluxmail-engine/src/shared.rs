@@ -41,7 +41,7 @@ struct StorageState {
     calendar_undo: Option<Box<CalendarDeletion>>,
     /// Last observed source revision, initialized on first mutable access.
     attachment_revision: Option<u64>,
-    /// The accounts whose removal is being confirmed: nothing more is
+    /// The POP3 accounts whose removal is being confirmed: nothing more is
     /// downloaded into them and the local rules leave their mail alone. Not
     /// stored, so a restart holds none.
     held_downloads: HashSet<AccountId>,
@@ -116,7 +116,7 @@ pub(crate) struct Shared {
     /// lock must not.
     configure: Mutex<()>,
     /// See [`Shared::rules_pass`].
-    rules_pass: Mutex<()>,
+    rules_passes: Mutex<HashMap<AccountId, Arc<Mutex<()>>>>,
     /// The channel to the thread that ends snoozes when they come due; a
     /// leaf lock, held only to send.
     snooze_timer: Mutex<Option<mpsc::Sender<Tick>>>,
@@ -476,7 +476,7 @@ impl Shared {
             closed: AtomicBool::new(false),
             submissions: Default::default(),
             configure: Mutex::new(()),
-            rules_pass: Mutex::new(()),
+            rules_passes: Default::default(),
             snooze_timer: Mutex::new(None),
             retention_ran: AtomicI64::new(i64::MIN),
             calendar_reminders: Mutex::new(HashSet::new()),
@@ -683,17 +683,19 @@ impl Shared {
         self.workers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Serializes account configurations: hold the guard for the whole
-    /// configuration, before taking the storage.
-    /// Held while the local rules deal with one message, so that whoever
-    /// holds an account's mail still can wait for what that message changes.
-    /// Take it before the storage.
-    pub(crate) fn rules_pass(&self) -> MutexGuard<'_, ()> {
-        self.rules_pass
+    /// The account's lock to hold while the local rules deal with one of its
+    /// messages, so that whoever holds its mail still can wait for what that
+    /// message changes. Take it before the storage.
+    pub(crate) fn rules_pass(&self, account: AccountId) -> Arc<Mutex<()>> {
+        let mut passes = self
+            .rules_passes
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(passes.entry(account).or_default())
     }
 
+    /// Serializes account configurations: hold the guard for the whole
+    /// configuration, before taking the storage.
     pub(crate) fn serialize_configure(&self) -> MutexGuard<'_, ()> {
         self.configure
             .lock()
