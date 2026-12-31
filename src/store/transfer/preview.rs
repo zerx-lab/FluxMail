@@ -46,8 +46,41 @@ impl Row {
     }
 }
 
+/// A row digest protects its selected bytes, but not the end of the
+/// original file. An unfinished EML or the last message in a growing mbox
+/// can have exactly the same prefix when the user confirms the selection.
+struct SourceFile {
+    pick: PickedFile,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl SourceFile {
+    fn verify(&self, metadata: std::io::Result<fs::Metadata>) -> Result<(), Message> {
+        let metadata = metadata.map_err(|_| STALE)?;
+        if !metadata.is_file()
+            || metadata.len() != self.len
+            || metadata.modified().ok() != self.modified
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
+    fn current(&self) -> Result<(), Message> {
+        self.verify(fs::symlink_metadata(self.pick.path()))
+    }
+
+    fn open(&self) -> Result<fs::File, Message> {
+        self.current()?;
+        let handle = fs::File::open(self.pick.path()).map_err(|_| STALE)?;
+        self.verify(handle.metadata())?;
+        Ok(handle)
+    }
+}
+
 pub(crate) struct Archive {
-    files: Vec<PickedFile>,
+    files: Vec<SourceFile>,
     pub rows: Vec<Row>,
     pub cap: usize,
 }
@@ -132,17 +165,24 @@ fn read(files: Vec<PickedFile>, mobile: bool) -> Result<Arc<Archive>, Message> {
         ReviewedMail::MAX_TOTAL_BYTES
     };
     let mut labels = 0_usize;
-    for (file, pick) in files.iter().enumerate() {
-        if mobile
-            && fs::symlink_metadata(pick.path())
-                .map_err(files::failed)?
-                .len()
-                > u64::try_from(cap).map_err(|_| LARGE)?
-        {
+    let mut reviewed = Vec::with_capacity(files.len());
+    for (file, pick) in files.into_iter().enumerate() {
+        let metadata = fs::symlink_metadata(pick.path()).map_err(files::failed)?;
+        if mobile && metadata.len() > u64::try_from(cap).map_err(|_| LARGE)? {
             return Err(LARGE);
         }
         let source = files::read_mail(pick.path())?;
         let data = &source.data.0;
+        let original = SourceFile {
+            pick,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        };
+        if u64::try_from(data.len()).ok() != Some(original.len) {
+            return Err(STALE);
+        }
+        original.current()?;
+        reviewed.push(original);
         let mut add = |range| {
             if rows.len() >= ReviewedMail::MAX_MESSAGES {
                 return Err(LARGE);
@@ -176,7 +216,11 @@ fn read(files: Vec<PickedFile>, mobile: bool) -> Result<Arc<Archive>, Message> {
     if rows.is_empty() {
         return Err(INVALID);
     }
-    Ok(Arc::new(Archive { files, rows, cap }))
+    Ok(Arc::new(Archive {
+        files: reviewed,
+        rows,
+        cap,
+    }))
 }
 
 pub(crate) async fn scan(files: Vec<PickedFile>) -> Result<Arc<Archive>, Message> {
@@ -198,21 +242,16 @@ impl Archive {
             return Err(SELECTION);
         }
         let mut loaded: Option<(usize, fs::File)> = None;
+        let mut sources = Vec::new();
         let mut messages = Vec::with_capacity(ids.len());
         for (i, row) in self.rows.iter().enumerate() {
             if !ids.contains(&i) {
                 continue;
             }
             if loaded.as_ref().is_none_or(|(n, _)| row.file != *n) {
-                let path = self.files.get(row.file).ok_or(STALE)?.path();
-                if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-                    return Err(STALE);
-                }
-                let file = fs::File::open(path).map_err(|_| STALE)?;
-                if !file.metadata().is_ok_and(|meta| meta.is_file()) {
-                    return Err(STALE);
-                }
-                loaded = Some((row.file, file));
+                let source = self.files.get(row.file).ok_or(STALE)?;
+                loaded = Some((row.file, source.open()?));
+                sources.push(source);
             }
             let (_, handle) = loaded.as_mut().ok_or(STALE)?;
             handle
@@ -233,6 +272,11 @@ impl Archive {
         }
         if messages.len() != ids.len() {
             return Err(STALE);
+        }
+        // Earlier files might have changed while a later file was read.
+        // Check only the files the user chose, before importing any of them.
+        for source in sources {
+            source.current()?;
         }
         Ok(messages)
     }
