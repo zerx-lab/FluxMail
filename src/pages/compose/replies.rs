@@ -93,7 +93,8 @@ fn newly_arrived(current: &ReplyActivity, prior: &ReplyActivity) -> bool {
             || current
                 .sent_elsewhere
                 .iter()
-                .any(|id| !prior.sent_elsewhere.contains(id))
+                // A known queued reply retains its ID on delivery.
+                .any(|id| !prior.sent_elsewhere.contains(id) && !prior.queued.contains(id))
             || current.queued.iter().any(|id| !prior.queued.contains(id)))
 }
 

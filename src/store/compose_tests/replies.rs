@@ -209,6 +209,26 @@ const LOST: &str = "text:/can’t be opened or read/";
 
 const OTHER_REPLY: OutboxId = OutboxId::new(51);
 
+fn another_senders_reply(state: OutboxState) -> OutboxItem {
+    OutboxItem {
+        id: OTHER_REPLY,
+        compose: ComposeId(700),
+        account: AccountId::new(2),
+        kind: OutboxKind::Send,
+        subject: "Private subject".into(),
+        to: Vec::new(),
+        queued_at: 0,
+        state,
+        undo: None,
+        scheduled: None,
+        accepted: false,
+        partial: false,
+        meeting_notice: None,
+        invitation_reply: None,
+        undelivered: Vec::new(),
+    }
+}
+
 fn watch_other_reply(engine: Rc<Scripted>) {
     on_host_event("other-reply", move |value| {
         let state = match value.as_str().unwrap() {
@@ -222,28 +242,32 @@ fn watch_other_reply(engine: Rc<Scripted>) {
             }
             _ => panic!("unexpected outbox change"),
         };
-        *engine.outbox.borrow_mut() = state
-            .map(|state| OutboxItem {
-                id: OTHER_REPLY,
-                compose: ComposeId(700),
-                account: AccountId::new(2),
-                kind: OutboxKind::Send,
-                subject: "Private subject".into(),
-                to: Vec::new(),
-                queued_at: 0,
-                state,
-                undo: None,
-                scheduled: None,
-                accepted: false,
-                partial: false,
-                meeting_notice: None,
-                invitation_reply: None,
-                undelivered: Vec::new(),
-            })
-            .into_iter()
-            .collect();
+        *engine.outbox.borrow_mut() = state.map(another_senders_reply).into_iter().collect();
         engine.outbox_changed();
     });
+}
+
+#[test]
+fn delivering_an_already_known_reply_does_not_introduce_a_second_reply() {
+    #[component]
+    fn KnownReply() -> impl IntoElement {
+        let content = history_composer(Check::Ready);
+        let engine = ENGINE.with_borrow(Clone::clone).unwrap();
+        engine
+            .outbox
+            .borrow_mut()
+            .push(another_senders_reply(OutboxState::Queued));
+        content
+    }
+
+    let mut app = start(Root::of::<KnownReply>());
+    app.wait_for("text:/Sent 0 · Outbox 1/").unwrap();
+    assert!(!app.screen().matches("text:/Private subject/").unwrap());
+    app.send_host_event("other-reply", "deliver".into())
+        .unwrap();
+    app.wait_for("text:/Sent via other accounts 1 · Outbox 0/")
+        .unwrap();
+    keep_answer(&mut app, "This message already has a reply");
 }
 
 #[test]
@@ -269,7 +293,7 @@ fn an_open_reply_follows_another_senders_queue_return_and_delivery() {
     change_queue(&mut app, "deliver");
     app.wait_for("text:/Sent via other accounts 1 · Outbox 0/")
         .unwrap();
-    assert!(!app.shows("text:/Private subject/"));
+    assert!(!app.screen().matches("text:/Private subject/").unwrap());
     keep_new_answer(&mut app);
 }
 
