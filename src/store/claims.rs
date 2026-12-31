@@ -2,8 +2,8 @@
 //! the reviewed mailbox. No body, blind recipient, private note or copy
 //! of an attachment is written to preferences.
 use fluxmail_proto::{
-    AccountId, ComposeId, Draft, Event, Expense, ExpenseStatus, MessageId, OutboxId, OutboxItem,
-    OutboxKind, OutboxState,
+    AccountId, ComposeId, Draft, Event, Expense, ExpenseStatus, FailureKind, MessageId, OutboxId,
+    OutboxItem, OutboxKind, OutboxState,
 };
 use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,7 @@ pub(crate) enum Stage {
     Queued,
     Accepted,
     Partial,
+    Unconfirmed,
     Failed,
     Returned,
     Sent,
@@ -84,8 +85,12 @@ impl Stage {
             Self::Accepted
         } else if item.state == OutboxState::Returned {
             Self::Returned
-        } else if matches!(item.state, OutboxState::Failed(_)) {
-            Self::Failed
+        } else if let OutboxState::Failed(failure) = &item.state {
+            if failure.kind == FailureKind::Unconfirmed {
+                Self::Unconfirmed
+            } else {
+                Self::Failed
+            }
         } else {
             Self::Queued
         }
@@ -266,6 +271,12 @@ impl Book {
                         signature,
                     },
                 );
+            }
+            // A later attempt for the same queue row cannot prove that
+            // the first attempt was refused. Keep the warning until a
+            // positive acknowledgement or an explicit terminal event.
+            if row.stage == Stage::Unconfirmed && matches!(stage, Stage::Queued | Stage::Failed) {
+                return;
             }
             if stage != row.stage
                 && let Some(line) = book

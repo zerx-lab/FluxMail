@@ -2,7 +2,9 @@
 //! application event path. The fixture does not deliver any real message.
 use super::*;
 use crate::store::claims::{Line, Stage};
-use fluxmail_proto::{Expense, OutboxId, OutboxItem, OutboxKind, OutboxState};
+use fluxmail_proto::{
+    Expense, Failure, FailureKind, OutboxId, OutboxItem, OutboxKind, OutboxState,
+};
 
 static CHECKED: AtomicBool = AtomicBool::new(false);
 
@@ -92,6 +94,28 @@ async fn verify(store: Store) {
         account: ACCOUNT,
     });
     assert!(stage() == Stage::Canceled);
+    let mut retry = send(96);
+    retry.state = OutboxState::Failed(Failure::new(FailureKind::InvalidInput, "refused"));
+    store.apply(Event::OutboxChanged(vec![retry.clone()]));
+    assert!(stage() == Stage::Failed);
+    retry.state = OutboxState::Failed(Failure::new(FailureKind::Unconfirmed, "answer lost"));
+    store.apply(Event::OutboxChanged(vec![retry.clone()]));
+    assert!(stage() == Stage::Unconfirmed);
+    store.apply(Event::OutboxChanged(Vec::new()));
+    assert!(stage() == Stage::Unconfirmed);
+    retry.state = OutboxState::Queued;
+    store.apply(Event::OutboxChanged(vec![retry.clone()]));
+    retry.state = OutboxState::Failed(Failure::new(FailureKind::InvalidInput, "retry refused"));
+    store.apply(Event::OutboxChanged(vec![retry.clone()]));
+    assert!(stage() == Stage::Unconfirmed);
+    retry.accepted = true;
+    store.apply(Event::OutboxChanged(vec![retry.clone()]));
+    assert!(stage() == Stage::Accepted);
+    store.apply(Event::MessageSent {
+        id: retry.id,
+        account: ACCOUNT,
+    });
+    assert!(stage() == Stage::Sent);
     let mut second = send(92);
     second.partial = true;
     store.apply(Event::OutboxChanged(vec![second.clone()]));
@@ -153,6 +177,23 @@ async fn verify(store: Store) {
     store.apply(Event::AccountRemoved { id: ACCOUNT });
     store.apply(Event::AccountAdded(mailbox("first", "Ada")));
     assert!(store.claim_batches(ACCOUNT).unwrap().is_empty());
+}
+
+#[test]
+fn old_claim_stages_still_load_and_lost_answers_survive_a_restart() {
+    for (stage, name) in [
+        (Stage::Queued, "Queued"),
+        (Stage::Failed, "Failed"),
+        (Stage::Accepted, "Accepted"),
+        (Stage::Partial, "Partial"),
+        (Stage::Sent, "Sent"),
+        (Stage::Canceled, "Canceled"),
+        (Stage::Returned, "Returned"),
+        (Stage::Unconfirmed, "Unconfirmed"),
+    ] {
+        assert!(serde_json::from_value::<Stage>(json!(name)).unwrap() == stage);
+        assert_eq!(serde_json::to_value(stage).unwrap(), json!(name));
+    }
 }
 
 #[test]

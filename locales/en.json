@@ -1185,6 +1185,7 @@
   "finance.history.queued": "Last seen in Outbox",
   "finance.history.accepted": "Accepted by server",
   "finance.history.partial": "Partially accepted",
+  "finance.history.unconfirmed": "Delivery unconfirmed. Check with the recipient before sending again.",
   "finance.history.failed": "Send failed",
   "finance.history.taken": "Returned to editor",
   "finance.history.sent": "Sent",
