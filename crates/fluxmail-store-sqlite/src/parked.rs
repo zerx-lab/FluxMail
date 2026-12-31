@@ -105,6 +105,29 @@ pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), 
     Ok(())
 }
 
+/// Forgets which mailbox is open and leaves its data with the account: the
+/// next protocol reads the same mailbox. What is kept under the mailbox's
+/// name goes unscoped, so that the new copies can claim it.
+pub(crate) fn close(db: &impl ConnectionTrait, account: AccountId) -> Result<(), StorageError> {
+    const NAME: &str = "(SELECT opened_mailbox FROM accounts WHERE id = ?1)";
+    for sql in [
+        format!("UPDATE kept_marks SET opened = NULL WHERE account_id = ?1 AND opened = {NAME}"),
+        format!("UPDATE kept_records SET opened = NULL WHERE account_id = ?1 AND opened = {NAME}"),
+        format!(
+            "INSERT INTO subscription_requests (account_id, opened, sender, list_id, requested_at)
+             SELECT account_id, '', sender, list_id, requested_at FROM subscription_requests
+             WHERE account_id = ?1 AND opened = {NAME}
+             ON CONFLICT(account_id, opened, sender, list_id)
+                 DO UPDATE SET requested_at = max(requested_at, excluded.requested_at)"
+        ),
+        format!("DELETE FROM subscription_requests WHERE account_id = ?1 AND opened = {NAME}"),
+        "UPDATE accounts SET opened_mailbox = NULL WHERE id = ?1".to_owned(),
+    ] {
+        exec(db, &sql, vec![account.get().into()])?;
+    }
+    Ok(())
+}
+
 /// Gives the messages of the open mailbox their parked data once both
 /// the original and the restored copy can be identified unambiguously.
 pub(crate) fn restore(

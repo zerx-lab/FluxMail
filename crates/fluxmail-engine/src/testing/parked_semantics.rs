@@ -27,44 +27,89 @@ fn follow(note: &str, at: i64) -> MessageRecord {
     }
 }
 
-fn jmap() -> ServerSettings {
+/// The login's default mailbox, or the one `chosen` among its mailboxes.
+fn jmap(chosen: Option<&str>) -> ServerSettings {
     ServerSettings::Jmap(JmapSettings {
         session_url: "https://mail.example.org/.well-known/jmap".to_owned(),
         username: "ada".to_owned(),
         auth: Auth::Password,
-        account_id: Some("other".to_owned()),
+        account_id: chosen.map(str::to_owned),
     })
 }
 
 fn reopen(db: &mut impl Storage, who: AccountId) {
-    db.switch_mailbox(who, &jmap(), &[]).unwrap().unwrap();
+    db.switch_mailbox(who, &jmap(Some("other")), &[])
+        .unwrap()
+        .unwrap();
     db.set_opened_mailbox(who, "own").unwrap();
 }
 
-#[test]
-fn another_protocol_parks_what_the_jmap_mailbox_held_and_forgets_its_name() {
-    let mut db = empty_storage();
-    let who = account(&mut db);
-    db.set_account_settings(who, &jmap()).unwrap();
+/// Leaves `jmap` for another protocol, which lists none of the JMAP folders
+/// and reads the same two messages again. One of the old copies was already
+/// gone before the change. Returns the new copies.
+fn leave_jmap(db: &mut impl Storage, who: AccountId, jmap: &ServerSettings) -> [MessageId; 2] {
+    let copy = |uid, name| mail(uid, name, &[]);
+    db.set_account_settings(who, jmap).unwrap();
     db.set_opened_mailbox(who, "own").unwrap();
-    let inbox = folder(&mut db, who, MailboxRole::Inbox);
-    let old = insert(&mut db, inbox, item(1, "first"));
-    let saved = follow("Check original", 5000);
-    db.set_message_record(old, &saved).unwrap();
+    let inbox = folder(db, who, MailboxRole::Inbox);
+    let old = [(1, "first"), (2, "second")].map(|(uid, name)| {
+        let id = insert(db, inbox, copy(uid, name));
+        db.set_pinned(&[id], true).unwrap();
+        db.set_message_record(id, &follow(name, 5000)).unwrap();
+        db.record_unsubscribe(id, 3400).unwrap();
+        id
+    });
+    db.remove_synced_copies(&old[1..]).unwrap();
 
     let gmail = ServerSettings::Gmail(GmailSettings::default());
     db.set_account_settings(who, &gmail).unwrap();
     assert_eq!(db.opened_mailbox(who).unwrap(), None);
-    // The next protocol lists none of the JMAP folders.
     db.replace_mailboxes(who, &[]).unwrap();
+    let inbox = folder(db, who, MailboxRole::Inbox);
+    [(11, "first"), (12, "second")].map(|(uid, name)| insert(db, inbox, copy(uid, name)))
+}
+
+fn unsubscribed(db: &impl Storage, id: MessageId) -> bool {
+    let (key, _) = db.subscription_target(id).unwrap().unwrap();
+    db.subscription_requested(&key).unwrap()
+}
+
+#[test]
+fn the_same_mailbox_over_another_protocol_keeps_marks_records_and_requests() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let back = leave_jmap(&mut db, who, &jmap(None));
+    for (id, name) in back.into_iter().zip(["first", "second"]) {
+        assert!(row(&db, id).pinned, "{name}");
+        assert_eq!(db.message_record(id).unwrap(), Some(follow(name, 5000)));
+        assert!(unsubscribed(&db, id), "{name}");
+    }
+}
+
+#[test]
+fn a_chosen_mailbox_keeps_its_data_from_another_protocol() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let chosen = jmap(Some("other"));
+    let back = leave_jmap(&mut db, who, &chosen);
+    for id in back {
+        assert!(!row(&db, id).pinned);
+        assert_eq!(db.message_record(id).unwrap(), Some(Default::default()));
+        assert!(!unsubscribed(&db, id));
+    }
     assert_eq!(db.next_task_reminder().unwrap(), None);
 
-    db.set_account_settings(who, &jmap()).unwrap();
+    db.set_account_settings(who, &chosen).unwrap();
     db.set_opened_mailbox(who, "own").unwrap();
+    db.replace_mailboxes(who, &[]).unwrap();
     let inbox = folder(&mut db, who, MailboxRole::Inbox);
-    let back = insert(&mut db, inbox, item(2, "first"));
-    assert_eq!(ids(&db.restore_parked(who).unwrap()), [back]);
-    assert_eq!(db.message_record(back).unwrap(), Some(saved));
+    let again = insert(&mut db, inbox, mail(21, "first", &[]));
+    db.restore_parked(who).unwrap();
+    assert!(row(&db, again).pinned);
+    assert_eq!(
+        db.message_record(again).unwrap(),
+        Some(follow("first", 5000))
+    );
 }
 
 #[test]

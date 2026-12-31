@@ -6,7 +6,7 @@ use fluxmail_proto::{MessageRecord, SubscriptionKey};
 
 pub(super) struct KeptRecord {
     pub(super) name: MessageName,
-    opened: Option<String>,
+    pub(super) opened: Option<String>,
     pub(super) record: MessageRecord,
     pub(super) unsubscribe_requested_at: Option<i64>,
 }

@@ -270,6 +270,34 @@ impl StorageData {
         ))
     }
 
+    /// Forgets which mailbox is open and leaves its data with the account:
+    /// what is kept under the mailbox's name goes unscoped.
+    fn close_mailbox(&mut self, id: AccountId) {
+        let Some(opened) = self.opened.remove(&id) else {
+            return;
+        };
+        for kept in &mut self.kept_marks {
+            if kept.name.account == id && kept.opened.as_ref() == Some(&opened) {
+                kept.opened = None;
+            }
+        }
+        for kept in &mut self.kept_records {
+            if kept.account() == id && kept.opened.as_ref() == Some(&opened) {
+                kept.opened = None;
+            }
+        }
+        let requests: Vec<_> = self
+            .subscription_requests
+            .extract_if(|(key, mailbox), _| key.account == id && *mailbox == opened)
+            .collect();
+        for ((key, _), at) in requests {
+            self.subscription_requests
+                .entry((key, String::new()))
+                .and_modify(|time| *time = (*time).max(at))
+                .or_insert(at);
+        }
+    }
+
     /// Parks what only this device knows of the messages in the account's
     /// server mailboxes and forgets which mailbox is open.
     fn park_mailbox(&mut self, id: AccountId) {
@@ -1710,11 +1738,13 @@ impl Storage for MemoryStorage {
         let previous = account.settings.replace(settings.clone());
         let account = account.clone();
         data.last_sync.remove(&id);
-        if matches!(previous, Some(ServerSettings::Jmap(_)))
-            && !matches!(settings, ServerSettings::Jmap(_))
+        if let Some(left) = crate::LeftMailbox::of(previous.as_ref(), settings)
             && data.opened.contains_key(&id)
         {
-            data.park_mailbox(id);
+            match left {
+                crate::LeftMailbox::Own => data.close_mailbox(id),
+                crate::LeftMailbox::Chosen => data.park_mailbox(id),
+            }
         }
         let identity = (!data
             .identities

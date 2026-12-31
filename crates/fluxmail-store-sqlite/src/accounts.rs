@@ -1,6 +1,6 @@
 //! Account operations of the [`Storage`](fluxmail_engine::Storage) impl.
 
-use fluxmail_engine::StorageError;
+use fluxmail_engine::{LeftMailbox, StorageError};
 use fluxmail_proto::{
     Account, AccountId, Identity, IdentityId, NewAccount, ServerSettings, SignaturePosition,
 };
@@ -80,16 +80,14 @@ pub(crate) fn set_settings_in(
     id: AccountId,
     settings: &ServerSettings,
 ) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
-    // Another protocol does not open the JMAP mailbox. Its name, left behind,
-    // would keep any other JMAP login from ever connecting.
-    if !matches!(settings, ServerSettings::Jmap(_))
-        && matches!(
-            get(txn, id)?.and_then(|account| account.settings),
-            Some(ServerSettings::Jmap(_))
-        )
+    let previous = get(txn, id)?.and_then(|account| account.settings);
+    if let Some(left) = LeftMailbox::of(previous.as_ref(), settings)
         && parked::opened(txn, id)?.is_some()
     {
-        parked::park(txn, id)?;
+        match left {
+            LeftMailbox::Own => parked::close(txn, id)?,
+            LeftMailbox::Chosen => parked::park(txn, id)?,
+        }
     }
     let updated = account::Entity::update_many()
         .set(account::ActiveModel {

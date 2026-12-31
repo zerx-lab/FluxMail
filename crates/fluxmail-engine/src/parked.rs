@@ -3,7 +3,39 @@
 
 use std::collections::BTreeMap;
 
-use fluxmail_proto::MessageId;
+use fluxmail_proto::{MessageId, ServerSettings};
+
+/// The JMAP mailbox that settings of another protocol replace, and so what
+/// becomes of what this device knows of it. Either way the account no longer
+/// has it open: its name, left behind, would keep any other JMAP login from
+/// ever connecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftMailbox {
+    /// The login's default one, which the next protocol reads too: its data
+    /// stays with the account for the new copies to claim.
+    Own,
+    /// One chosen among the login's mailboxes, possibly another person's:
+    /// its data is parked under its name.
+    Chosen,
+}
+
+impl LeftMailbox {
+    /// `None` unless the settings go from JMAP to another protocol.
+    pub fn of(previous: Option<&ServerSettings>, next: &ServerSettings) -> Option<Self> {
+        match (previous, next) {
+            (Some(ServerSettings::Jmap(jmap)), next)
+                if !matches!(next, ServerSettings::Jmap(_)) =>
+            {
+                Some(if jmap.account_id.is_some() {
+                    Self::Chosen
+                } else {
+                    Self::Own
+                })
+            }
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Strength {
