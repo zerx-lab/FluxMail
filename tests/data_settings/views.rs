@@ -123,6 +123,110 @@ fn views_keep_relative_dates_and_recheck_same_name_replacements_after_restart() 
 }
 
 #[test]
+fn view_replacement_shows_invisible_characters_on_both_sides_and_keeps_the_raw_filters() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    seed(dir.path());
+    let mut old = archive("秋季项目");
+    old["tasks"][0]["filters"]["person"] = json!("R\u{200b}obin");
+    let mut next = archive("秋季项目");
+    next["tasks"][0]["filters"]["owner"] = json!("A\u{200b}da");
+    next["attachments"][0]["filters"]["query"] = json!("from:ven\u{200b}dor@example.org");
+
+    let mut app = on_desktop(dir.path());
+    app.wait_for(PASTE).unwrap();
+    app.scroll(PASTE, px(5000.0)).unwrap();
+    paste(&mut app, &old);
+    app.wait_for(VIEW).unwrap();
+    apply(&mut app);
+    drop(app);
+
+    let mut app = on_desktop(dir.path());
+    let path = write(files.path(), "new.json", &next.to_string());
+    app.wait_for(OPEN).unwrap();
+    app.scroll(OPEN, px(5000.0)).unwrap();
+    app.on_open_dialog(vec![path]).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for("Selected 0 of 2").unwrap();
+    app.wait_for("text:/Invisible characters/").unwrap();
+    app.wait_for(r"id:views-list >> text:/Action owner · A\[U\+200B\]da/")
+        .unwrap();
+    app.on_dialog(|prompt| {
+        let (before, after) = prompt
+            .message
+            .as_deref()
+            .unwrap()
+            .split_once("From the transfer")
+            .unwrap();
+        assert!(before.contains("Action owner · Ada") && before.contains("R[U+200B]obin"));
+        assert!(after.contains("Action owner · A[U+200B]da") && after.contains("Robin"));
+        assert!(before.contains("秋季项目") && after.contains("秋季项目"));
+        DialogAnswer::Press("Select replacement".into())
+    });
+    app.press(VIEW).unwrap();
+    app.wait_for("Selected 1 of 2").unwrap();
+    app.on_dialog(|prompt| {
+        let (before, after) = prompt
+            .message
+            .as_deref()
+            .unwrap()
+            .split_once("From the transfer")
+            .unwrap();
+        assert!(before.contains("from:vendor@example.org"));
+        assert!(after.contains("from:ven[U+200B]dor@example.org"));
+        DialogAnswer::Press("Select replacement".into())
+    });
+    app.press(FILTER).unwrap();
+    app.wait_for("Selected 2 of 2").unwrap();
+    apply(&mut app);
+    drop(app);
+
+    let mut app = on_desktop(dir.path());
+    app.wait_for(EXPORT_VIEWS).unwrap();
+    app.scroll(EXPORT_VIEWS, px(5000.0)).unwrap();
+    choose_export(&mut app, false);
+    app.on_dialog(|_| DialogAnswer::Press("Save views".into()));
+    let export = files.path().join("confirmed.json");
+    app.on_save_dialog(Some(export.clone())).unwrap();
+    app.press("role:button[Save views]").unwrap();
+    app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(export).unwrap()).unwrap();
+    assert_eq!(saved, next);
+}
+
+#[test]
+fn phone_view_names_distinguish_zero_width_from_plain_text_without_rewriting_the_transfer() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let (mut app, _) = open_phone(dir.path());
+    app.set_viewport(Size::new(px(360.0), px(640.0))).unwrap();
+    app.wait_for(PASTE).unwrap();
+    app.scroll(PASTE, px(5000.0)).unwrap();
+    let mut data = archive("发布");
+    let mut second = data["tasks"][0].clone();
+    second["name"] = json!("S\u{200B}hip");
+    second["filters"]["text"] = json!("می\u{200C}روم");
+    data["tasks"].as_array_mut().unwrap().push(second);
+    data["attachments"] = json!([]);
+    paste(&mut app, &data);
+    app.wait_for("Selected 2 of 2").unwrap();
+    let marked = "label:Select Task view · S[U+200B]hip";
+    app.wait_for(VIEW).unwrap();
+    app.wait_for(marked).unwrap();
+    app.press(VIEW).unwrap();
+    app.wait_for("Selected 1 of 2").unwrap();
+    apply(&mut app);
+    choose_export(&mut app, true);
+    app.wait_for(marked).unwrap();
+    assert!(!app.screen().matches(VIEW).unwrap());
+    app.on_dialog(|_| DialogAnswer::Press("Copy views".into()));
+    app.press("role:button[Copy views]").unwrap();
+    app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
+    let result: Value = serde_json::from_str(app.screen().clipboard().unwrap()).unwrap();
+    data["tasks"].as_array_mut().unwrap().remove(0);
+    assert_eq!(result, data);
+}
+
+#[test]
 fn phone_copies_only_chosen_views_and_leaves_the_clipboard_untouched_until_confirmed() {
     let dir = tempdir().unwrap();
     seed(dir.path());
@@ -429,13 +533,51 @@ fn recover_supported_sibling(
 }
 
 #[test]
+fn legacy_filter_name_and_query_show_distinct_characters_without_changing_the_stored_data() {
+    let dir = tempdir().unwrap();
+    seed_legacy_default(dir.path());
+    let path = dir.path().join("storage.json");
+    let read = || serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap();
+    let mut root = read();
+    let key = "fluxmail.attachment_filters";
+    let mut old: Value = serde_json::from_str(root[key].as_str().unwrap()).unwrap();
+    let name = "采购\u{200B}组";
+    let query = "from:vendor\u{2060}@example.org";
+    old[0][1]["name"] = json!(name);
+    old[0][1]["filters"]["query"] = json!(query);
+    root[key] = json!(old.to_string());
+    fs::write(&path, root.to_string()).unwrap();
+
+    let mut app = on_desktop(dir.path());
+    earlier(&mut app);
+    app.wait_for("Selected 0 of 2").unwrap();
+    let filter = "label:Select Attachment filter · 采购[U+200B]组";
+    app.wait_for(filter).unwrap();
+    app.wait_for(r"id:views-list >> text:/from:vendor\[U\+2060\]@example.org/")
+        .unwrap();
+    app.press(filter).unwrap();
+    app.wait_for("Selected 1 of 2").unwrap();
+    apply(&mut app);
+    drop(app);
+    let saved: Value = serde_json::from_str(read()[key].as_str().unwrap()).unwrap();
+    assert_eq!(saved[0][1], old[0][1]);
+    assert_ne!(saved[0][0], old[0][0]);
+    let mut app = on_desktop(dir.path());
+    app.wait_for(EXPORT_VIEWS).unwrap();
+    app.scroll(EXPORT_VIEWS, px(5000.0)).unwrap();
+    choose_export(&mut app, false);
+    app.wait_for("Selected 1 of 1").unwrap();
+    app.wait_for(filter).unwrap();
+}
+
+#[test]
 fn review_probe_one_old_filter_blocks_unrelated_tasks() {
     recover_supported_sibling(
         "fluxmail.attachment_filters",
         "Suppliers",
         "采购\u{2066}组\u{2069}",
         "Can’t transfer this view name.",
-        "label:Select Attachment filter · 采购组",
+        "label:Select Attachment filter · 采购[U+2066]组[U+2069]",
         VIEW,
     );
 }

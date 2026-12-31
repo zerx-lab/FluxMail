@@ -939,6 +939,49 @@ fn is_unseen(ch: char) -> bool {
     )
 }
 
+fn review_code(ch: char) -> bool {
+    is_unseen(ch)
+        || ch.is_control()
+        || (ch != ' ' && ch.is_whitespace())
+        || ch == '\u{2800}'
+        || ch.general_category() == unicode_properties::GeneralCategory::Format
+}
+
+pub(crate) fn has_review_codes(text: &str) -> bool {
+    text.contains("[U+") || text.chars().any(review_code)
+}
+
+/// Show characters that a literal comparison or search will keep. Never use
+/// this representation for editing, storage or lookup. Escape a literal marker
+/// too, so someone typing "[U+200B]" cannot impersonate a zero-width space.
+pub(crate) fn review_text(text: &str) -> String {
+    use std::fmt::Write;
+
+    let mut display = String::with_capacity(text.len());
+    let mut positions = String::new();
+    let mut chars = text.chars();
+    let mut at = 0_usize;
+    while let Some(ch) = chars.next() {
+        at += 1;
+        if !(review_code(ch) || ch == '[' && chars.as_str().starts_with("U+")) {
+            display.push(ch);
+            continue;
+        }
+        // Separating a joiner from its neighbours can split an emoji or
+        // change a word. Keep it in place and identify its scalar position.
+        if matches!(ch, '\u{200C}' | '\u{200D}' | '\u{180B}'..='\u{180D}' | '\u{180F}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+        {
+            display.push(ch);
+            let _ = write!(positions, " [U+{:04X}@{at}]", u32::from(ch));
+        } else {
+            let _ = write!(display, "[U+{:04X}]", u32::from(ch));
+        }
+    }
+    display.push_str(&positions);
+    display
+}
+
 /// Whether Windows takes `name` for a device, whatever its extension.
 fn is_windows_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end();
@@ -2248,6 +2291,26 @@ mod tests {
     use fluxmail_proto::PartId;
 
     use super::*;
+
+    #[test]
+    fn review_text_shows_hidden_characters_without_breaking_letters_or_emoji() {
+        for plain in ["Ada", "团队 A", "فريق", "Budget [Q3]", "2026 年 1 月"] {
+            assert!(!has_review_codes(plain));
+            assert_eq!(review_text(plain), plain);
+        }
+        for (input, shown) in [
+            ("A\u{200B}da", "A[U+200B]da"),
+            ("A[U+200B]da", "A[U+005B]U+200B]da"),
+            ("a\u{061C}\u{2066}b\u{2069}", "a[U+061C][U+2066]b[U+2069]"),
+            ("a\u{00a0}b\n", "a[U+00A0]b[U+000A]"),
+            ("می\u{200C}روم", "می\u{200C}روم [U+200C@3]"),
+            ("👩\u{200D}💻", "👩\u{200D}💻 [U+200D@2]"),
+            ("✈\u{FE0F}", "✈\u{FE0F} [U+FE0F@2]"),
+        ] {
+            assert!(has_review_codes(input));
+            assert_eq!(review_text(input), shown);
+        }
+    }
 
     #[test]
     fn link_inspector_catches_phishing_http_punycode_userinfo_and_ip() {

@@ -3028,6 +3028,7 @@
   "data.views.filter": "附件筛选 · %{name}",
   "data.views.inspect": "查看筛选条件",
   "data.views.kept_local": "此视图会保留在本机。",
+  "data.views.codes": "不可见字符用 [U+200B] 等编码标出，@2 表示在第 2 位。迁移会保留原文。",
   "data.views.unsupported_name": "视图名称不符合迁移要求。",
   "data.views.unsupported_filter": "筛选条件不符合迁移要求。",
   "data.views.repeated_name": "有多个同名视图，无法迁移。"

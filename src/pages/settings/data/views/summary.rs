@@ -6,7 +6,7 @@ use nsh_core::t;
 use super::{Choice, Target, View};
 use crate::{
     attachment_search::{Direction, Period},
-    mail_security::clean_invisible_text,
+    mail_security::{has_review_codes, review_text},
     store::task_views,
 };
 
@@ -22,7 +22,24 @@ pub(super) fn title(view: &View) -> String {
         View::Task(_) => "data.views.task",
         View::Attachment(_) => "data.views.filter",
     };
-    t!(key, name = clean_invisible_text(view.name()))
+    t!(key, name = review_text(view.name()))
+}
+
+pub(super) fn uses_codes(choice: &Choice) -> bool {
+    fn marked(view: &View) -> bool {
+        has_review_codes(view.name())
+            || match view {
+                View::Task(task) => {
+                    let f = &task.filters;
+                    [&f.owner, &f.person, &f.project]
+                        .into_iter()
+                        .any(|value| value.as_deref().is_some_and(has_review_codes))
+                        || has_review_codes(&f.text)
+                }
+                View::Attachment(file) => has_review_codes(&file.filters.query),
+            }
+    }
+    marked(&choice.view) || choice.previous.as_ref().is_some_and(marked)
 }
 
 pub(super) fn status(choice: &Choice, importing: bool) -> String {
@@ -45,7 +62,7 @@ pub(super) fn describe(view: &View) -> String {
         View::Task(p) => task(&p.filters),
         View::Attachment(p) => attachment(&p.filters),
     };
-    clean_invisible_text(&terms.join(" · "))
+    terms.join(" · ")
 }
 
 fn task(filters: &task_views::Filters) -> Vec<String> {
@@ -65,24 +82,33 @@ fn task(filters: &task_views::Filters) -> Vec<String> {
     };
     let mut labels = vec![t!(key)];
     if let Some(owner) = &filters.owner {
-        labels.push(t!("organizer.team.step_owner_line", owner = owner));
+        labels.push(t!(
+            "organizer.team.step_owner_line",
+            owner = review_text(owner)
+        ));
     }
     if let Some(project) = &filters.project {
         labels.push(if project.is_empty() {
             t!("organizer.team.no_project")
         } else {
-            t!("organizer.team.project_line", project = project)
+            t!(
+                "organizer.team.project_line",
+                project = review_text(project)
+            )
         });
     }
     if let Some(person) = &filters.person {
         labels.push(if person.is_empty() {
             t!("organizer.team.no_person")
         } else {
-            t!("organizer.team.person_line", person = person)
+            t!("organizer.team.person_line", person = review_text(person))
         });
     }
     if !filters.text.is_empty() {
-        labels.push(t!("organizer.team.views_search", text = &filters.text));
+        labels.push(t!(
+            "organizer.team.views_search",
+            text = review_text(&filters.text)
+        ));
     }
     labels
 }
@@ -90,7 +116,7 @@ fn task(filters: &task_views::Filters) -> Vec<String> {
 fn attachment(filters: &crate::attachment_search::Filters) -> Vec<String> {
     let mut labels = Vec::new();
     if !filters.query.is_empty() {
-        labels.push(filters.query.clone());
+        labels.push(review_text(&filters.query));
     }
     if filters.recent {
         labels.push(t!("attachment_filter.recent"));

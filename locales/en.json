@@ -2881,6 +2881,7 @@
   "data.views.filter": "Attachment filter · %{name}",
   "data.views.inspect": "Review criteria",
   "data.views.kept_local": "This view will stay on this device.",
+  "data.views.codes": "Invisible characters are marked with codes like [U+200B]. @2 means position 2. The original text is preserved.",
   "data.views.unsupported_name": "Can’t transfer this view name.",
   "data.views.unsupported_filter": "Can’t transfer these criteria.",
   "data.views.repeated_name": "Multiple views have this name.",
