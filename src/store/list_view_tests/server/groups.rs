@@ -20,14 +20,35 @@ thread_local! {
     static RECORD: Cell<bool> = const { Cell::new(false) };
     static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
     static DEFAULT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static DELAY_CHECK: Cell<Option<Receiver<()>>> = const { Cell::new(None) };
+    static RELEASE_CHECK: Cell<Option<Sender<()>>> = const { Cell::new(None) };
+    static TRACK_DELAYED: Cell<bool> = const { Cell::new(false) };
 }
 static LOG: Mutex<Vec<Search>> = Mutex::new(Vec::new());
 static PRIMARY_REMOTE: AtomicU32 = AtomicU32::new(0);
+static DELAYED_REMOTE: AtomicU32 = AtomicU32::new(0);
+static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Checking;
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        // Closing the whole editor can drop the pending check.
+        WAITING.store(false, Ordering::SeqCst);
+    }
+}
 
 pub(super) fn fixture(store: Store) {
     on_host_event("group-primary", |target| {
         DEFAULT.replace(target.as_str().map(str::to_owned));
     });
+    on_host_event("group-hold-check", |_| {
+        let (release, check) = async_channel::bounded(1);
+        TRACK_DELAYED.set(true);
+        DELAY_CHECK.set(Some(check));
+        RELEASE_CHECK.set(Some(release));
+    });
+    on_host_event("group-release-check", |_| drop(RELEASE_CHECK.take()));
     on_host_event("group-probe", move |_| {
         let mut private = store.accounts().into_iter().next().unwrap();
         private.id = AccountId::new(3);
@@ -39,20 +60,35 @@ pub(super) fn fixture(store: Store) {
     });
 }
 
-pub(in crate::store::list_view_tests) fn default_target(query: &Query) -> Option<Response> {
+pub(in crate::store::list_view_tests) fn default_target(
+    query: &Query,
+) -> Option<BoxFuture<Result<Response, Failure>>> {
     if !matches!(query, Query::TransferMailbox(ACCOUNT)) {
         return None;
     }
     let id = DEFAULT.with_borrow(Clone::clone)?;
-    Some(Response::TransferMailbox(fluxmail_proto::TransferMailbox {
-        address: EmailAddress::parse("ada@example.org").unwrap(),
-        delegate: Some(fluxmail_proto::TransferDelegate::Jmap(id)),
+    let hold = DELAY_CHECK.take();
+    Some(Box::pin(async move {
+        if let Some(check) = hold {
+            let _checking = Checking;
+            WAITING.store(true, Ordering::SeqCst);
+            assert!(check.recv().await.is_err());
+        }
+        Ok(Response::TransferMailbox(fluxmail_proto::TransferMailbox {
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+            delegate: Some(fluxmail_proto::TransferDelegate::Jmap(id)),
+        }))
     }))
 }
 
 pub(in crate::store::list_view_tests) fn probe(search: &Search) -> bool {
     if search.remote && DEFAULT.with_borrow(Option::is_some) {
-        PRIMARY_REMOTE.fetch_add(1, Ordering::SeqCst);
+        let calls = if TRACK_DELAYED.get() {
+            &DELAYED_REMOTE
+        } else {
+            &PRIMARY_REMOTE
+        };
+        calls.fetch_add(1, Ordering::SeqCst);
     }
     if !RECORD.get() {
         return false;
@@ -298,4 +334,134 @@ fn resolving_a_new_server_default_cannot_reuse_group_membership_or_permission() 
     app.press("role:menuitemradio[Office]").unwrap();
     app.wait_for("text:/Unavailable mailboxes · 1/").unwrap();
     assert!(!app.screen().enabled(RUN).unwrap());
+}
+
+fn wait_for_check(app: &mut Headless) {
+    app.wait_until("checking the authorized mailbox", GONE, |_| {
+        WAITING.load(Ordering::SeqCst)
+    })
+    .unwrap();
+}
+
+fn release_check(app: &mut Headless) {
+    app.send_host_event("group-release-check", json!(null))
+        .unwrap();
+    app.wait_until("mailbox check finished", GONE, |_| {
+        !WAITING.load(Ordering::SeqCst)
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_waiting_default_check_cannot_send_after_its_mailbox_or_permission_is_left() {
+    const TEAM: &str = "label:ada@example.org → support, On this device · 50+";
+    const SECOND: &str = "label:ben@example.org, On this device · 0";
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Exit {
+        Device,
+        Other,
+        Again,
+        Close,
+        Changed,
+        Paused,
+        Reapproved,
+    }
+    use Exit::*;
+    for action in [Device, Other, Again, Close, Changed, Paused, Reapproved] {
+        let dir = tempdir().unwrap();
+        let mut app = three_pages(dir.path());
+        app.send_host_event("search-online", json!(true)).unwrap();
+        app.answer_dialogs_myself();
+        app.send_host_event("search-provider", json!("jmap"))
+            .unwrap();
+        app.send_host_event("group-primary", json!("support"))
+            .unwrap();
+        app.press(OPEN).unwrap();
+        let account = "label:Ada, ada@example.org → support";
+        app.wait_for(account).unwrap();
+        app.press(account).unwrap();
+        app.press(BEN).unwrap();
+        app.press(RUN).unwrap();
+        app.wait_for(SECOND).unwrap();
+        app.wait_for(TEAM).unwrap();
+        app.press(TEAM).unwrap();
+        app.send_host_event("group-hold-check", json!(null))
+            .unwrap();
+        ask(&mut app);
+        app.answer_dialog(DialogAnswer::Press(AUTHORIZE.to_owned()))
+            .unwrap();
+        wait_for_check(&mut app);
+        app.wait_for(DEVICE).unwrap();
+        match action {
+            Device | Reapproved => {
+                app.press(DEVICE).unwrap();
+                app.wait_for("ada@example.org → support · On this device · 50+")
+                    .unwrap();
+                if action == Reapproved {
+                    ask(&mut app);
+                    app.answer_dialog(DialogAnswer::Press(AUTHORIZE.to_owned()))
+                        .unwrap();
+                    app.wait_for("ada@example.org → support · Device and server · 50+")
+                        .unwrap();
+                }
+            }
+            Other => {
+                app.press(BACK).unwrap();
+                app.press(SECOND).unwrap();
+                app.wait_for("ben@example.org · On this device · 0")
+                    .unwrap();
+                // Returning to the same mailbox must not revive its old approval.
+                app.press(BACK).unwrap();
+                app.wait_for(TEAM).unwrap();
+                app.press(TEAM).unwrap();
+                app.wait_for("ada@example.org → support · On this device · 50+")
+                    .unwrap();
+            }
+            Again => {
+                app.press(BACK).unwrap();
+                app.press("role:button[Search again on device]").unwrap();
+                app.wait_for(TEAM).unwrap();
+            }
+            Close => {
+                for _ in 0..3 {
+                    app.press(BACK).unwrap();
+                }
+                app.press_key("escape").unwrap();
+                app.wait_for_gone(LOCAL, GONE).unwrap();
+            }
+            Changed => {
+                for provider in ["graph", "jmap"] {
+                    app.send_host_event("search-provider", json!(provider))
+                        .unwrap();
+                }
+                app.wait_for("text:/This mailbox or group changed/")
+                    .unwrap();
+            }
+            Paused => worker(&mut app, ACCOUNT, failed(FailureKind::RateLimited), None),
+        }
+        release_check(&mut app);
+        if action == Paused {
+            app.wait_for("ada@example.org → support · On this device · 50+")
+                .unwrap();
+        } else if action == Reapproved {
+            app.press(BACK).unwrap();
+            let first = "label:ada@example.org → support, Device and server · 50+";
+            app.wait_for(first).unwrap();
+            app.press(first).unwrap();
+            // The last confirmed page stays readable while the next page is
+            // checked. Opening a message dismisses the editor without Back.
+            app.send_host_event("group-hold-check", json!(null))
+                .unwrap();
+            app.press("role:button[Next page]").unwrap();
+            wait_for_check(&mut app);
+            app.press("label:/Dome 001,/").unwrap();
+            app.wait_for("role:tab[Dome 001]").unwrap();
+            release_check(&mut app);
+        }
+        assert_eq!(
+            DELAYED_REMOTE.swap(0, Ordering::SeqCst),
+            u32::from(action == Reapproved),
+            "{action:?}"
+        );
+    }
 }

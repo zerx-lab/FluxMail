@@ -14,13 +14,20 @@ use fluxmail_proto::{
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Idle,
+    Checking,
+    Requested,
+}
+
 #[derive(Clone, PartialEq)]
 struct Pass {
     run: Rc<Run>,
     trail: Vec<SearchCursor>,
     result: Option<Rc<SearchResult>>,
     error: Option<Message>,
-    loading: bool,
+    phase: Phase,
 }
 
 impl Pass {
@@ -30,12 +37,12 @@ impl Pass {
             trail: Vec::new(),
             result: None,
             error: None,
-            loading: false,
+            phase: Phase::Idle,
         }
     }
 
     fn total(&self) -> String {
-        if self.loading {
+        if self.phase != Phase::Idle {
             return nsh_core::t!("search.group.searching");
         }
         if self.error.is_some() {
@@ -142,6 +149,30 @@ impl Panel {
         });
     }
 
+    // Leaving a mailbox must not start a request in the background. A page
+    // already requested can finish and be consulted again in the summary.
+    pub(super) fn leave_mailbox(self, id: AccountId) {
+        self.update(id, |row| {
+            if row
+                .remote
+                .as_ref()
+                .is_some_and(|pass| pass.phase == Phase::Checking)
+            {
+                row.remote = None;
+            }
+        });
+    }
+
+    // The same account and even the same search terms can be reapproved.
+    // Only this exact run may spend the permission or publish its results.
+    fn owns(self, id: AccountId, run: &Rc<Run>) -> bool {
+        self.owner.is_live()
+            && self.results.with_untracked(|rows| {
+                rows.iter()
+                    .any(|row| row.id == id && Rc::ptr_eq(&row.pass().run, run))
+            })
+    }
+
     fn prepare(self, source: &Account) -> Option<Bucket> {
         let mut query = self.query.get_untracked()?.as_ref().clone();
         query.scope = SearchScope::Account(source.id);
@@ -198,7 +229,7 @@ impl Panel {
             return;
         };
         let pass = owner.pass();
-        if pass.loading {
+        if pass.phase != Phase::Idle {
             return;
         }
         let run = Rc::clone(&pass.run);
@@ -212,13 +243,25 @@ impl Panel {
         self.update(id, |bucket| {
             let page = bucket.pass_mut();
             page.error = None;
-            page.loading = true;
+            page.phase = if query.remote {
+                Phase::Checking
+            } else {
+                Phase::Requested
+            };
         });
         self.owner.run(|| {
             spawn(async move {
-                if !owner.same_primary(self.store).await || !owner.current(self.store) {
-                    self.expire_primary(&owner, &run);
+                if !self.check_target(&owner, &run).await {
                     return;
+                }
+                if query.remote {
+                    if self.page.get_untracked() != Page::Mailbox(id)
+                        || run.blocked(self.store).is_some()
+                    {
+                        self.leave_mailbox(id);
+                        return;
+                    }
+                    self.update(id, |row| row.pass_mut().phase = Phase::Requested);
                 }
                 let response = run.page(self.store, query).await.and_then(|result| {
                     if result.messages.iter().any(|mail| mail.account != id)
@@ -233,16 +276,12 @@ impl Panel {
                     }
                 });
                 // A slow provider must not replace another selection or permission.
-                if !owner.same_primary(self.store).await || !owner.current(self.store) {
-                    self.expire_primary(&owner, &run);
+                if !self.check_target(&owner, &run).await {
                     return;
                 }
                 self.update(id, |row| {
                     let pass = row.pass_mut();
-                    if !Rc::ptr_eq(&pass.run, &run) {
-                        return;
-                    }
-                    pass.loading = false;
+                    pass.phase = Phase::Idle;
                     match response {
                         Ok(page) => {
                             pass.trail = trail;
@@ -267,15 +306,22 @@ impl Panel {
         });
     }
 
-    fn expire_primary(self, owner: &Bucket, run: &Rc<Run>) {
-        if owner.primary.is_some()
-            && self
-                .result(owner.id)
-                .is_some_and(|row| Rc::ptr_eq(&row.pass().run, run))
-        {
+    async fn check_target(self, owner: &Bucket, run: &Rc<Run>) -> bool {
+        if !self.owns(owner.id, run) {
+            return false;
+        }
+        let same = owner.same_primary(self.store).await;
+        if !self.owns(owner.id, run) {
+            return false;
+        }
+        if same && owner.current(self.store) {
+            return true;
+        }
+        if owner.primary.is_some() {
             self.update(owner.id, |row| row.expired = true);
             self.defaults.update(|defaults| defaults.forget(&owner.key));
         }
+        false
     }
 
     fn server(self, id: AccountId) {
@@ -299,8 +345,11 @@ impl Panel {
                     "search.group.authorize",
                 )
                 .await;
-                self.confirming.set(false);
-                if !matches!(decision, Ok(true)) {
+                self.confirming.try_set(false);
+                if !matches!(decision, Ok(true))
+                    || !self.owns(id, &row.pass().run)
+                    || self.page.get_untracked() != Page::Mailbox(id)
+                {
                     return;
                 }
                 if !row.current(self.store) || run.blocked(self.store).is_some() {
@@ -401,6 +450,7 @@ impl Panel {
                             } else {
                                 message.subject
                             };
+                            self.leave_mailbox(id);
                             self.nav.open_reader(message.id, title.into());
                             dismiss();
                         }
@@ -455,7 +505,7 @@ impl Panel {
                 };
                 let unavailable =
                     Run::group_server(self.store, bucket.local.run.query.clone()).err();
-                let loading = pass.loading;
+                let loading = pass.phase != Phase::Idle;
                 let local = bucket.remote.is_none();
                 let error = pass.error.is_some();
                 Some(
@@ -517,7 +567,7 @@ impl Panel {
             let can_continue = pass.result.as_ref().is_some_and(|page| {
                 !pass.run.query.remote || page.remote == RemoteSearch::Complete
             });
-            let loading = pass.loading;
+            let loading = pass.phase != Phase::Idle;
             if !can_continue || !previous && next.is_none() {
                 return None;
             }
