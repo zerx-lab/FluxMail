@@ -103,6 +103,50 @@ fn assigning_matches_across_mail_remembers_other_searches_and_undo_restores_both
 }
 
 #[test]
+fn finding_an_action_by_its_deadline_and_marking_it_done_only_clears_that_alarm() {
+    let dir = tempdir().unwrap();
+    let mut db = seed_owners(dir.path(), false);
+    let mut row = waiting_tasks(&db)
+        .into_iter()
+        .find(|item| item.message.subject == "Hotel receipt")
+        .unwrap();
+    let task = row.record.task.as_mut().unwrap();
+    task.remind_at = Some(1_893_500_000);
+    let item = task.steps.first_mut().unwrap();
+    item.due = Some(1_893_540_000);
+    item.remind_at = Some(1_893_400_000);
+    db.set_message_record(row.message.id, &row.record).unwrap();
+    let before = saved(&db);
+    let mut app = desktop(dir.path());
+    review_page(&mut app, OPEN_ACTIONS);
+    app.wait_for("text:/Action due .*Action reminder/").unwrap();
+    app.type_text(SEARCH, "Action due").unwrap();
+    app.wait_for_gone(TRAIN_TICKET, GONE).unwrap();
+    press(&mut app, ROOM);
+    press(&mut app, PREVIEW);
+    press(&mut app, MARK);
+    app.wait_for("text:/clears only their action reminders/")
+        .unwrap();
+    press(&mut app, FINISH);
+    let undo = "role:button[Undo changes (1)]";
+    app.wait_for(undo).unwrap();
+    let changed = db
+        .message_record(row.message.id)
+        .unwrap()
+        .unwrap()
+        .task
+        .unwrap();
+    assert_eq!(changed.remind_at, Some(1_893_500_000));
+    let item = changed.steps.first().unwrap();
+    assert!(item.done);
+    assert_eq!(item.remind_at, None);
+    assert_eq!(item.due, Some(1_893_540_000));
+    press(&mut app, undo);
+    app.wait_for("text:/Follow-ups restored/").unwrap();
+    assert_eq!(saved(&db), before);
+}
+
+#[test]
 fn phone_completes_only_unassigned_actions_and_keeps_parent_tasks_and_reminders() {
     let dir = tempdir().unwrap();
     let mut db = seed_owners(dir.path(), false);

@@ -26,6 +26,8 @@ struct Action {
     index: u32,
     title: String,
     owner: String,
+    timing: Option<String>,
+    alarm: bool,
     search: String,
 }
 
@@ -57,10 +59,24 @@ impl Review {
                 }
                 let title = handoff::action_label(&step.title);
                 let owner = handoff::owner_label(&step.person);
+                let timing = [
+                    step.due
+                        .and_then(ui::message_date)
+                        .map(|time| nsh_core::t!("office.step_time.triage_due", time = time)),
+                    step.remind_at
+                        .and_then(ui::message_date)
+                        .map(|time| nsh_core::t!("office.step_time.triage_alarm", time = time)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
                 actions.push(Action {
                     source: Rc::clone(&source),
                     index: u32::try_from(index).map_err(|_| CHANGED)?,
-                    search: format!("{title}\n{owner}").to_lowercase(),
+                    search: format!("{title}\n{owner}\n{timing}").to_lowercase(),
+                    timing: (!timing.is_empty()).then_some(timing),
+                    alarm: step.remind_at.is_some(),
                     title,
                     owner,
                 });
@@ -289,6 +305,7 @@ impl Form {
                         let action = review.actions.get(id)?;
                         let title = action.title.clone();
                         let label = action.owner.clone();
+                        let timing = action.timing.clone().map(ui::note);
                         let source = Rc::clone(&action.source);
                         let details =
                             (!source.details.is_empty()).then(|| ui::note(source.details.clone()));
@@ -332,6 +349,7 @@ impl Form {
                                         .min_w(px(0.0))
                                         .gap_1()
                                         .child(ui::caption(title))
+                                        .child(timing)
                                         .child(ui::note(move || {
                                             nsh_core::t!(
                                                 "office.triage.source",
@@ -422,7 +440,17 @@ impl Form {
             .gap_2()
             .child(ui::note(move || {
                 nsh_core::t!(
-                    "office.triage.hint",
+                    if complete.get()
+                        && selected.with(|ids| self.review.with(|review| {
+                            ids.iter().any(|id| {
+                                review.actions.get(*id).is_some_and(|action| action.alarm)
+                            })
+                        }))
+                    {
+                        "office.step_time.triage_finish"
+                    } else {
+                        "office.triage.hint"
+                    },
                     count = selected.with(Vec::len),
                     address = state.store.folder_account_address(account)
                 )
