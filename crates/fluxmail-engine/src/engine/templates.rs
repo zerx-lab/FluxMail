@@ -182,6 +182,13 @@ impl Engine {
             self.load(request.template, request.account, request.identity)?;
         // The template can change between approval and dispatch. Compare
         // against the same owned draft used for every row, before queuing any.
+        let reviewed = match &request.expected_template {
+            Some(expected) => *expected == template.merge_text_fingerprint(),
+            None => request.rows.iter().all(|row| row.personal_file.is_none()),
+        };
+        if !reviewed {
+            return Err(Error::MergeTemplateChanged);
+        }
         if template.attachments != request.checked_attachments {
             return Err(invalid(
                 "the template attachments changed; check them again",

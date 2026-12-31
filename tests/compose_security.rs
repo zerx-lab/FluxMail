@@ -645,6 +645,41 @@ fn a_merge_rechecks_the_contents_of_each_individual_file_before_queuing() {
 }
 
 #[test]
+fn a_merge_cannot_send_an_edited_template_with_reviewed_individual_files() {
+    let (dir, _) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "Email,Name,Shift,Attachment filename\njoe@example.org,Joe,day,joe.txt",
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    let joe = dir.path().join("joe.txt");
+    std::fs::write(&joe, "private").unwrap();
+    app.on_open_dialog(vec![joe]).unwrap();
+    app.press("role:button[Choose files and preview…]").unwrap();
+    app.wait_for("Individual file · joe.txt · 7 bytes").unwrap();
+    app.wait_for("Shift for Joe").unwrap();
+    app.press(NEXT).unwrap();
+
+    // Simulate the write reaching the engine before TemplatesChanged reaches
+    // the composer. The template id, subject, placeholders and files still match.
+    let mut templates = storage(dir.path());
+    let mut template = templates.templates().unwrap().remove(0);
+    template.draft.text = Some("Forward your {{shift}} statement to the whole team.".into());
+    templates
+        .update_template(template.id, &template.name, &template.draft)
+        .unwrap();
+    app.press("role:button[Send 1]").unwrap();
+    app.wait_for("The recipients, template, sender or warning settings changed. Review this batch and try again.").unwrap();
+    app.wait_for("role:button[Retry messages not queued]")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
 fn a_merge_requires_consent_to_skip_a_missing_statement() {
     let (dir, _) = seeded();
     add_template(dir.path(), Vec::new());

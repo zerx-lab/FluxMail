@@ -180,6 +180,7 @@ impl Run {
         MergeRequest {
             compose: first,
             template: self.request.template,
+            expected_template: self.request.expected_template.clone(),
             checked_attachments: Vec::new(),
             account: self.request.account,
             identity: self.request.identity,
@@ -441,6 +442,7 @@ mod tests {
         let mut run = Run::new(
             MergeRequest {
                 template: TemplateId::new(1),
+                expected_template: None,
                 checked_attachments: Vec::new(),
                 account: AccountId::new(1),
                 identity: None,

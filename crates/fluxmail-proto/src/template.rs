@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{AccountId, ComposeId, Correspondent, IdentityId, NewAttachment};
 
@@ -34,6 +35,29 @@ pub struct TemplateDraft {
     /// Only [`AttachmentContent::Bytes`](crate::AttachmentContent::Bytes):
     /// a template is kept apart from the messages of any account.
     pub attachments: Vec<NewAttachment>,
+}
+
+impl TemplateDraft {
+    /// The exact subject and bodies reviewed for a merge. Keep their contents
+    /// out of the request. The sender, recipients and files are checked apart.
+    pub fn merge_text_fingerprint(&self) -> crate::Bytes {
+        let mut hash = Sha256::new().chain_update(b"fluxmail/merge-text/v1");
+        for field in [
+            Some(self.subject.as_str()),
+            self.text.as_deref(),
+            self.html.as_deref(),
+        ] {
+            match field {
+                Some(value) => {
+                    hash.update([1]);
+                    hash.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_le_bytes());
+                    hash.update(value.as_bytes());
+                }
+                None => hash.update([0]),
+            }
+        }
+        crate::Bytes(hash.finalize().to_vec())
+    }
 }
 
 /// A message template, kept on this device.
@@ -116,6 +140,10 @@ pub struct MergeRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeRequest {
     pub template: TemplateId,
+    /// [`TemplateDraft::merge_text_fingerprint`] as reviewed, retained on
+    /// retries. Older merges without personal files may omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_template: Option<crate::Bytes>,
     /// The exact files approved for this submission. An older client that
     /// supplies none can only send a template without attachments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

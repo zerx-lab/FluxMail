@@ -369,10 +369,11 @@ impl Merge {
         {
             return;
         }
-        let Some(template) = self
-            .template
-            .with_untracked(|template| template.as_ref().map(|template| template.id))
-        else {
+        let Some((template, reviewed)) = self.template.with_untracked(|template| {
+            template
+                .as_ref()
+                .map(|template| (template.id, template.draft.merge_text_fingerprint()))
+        }) else {
             return;
         };
         let sender = self.sender.get_untracked();
@@ -384,6 +385,7 @@ impl Merge {
         self.review_before_files(Run::new(
             MergeRequest {
                 template,
+                expected_template: Some(reviewed),
                 checked_attachments: Vec::new(),
                 account: sender.account,
                 identity: Some(sender.identity),

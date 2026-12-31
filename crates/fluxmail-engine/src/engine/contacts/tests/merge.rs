@@ -99,6 +99,7 @@ fn attempt(rig: &Rig, source: &ContactMergeSource) -> (MergeRequest, ContactMerg
     (
         MergeRequest {
             template: template.id,
+            expected_template: None,
             checked_attachments: Vec::new(),
             account: source.account,
             identity: Some(source.identity),
