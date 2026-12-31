@@ -7731,6 +7731,73 @@ fn a_server_search_does_not_repeat_a_message_by_another_copy_on_the_next_page() 
 }
 
 #[test]
+fn a_newer_server_copy_cannot_hide_the_only_local_hit_or_the_hit_between_them() {
+    let criteria = SearchCriteria {
+        subject: Some("report".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let rest = SearchCriteria {
+        before: Some(21),
+        ..criteria.clone()
+    };
+    let all = RemoteFolder {
+        role: Some(MailboxRole::All),
+        ..folder("all", "All Mail", None, 2)
+    };
+    let new = item("report", 30);
+    let middle = item("report from server", 20);
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 0),
+            all,
+            folder("work", "Work", None, 1),
+        ]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::Delta("all", None, delta(vec![new.clone()], "a", false, false)),
+        Action::Delta(
+            "work",
+            None,
+            delta(vec![item("report", 10)], "w", false, false),
+        ),
+        Action::Hits("all", criteria.clone(), vec![new.clone()], vec![]),
+        Action::Hits("all", criteria.clone(), vec![new, middle.clone()], vec![]),
+        Action::Hits("all", rest.clone(), vec![middle.clone()], vec![]),
+        Action::Hits("all", rest, vec![middle], vec![]),
+    ]);
+    let (fx, engine, _events, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
+    let work = remote_mailbox(&fx, account, "work");
+    let labelled = remote_message(&fx, work, "report").unwrap();
+    let page = |remote, cursor| {
+        let Response::Search(found) = engine
+            .query(Query::Search(fluxmail_proto::Search {
+                scope: fluxmail_proto::SearchScope::Account(account),
+                criteria: criteria.clone(),
+                remote,
+                limit: 1,
+                cursor,
+            }))
+            .unwrap()
+        else {
+            panic!("not a search answer")
+        };
+        found
+    };
+    assert_eq!(page(false, None).messages.first().unwrap().id, labelled);
+    let first = page(true, None);
+    assert_eq!(
+        first.messages.first().unwrap().subject,
+        "report from server"
+    );
+    let second = page(true, Some(first.next.unwrap()));
+    assert_eq!(second.messages.first().unwrap().id, labelled);
+    assert!(second.next.is_none());
+    script.assert_done();
+}
+
+#[test]
 fn a_server_search_keeps_a_hit_with_a_nonmatching_copy_above_the_cursor() {
     let criteria = SearchCriteria {
         text: Some("unindexed".to_owned()),

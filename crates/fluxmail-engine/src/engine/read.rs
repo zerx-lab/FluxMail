@@ -618,6 +618,7 @@ impl Engine {
         let mut remote = RemoteSearch::Complete;
         let mut snippets = Vec::new();
         let mut seen: HashSet<_> = hits.iter().map(|hit| hit.id).collect();
+        let newest_local = hits.first().map(|hit| (hit.date, hit.id));
         // How far back every server that may hold more has been searched.
         let mut reached: Option<(i64, MessageId)> = None;
         for (account, mailboxes) in servers {
@@ -639,6 +640,7 @@ impl Engine {
                 scope: search.scope,
                 criteria: &criteria,
                 after,
+                newest_local,
                 limit,
                 abandon,
             };
@@ -745,16 +747,20 @@ impl Engine {
                 }
                 copies
             };
-            if full && hits.is_empty() {
-                limit = limit.saturating_mul(2);
-                continue;
-            }
+            let matched = !hits.is_empty();
             hits.retain(|hit| {
                 !copies
                     .get(&hit.id)
                     .is_some_and(|others| others.iter().any(|(_, id)| seen.contains(id)))
                     && seen.insert(hit.id)
             });
+            // A newer server copy can disappear behind its older local
+            // representative. Search far enough to return at least one hit
+            // without skipping messages between those two copies.
+            if full && hits.is_empty() && (!matched || page.newest_local < oldest) {
+                limit = limit.saturating_mul(2);
+                continue;
+            }
             return Ok(ServerHits {
                 hits,
                 snippets,
@@ -864,6 +870,8 @@ struct SearchPage<'a> {
     abandon: &'a Abandon,
     /// The last message of the page before.
     after: Option<(i64, MessageId)>,
+    /// The first local match on this page before adding any server hits.
+    newest_local: Option<(i64, MessageId)>,
     limit: u32,
 }
 
