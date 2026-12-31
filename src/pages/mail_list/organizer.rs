@@ -20,7 +20,7 @@ use crate::{
     i18n::tr,
     mail_security::format_file_size,
     nav::Nav,
-    pages::records::{Kind, Records},
+    pages::records::{Kind, Records, step_back},
     store::{Message, Preferences, Store, use_preferences},
     ui::{self, ButtonSize, FilterTab, Icon, Variant},
 };
@@ -442,6 +442,9 @@ fn panel(state: Center) -> impl IntoElement {
             let grouped = query.view.groups_subscriptions();
             let account = query.account;
             let page = store.organizer_page(query).await?;
+            if step_back(state.cursors, &page) {
+                return Ok(());
+            }
             let cache = if storage {
                 Some((account, store.attachment_cache(account).await?))
             } else {

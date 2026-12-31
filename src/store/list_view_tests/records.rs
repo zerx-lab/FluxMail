@@ -1,7 +1,7 @@
 //! The record dialogs and the organizer over changing mail. In the delegated
 //! tests only the mailbox changes: login and row IDs stay.
 use super::*;
-use fluxmail_proto::{MailTask, MessageRecord};
+use fluxmail_proto::{Expense, ExpenseStatus, MailTask, MessageRecord};
 
 const SAVE: &str = "role:button[Save record]";
 const TITLE: &str = "label:Action";
@@ -11,6 +11,35 @@ const APPLY: &str = "role:button[Apply changes]";
 fn press(app: &mut Headless, name: &str) {
     app.wait_for(name).unwrap();
     app.press(name).unwrap();
+}
+
+/// The desktop app over `count` messages, the newest ones last.
+fn several(data: &Path, count: u32) -> Headless {
+    let messages = (1..=count)
+        .map(|uid| NewMessage {
+            uid,
+            date: 1_700_000_000 + i64::from(uid),
+            subject: if uid == 1 {
+                SUBJECT.to_owned()
+            } else {
+                format!("Progress {uid}")
+            },
+            flags: MessageFlags {
+                seen: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    let mut app = start_messages(data, messages, Idiom::Desktop);
+    app.wait_for("role:button[Mail organizer]").unwrap();
+    app
+}
+
+/// Lets the app hear of a change and read what it shows again.
+fn mail_changes(app: &mut Headless) {
+    app.send_host_event("indexed", json!(null)).unwrap();
+    app.wait(SETTLED).unwrap();
 }
 
 #[test]
@@ -61,6 +90,92 @@ fn the_organizer_shows_and_updates_its_page_while_mail_keeps_changing() {
         app.wait(APART).unwrap();
         assert!(app.screen().enabled(REFRESH).unwrap());
     }
+}
+
+#[test]
+fn related_follow_ups_keep_their_page_and_notes_until_the_page_empties() {
+    const NOTES: &str = "label:Show private notes";
+    const SECOND: &str = "text:Matches · 26 · Page 2";
+    let dir = tempdir().unwrap();
+    let mut app = several(dir.path(), 26);
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    for id in 1..=26 {
+        let id = MessageId::new(id);
+        db.set_message_record(
+            id,
+            &MessageRecord {
+                task: Some(MailTask {
+                    project: "Trip".into(),
+                    // Sooner sorts first, so the editor's message is in view.
+                    due: Some(if id == MESSAGE {
+                        1_900_000_000
+                    } else {
+                        1_900_010_000
+                    }),
+                    note: "Call first".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    press(&mut app, "role:button[Mail organizer]");
+    press(&mut app, "id:organizer-rows >> text:Dome schedule");
+    press(&mut app, "role:button[Related follow-ups]");
+    press(&mut app, "role:button[Next page of related follow-ups]");
+    app.wait_for(SECOND).unwrap();
+    press(&mut app, NOTES);
+    app.wait_for("id:related-rows >> text:/Call first/")
+        .unwrap();
+
+    mail_changes(&mut app);
+    assert!(app.screen().matches(SECOND).unwrap());
+    assert!(
+        app.screen()
+            .matches("id:related-rows >> text:/Call first/")
+            .unwrap()
+    );
+
+    // The only row of the second page is the last in line.
+    db.set_message_record(MessageId::new(2), &MessageRecord::default())
+        .unwrap();
+    mail_changes(&mut app);
+    app.wait_for("text:Matches · 25 · Page 1").unwrap();
+}
+
+#[test]
+fn a_compared_receipt_stays_in_place_until_it_stops_matching() {
+    let dir = tempdir().unwrap();
+    let mut app = several(dir.path(), 3);
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let record = MessageRecord {
+        expense: Some(Expense {
+            status: ExpenseStatus::Submitted,
+            hundredths: None,
+            currency: String::new(),
+            number: "TX-1".into(),
+            note: String::new(),
+        }),
+        ..Default::default()
+    };
+    for id in 1..=3 {
+        db.set_message_record(MessageId::new(id), &record).unwrap();
+    }
+    press(&mut app, "role:button[Mail organizer]");
+    press(&mut app, "role:button[Receipts]");
+    press(&mut app, "id:organizer-rows >> text:Dome schedule");
+    press(&mut app, "role:button[Review matching receipts (2)]");
+    press(&mut app, "role:button[Next matching receipt]");
+    app.wait_for("text:Same account · 2 of 2").unwrap();
+
+    mail_changes(&mut app);
+    assert!(app.screen().matches("text:Same account · 2 of 2").unwrap());
+
+    db.set_message_record(MessageId::new(2), &MessageRecord::default())
+        .unwrap();
+    mail_changes(&mut app);
+    app.wait_for("text:Same account · 1 of 1").unwrap();
 }
 
 #[test]

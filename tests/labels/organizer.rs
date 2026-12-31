@@ -3084,6 +3084,45 @@ fn travel_resets_the_deadline_page_even_when_the_clock_has_not_advanced() {
 }
 
 #[test]
+fn finishing_the_only_row_of_the_last_page_returns_to_the_one_before() {
+    use fluxmail_proto::{MailTask, MessageRecord};
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        let added = db
+            .insert_messages(
+                inbox,
+                (1..=51)
+                    .map(|uid| message(uid, &format!("Trip {uid}")))
+                    .collect(),
+            )
+            .unwrap()
+            .added;
+        for item in added {
+            let record = MessageRecord {
+                task: Some(MailTask::default()),
+                ..Default::default()
+            };
+            db.set_message_record(item.id, &record).unwrap();
+        }
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_until("the second page", GONE, |screen| {
+        screen.enabled("role:button[Next page]") == Ok(true)
+    })
+    .unwrap();
+    app.press("role:button[Next page]").unwrap();
+    app.wait_for("text:/51 messages .* Page 2/").unwrap();
+    app.press("id:organizer-page").unwrap();
+    app.press("role:button[Mark complete]").unwrap();
+    app.wait_for("text:/50 messages .* Page 1/").unwrap();
+}
+
+#[test]
 fn follow_up_deadlines_roll_over_at_local_midnight_and_undo_undated_edits() {
     use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();

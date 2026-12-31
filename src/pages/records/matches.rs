@@ -7,9 +7,9 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
-use super::{Fields, amount_text, date_text, expense_label};
+use super::{Fields, amount_text, date_text, expense_label, step_back};
 use crate::{
-    store::Store,
+    store::{Message, Store},
     ui::{self, ButtonSize, Icon, Variant},
 };
 
@@ -51,10 +51,6 @@ fn lookup(
 ) -> impl IntoElement {
     let expanded = signal(false);
     let cursors = signal(Vec::new());
-    effect(move || {
-        let _revision = store.mail_revision();
-        cursors.set(Vec::new());
-    });
     let reader = resource(
         move || {
             Some((
@@ -75,7 +71,9 @@ fn lookup(
                 if after.is_none() {
                     timer(ui::TYPING_PAUSE).await;
                 }
-                store.organizer_page(request).await
+                let page = store.organizer_page(request).await?;
+                step_back(cursors, &page);
+                Ok::<_, Message>(page)
             }
         },
     );

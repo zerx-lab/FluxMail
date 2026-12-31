@@ -8,10 +8,10 @@ use fluxmail_proto::{
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
-use super::{Fields, date_text, task_label, team};
+use super::{Fields, date_text, step_back, task_label, team};
 use crate::{
     i18n::tr,
-    store::Store,
+    store::{Message, Store},
     ui::{self, ButtonSize, Icon, Variant},
 };
 
@@ -185,10 +185,6 @@ fn dialog(
         cursors.set(Vec::new());
         notes.set(false);
     };
-    effect(move || {
-        let _revision = store.mail_revision();
-        reset();
-    });
     let reader = resource(
         move || {
             let view = labels.with(|labels| OrganizerView::TeamTasks {
@@ -208,7 +204,11 @@ fn dialog(
                 store.mail_revision(),
             ))
         },
-        move |(query, _), _| async move { store.organizer_page(query).await.map(Rc::new) },
+        move |(query, _), _| async move {
+            let page = store.organizer_page(query).await?;
+            step_back(cursors, &page);
+            Ok::<_, Message>(Rc::new(page))
+        },
     );
     let next = move || reader.with(|page| page.and_then(|value| value.next));
     let locked = move || reader.loading() || reader.error().is_some();

@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use fluxmail_proto::{
     AccountId, Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary,
-    TaskLabelField, TaskStatus, TaskStep,
+    OrganizerCursor, OrganizerPage, TaskLabelField, TaskStatus, TaskStep,
 };
 use jiff::{Timestamp, civil::Date};
 use nsh_core::prelude::*;
@@ -255,6 +255,18 @@ pub(crate) fn record_dialog() -> impl IntoElement {
             .into_element()
         }))
     })
+}
+
+/// Rows finished or removed under the person can leave a later page with
+/// nothing on it. Goes back one page, which then loads, and says so.
+pub(super) fn step_back(cursors: Signal<Vec<OrganizerCursor>>, page: &OrganizerPage) -> bool {
+    let emptied = page.items.is_empty() && !cursors.with_untracked(Vec::is_empty);
+    if emptied {
+        cursors.update(|stack| {
+            stack.pop();
+        });
+    }
+    emptied
 }
 
 pub(super) fn task_label(status: TaskStatus) -> &'static str {
