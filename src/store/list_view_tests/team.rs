@@ -505,7 +505,7 @@ async fn check_sender(store: Store) {
         let draft = crate::nav::new_draft(next_compose_id(), sender.account);
         assert!(matches!(
             store
-                .queue_composition(draft, how, &sender, Some(&policy))
+                .queue_composition(draft, how, &sender, Some(&policy), None)
                 .await,
             Err(Message::Label("compose.mailbox.changed"))
         ));

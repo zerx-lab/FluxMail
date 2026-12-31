@@ -11,6 +11,7 @@ mod merge;
 mod options;
 mod preflight;
 mod recipients;
+mod replies;
 mod security;
 mod sender;
 mod templates;
@@ -1157,6 +1158,7 @@ enum Issue {
     /// The account or selected address changed while the editor was open.
     SenderMissing,
     MailboxChanged,
+    ReplyReview(&'static str),
     ChooseQuoteSender,
     /// Every file of the last pick that could not be attached, or the one
     /// that could not be sent.
@@ -1192,6 +1194,7 @@ impl Issue {
             }
             Self::SenderMissing => nsh_core::t!("compose.files.sender_missing"),
             Self::MailboxChanged => nsh_core::t!("compose.mailbox.changed"),
+            Self::ReplyReview(key) => nsh_core::t!(*key),
             Self::ChooseQuoteSender => nsh_core::t!("compose.quote.choose_sender"),
             Self::Files(problems) => problems
                 .iter()
@@ -1224,6 +1227,7 @@ impl Issue {
             self,
             Self::NoRecipient
                 | Self::MailboxChanged
+                | Self::ReplyReview(_)
                 | Self::InvalidAddress(_)
                 | Self::AlreadyBlind(_)
                 | Self::Meeting(meeting::BLIND | meeting::SELF | meeting::DUPLICATE)
@@ -1658,6 +1662,7 @@ fn compose_editor_body(
     let tab_title = session.title;
     let compose = session.compose;
     let quote = fields.quote;
+    let replies = replies::Replies::watch(store, quote);
     let cache = session.cache;
     let senders = sender_choices(store, prepared.senders);
     let sender = fields.sender;
@@ -1977,6 +1982,30 @@ fn compose_editor_body(
                 stop(Issue::MailboxChanged);
                 return;
             }
+            // Leave even a queued draft save untouched when the writer
+            // decides to consult the other answer or keep working.
+            let activity = if action.sends()
+                && let Some(original) = draft.reply_of
+            {
+                let prior = replies.snapshot(original);
+                match replies.review(store, original, prior).await {
+                    Ok(Some(activity)) => Some(activity),
+                    Ok(None) => {
+                        end_submission();
+                        return;
+                    }
+                    Err(_) => {
+                        stop(Issue::ReplyReview("compose.replies.unavailable"));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            if past() {
+                stop(Issue::SchedulePast);
+                return;
+            }
             // One still being saved would arrive after the message is gone.
             wait_for(Wait::Draft);
             if store.withdraw_draft_saves(compose, &sender).await {
@@ -1998,7 +2027,7 @@ fn compose_editor_body(
             }
             let protected = draft.protection.is_some();
             let result = store
-                .queue_composition(draft, submission, &sender, policy.as_ref())
+                .queue_composition(draft, submission, &sender, policy.as_ref(), activity)
                 .await;
             drop(leases);
             batch(|| {
@@ -2022,6 +2051,13 @@ fn compose_editor_body(
                             saved_notice.try_set(true);
                         }
                     },
+                    Err(Message::Label("compose.replies.changed")) => {
+                        let problem = Issue::ReplyReview("compose.replies.changed");
+                        if let Some(cache) = cache {
+                            cache.store_issue(compose.0, problem.clone());
+                        }
+                        issue.try_set(Some(problem));
+                    }
                     Err(error) if protected => {
                         let problem = if sealed {
                             log::warn!("the draft could not be encrypted: {}", error.text());
@@ -3198,6 +3234,7 @@ fn compose_editor_body(
                     importing_band().into_element(),
                     sender_row().into_element(),
                     recipient_rows().into_element(),
+                    replies.banner(store, quote).into_element(),
                     issue_row(true).into_element(),
                     security.row(false).into_element(),
                     subject_row().into_element(),
@@ -3247,6 +3284,7 @@ fn compose_editor_body(
                             )
                             .child(sender_row())
                             .child(recipient_rows())
+                            .child(replies.banner(store, quote))
                             .child(security.row(true))
                             .child(subject_row())
                             .child(meeting.row())

@@ -1,0 +1,134 @@
+use super::*;
+use fluxmail_engine::{Envelope, NewOutbox, OutboxPhase, ThreadLinks};
+use fluxmail_proto::{ComposeId, MessageScope, OutboxKind};
+
+fn begin(path: &Path) -> Headless {
+    let mut app = start_inbox(path, "UTC");
+    app.wait_for("Observation request").unwrap();
+    app.press("Observation request").unwrap();
+    app.wait_for("Original observation.").unwrap();
+    app.type_text("label:Quick reply…", "I can help.").unwrap();
+    app.press("role:button[Reply…]").unwrap();
+    app.wait_for("role:button[Show quoted message]").unwrap();
+    app.wait_for("text:/Other replies are unknown/").unwrap();
+    app.answer_dialogs_myself();
+    app
+}
+
+fn delivered(path: &Path, uid: u32) {
+    let mut db = storage(path);
+    let account = db.accounts().unwrap().remove(0).id;
+    let mailbox = db
+        .mailboxes(Some(account))
+        .unwrap()
+        .into_iter()
+        .find(|folder| folder.mailbox.role == MailboxRole::Sent)
+        .unwrap_or_else(|| {
+            db.insert_mailbox(
+                account,
+                &MailboxRecord {
+                    remote: "Sent".into(),
+                    path: vec!["Sent".into()],
+                    role: MailboxRole::Sent,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap()
+        })
+        .mailbox
+        .id;
+    db.insert_messages(mailbox,vec![NewMessage{
+        uid,subject:"Appointment arranged".into(),date:1_800_000_000+i64::from(uid),
+        links:ThreadLinks{message_id:Some(format!("sent{uid}@client.test")),in_reply_to:vec!["observation@client.test".into()],..Default::default()},
+        raw:Some(b"From: ada@example.org\r\nTo: grace@example.org\r\nSubject: Appointment arranged\r\n\r\nAlready resolved by Jo.".to_vec()),
+        ..Default::default()
+    }]).unwrap();
+}
+
+fn check(app: &mut Headless, summary: &str) {
+    let before = app.screen().dialogs().len();
+    app.press(SEND).unwrap();
+    app.wait_until("reply evidence", GONE, |s| s.dialogs().len() > before)
+        .unwrap();
+    let message = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    assert!(message.contains(summary), "{message}");
+}
+
+fn choose(app: &mut Headless, label: &str) {
+    app.answer_dialog(DialogAnswer::Press(label.to_owned()))
+        .unwrap();
+}
+
+#[test]
+fn shared_reply_keeps_the_draft_and_opens_the_new_sent_copy() {
+    let dir = tempdir().unwrap();
+    let mut app = begin(dir.path());
+    delivered(dir.path(), 10);
+    check(&mut app, "Sent 1 · Outbox 0");
+    choose(&mut app, "Keep draft");
+    app.wait_until("still editable", GONE, |s| s.enabled(SEND) == Ok(true))
+        .unwrap();
+    app.wait_for("text:/I can help/").unwrap();
+    check(&mut app, "Sent 1 · Outbox 0");
+    delivered(dir.path(), 11);
+    choose(&mut app, "Reply anyway");
+    app.wait_for("text:/Replies changed during review/")
+        .unwrap();
+    check(&mut app, "Sent 2 · Outbox 0");
+    choose(&mut app, "View latest reply");
+    app.wait_for("Already resolved by Jo.").unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn shared_reply_checks_a_local_queued_copy_and_requires_explicit_continuation() {
+    let dir = tempdir().unwrap();
+    let mut app = begin(dir.path());
+    let mut db = storage(dir.path());
+    let original = db
+        .messages(MessageScope::Role(MailboxRole::Inbox), None, 1)
+        .unwrap()
+        .remove(0);
+    db.enqueue_outbox(NewOutbox {
+        compose: ComposeId(300),
+        account: original.account,
+        kind: OutboxKind::Send,
+        subject: "Pending reply".into(),
+        raw: b"Subject: Pending reply\r\n\r\nOK".to_vec(),
+        envelope: Envelope::new("ada@example.org", vec!["grace@example.org".into()]),
+        to: vec![],
+        replaces: None,
+        reply_of: Some(original.id),
+        forward_of: None,
+        receipt_for: None,
+        queued_at: 1_800_000_002,
+        phase: OutboxPhase::UndoWindow {
+            until: 1_900_000_000,
+        },
+        schedule: None,
+    })
+    .unwrap();
+    check(&mut app, "Sent 0 · Outbox 1");
+    let previous = app.screen().dialogs().len();
+    choose(&mut app, "View queued replies");
+    app.wait_until("queued copy", GONE, |s| s.dialogs().len() > previous)
+        .unwrap();
+    assert!(
+        app.pending_dialog()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("Pending reply")
+    );
+    choose(&mut app, "Keep draft");
+    app.wait_until("review again", GONE, |s| s.enabled(SEND) == Ok(true))
+        .unwrap();
+    assert_eq!(db.outbox(None).unwrap().len(), 1);
+    check(&mut app, "Sent 0 · Outbox 1");
+    choose(&mut app, "Reply anyway");
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    assert_eq!(db.outbox(None).unwrap().len(), 2);
+}
