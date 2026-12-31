@@ -76,18 +76,22 @@ fn object_exists(path: &Path, name: &str) -> bool {
         > 0
 }
 
-#[test]
-fn office_upgrade_preserves_pending_and_parked_reminders_in_the_release_schema() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("office.sqlite");
+fn kept_records_release() -> &'static [&'static str] {
     let kept = MIGRATIONS
         .iter()
         .position(|&step| step == KEPT_RECORDS_STEP)
         .unwrap();
+    MIGRATIONS.split_at(kept + 1).0
+}
+
+#[test]
+fn office_upgrade_preserves_pending_and_parked_reminders_in_the_release_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("office.sqlite");
     {
         let mut db = Connection::open(&path).unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
-        prepare(&mut db, MIGRATIONS.get(..=kept).unwrap(), Some(&path)).unwrap();
+        prepare(&mut db, kept_records_release(), Some(&path)).unwrap();
         db.execute_batch(
             r#"INSERT INTO accounts (id, display_name, address, opened_mailbox)
                    VALUES (1, 'Ada', 'ada@example.org', 'shared');
@@ -135,13 +139,8 @@ fn office_upgrade_preserves_pending_and_parked_reminders_in_the_release_schema()
 fn calendars_from_the_kept_records_release_stay_opaque_on_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("calendar.sqlite");
-    let last = MIGRATIONS
-        .iter()
-        .position(|&sql| sql == KEPT_RECORDS_STEP)
-        .unwrap();
-    let released = MIGRATIONS.get(..=last).unwrap_or_default();
     let mut db = Connection::open(&path).unwrap();
-    prepare(&mut db, released, Some(&path)).unwrap();
+    prepare(&mut db, kept_records_release(), Some(&path)).unwrap();
     let count: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('calendar_events') WHERE name = 'transparent'",
