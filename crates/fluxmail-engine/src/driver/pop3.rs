@@ -472,8 +472,10 @@ impl Transaction<'_> {
                 mailboxes,
                 criteria,
                 limit,
-                ..
-            } => Ok(Reply::Found(self.search(ctx, mailboxes, criteria, *limit)?)),
+                approval,
+            } => self
+                .search(ctx, mailboxes, criteria, *limit, approval.as_ref())
+                .map(Reply::Found),
             Request::Quota => Err(unsupported("POP3 does not report account quotas")),
             // The engine refuses these before they reach POP3 (`driver::lacks`,
             // and the rules of a POP3 account are kept by the engine).

@@ -144,6 +144,104 @@ fn a_discarded_search_never_starts_local_or_server_work() {
 }
 
 #[test]
+fn a_search_abandoned_during_select_never_sends_its_terms() {
+    for checked in [false, true] {
+        let rig = seeded();
+        let abandon = Abandon::default();
+        let stop = abandon.clone();
+        rig.fx.server.drop_on(move |call| {
+            if matches!(call, Call::Select(_) | Call::SelectQresync { .. }) {
+                stop.abandon();
+            }
+            false
+        });
+        let query = if checked {
+            Query::SearchChecked {
+                search: request(&rig),
+                address: address(),
+                settings: settings(),
+            }
+        } else {
+            Query::Search(request(&rig))
+        };
+        assert!(matches!(
+            rig.engine.query_unless(query, &abandon),
+            Err(Error::SearchStopped)
+        ));
+        assert!(!rig.fx.server.calls().iter().any(searched));
+    }
+}
+
+#[test]
+fn an_abandoned_search_stops_before_the_next_folder_and_account() {
+    let fx = server();
+    fx.configured_account("other@example.org");
+    let rig = Rig::new(fx);
+    loop {
+        let Response::SyncStates(states) = rig.engine.query(Query::SyncStates).unwrap() else {
+            panic!("expected account states")
+        };
+        assert_eq!(states.len(), 2);
+        if states.iter().all(|sync| sync.state == SyncState::Idle) {
+            break;
+        }
+        rig.events.recv_blocking().unwrap();
+    }
+    rig.fx.server.clear_calls();
+    let abandon = Abandon::default();
+    let stop = abandon.clone();
+    rig.fx.server.drop_on(move |call| {
+        if searched(call) {
+            stop.abandon();
+        }
+        false
+    });
+    assert!(matches!(
+        rig.engine
+            .query_unless(Query::Search(from_bob(10)), &abandon),
+        Err(Error::SearchStopped)
+    ));
+    assert_eq!(
+        rig.fx
+            .server
+            .calls()
+            .iter()
+            .filter(|call| searched(call))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_timeout_does_not_turn_an_abandoned_search_into_a_local_answer() {
+    let rig = timed_search();
+    let abandon = Abandon::default();
+    let stop = abandon.clone();
+    let (release, wait) = mpsc::channel();
+    let mut first = Some(wait);
+    rig.fx.server.drop_on(move |call| {
+        if searched(call)
+            && let Some(wait) = first.take()
+        {
+            stop.abandon();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        false
+    });
+    let result = rig.engine.query_unless(
+        Query::SearchChecked {
+            search: request(&rig),
+            address: address(),
+            settings: settings(),
+        },
+        &abandon,
+    );
+    release.send(()).unwrap();
+    rig.sync();
+    assert!(matches!(result, Err(Error::SearchStopped)));
+}
+
+#[test]
 fn a_checked_search_that_times_out_behind_sync_never_sends_its_terms() {
     let rig = timed_search();
     let release = rig.fx.server.hold_next_list();
@@ -445,11 +543,14 @@ fn a_checked_search_queued_during_sync_rechecks_the_account_before_using_the_liv
             mailboxes: vec![rig.mailbox("INBOX").id],
             criteria: request(&rig).criteria,
             limit: 10,
-            approval: Some(SearchApproval::new(Arc::new(SearchTarget {
-                account: rig.account,
-                address: address(),
-                settings: settings(),
-            }))),
+            approval: Some(SearchApproval {
+                target: Some(Arc::new(SearchTarget {
+                    account: rig.account,
+                    address: address(),
+                    settings: settings(),
+                })),
+                ..SearchApproval::default()
+            }),
         },
         reply,
         abandon: Abandon::default(),

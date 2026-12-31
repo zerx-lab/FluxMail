@@ -605,23 +605,31 @@ impl Engine {
             (hits, servers)
         };
         let mut more = hits.len() > page;
+        let request = SearchPage {
+            scope: search.scope,
+            criteria: &criteria,
+            after,
+            newest_local: hits.first().map(|hit| (hit.date, hit.id)),
+            limit,
+            abandon,
+        };
         if servers.is_empty() {
             hits.truncate(page);
             return self.with_snippets(
                 hits,
                 more,
                 RemoteSearch::NotRequested,
-                &criteria,
+                &request,
                 Vec::new(),
             );
         }
         let mut remote = RemoteSearch::Complete;
         let mut snippets = Vec::new();
         let mut seen: HashSet<_> = hits.iter().map(|hit| hit.id).collect();
-        let newest_local = hits.first().map(|hit| (hit.date, hit.id));
         // How far back every server that may hold more has been searched.
         let mut reached: Option<(i64, MessageId)> = None;
         for (account, mailboxes) in servers {
+            searching(abandon)?;
             let asks_imap = self
                 .shared
                 .lock()?
@@ -636,19 +644,11 @@ impl Engine {
                 },
                 after,
             );
-            let page = SearchPage {
-                scope: search.scope,
-                criteria: &criteria,
-                after,
-                newest_local,
-                limit,
-                abandon,
-            };
             match self.server_hits(
                 account,
                 &mailboxes,
                 &narrowed,
-                &page,
+                &request,
                 target.as_ref(),
                 &mut seen,
             ) {
@@ -691,7 +691,7 @@ impl Engine {
         hits.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
         more |= hits.len() > page;
         hits.truncate(page);
-        self.with_snippets(hits, more, remote, &criteria, snippets)
+        self.with_snippets(hits, more, remote, &request, snippets)
     }
 
     /// The newest hits of an account's server past the cursor of `page`.
@@ -716,23 +716,29 @@ impl Engine {
             let request = Request::Search {
                 mailboxes: mailboxes.to_vec(),
                 criteria: narrowed.clone(),
-                approval: target.cloned().map(SearchApproval::new),
+                approval: Some(SearchApproval {
+                    target: target.cloned(),
+                    abandon: page.abandon.clone(),
+                    expired: Abandon::default(),
+                }),
                 limit,
             };
-            let (mut hits, snippets) = self.shared.ask(account, request).and_then(Reply::hits)?;
+            let reply = self.shared.ask(account, request);
             searching(page.abandon)?;
+            let (mut hits, snippets) = reply?.hits()?;
             // A server that filled its page may hold more.
             let full = hits.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
             let oldest = hits.iter().map(|hit| (hit.date, hit.id)).min();
             hits.retain(|hit| page.after.is_none_or(|after| (hit.date, hit.id) < after));
             let copies = {
                 let storage = self.shared.lock()?;
+                searching(page.abandon)?;
                 if let Some(target) = target
                     && !target.current(&self.shared, &*storage)?
                 {
                     return Err(Error::SearchTargetChanged);
                 }
-                leave_out_other_dates(&*storage, page.criteria, &mut hits)?;
+                leave_out_other_dates(&*storage, page, &mut hits)?;
                 let mut copies = crate::SearchCopies::new();
                 if lists_one_copy(page.scope) {
                     let ids: Vec<_> = hits
@@ -741,6 +747,7 @@ impl Engine {
                         .map(|hit| hit.id)
                         .collect();
                     if !ids.is_empty() {
+                        searching(page.abandon)?;
                         copies = storage.search_copies(&ids)?;
                         leave_out_shown_copies(&*storage, page, &mut hits, &copies)?;
                     }
@@ -778,7 +785,7 @@ impl Engine {
         hits: Vec<MessageSummary>,
         more: bool,
         remote: RemoteSearch,
-        criteria: &SearchCriteria,
+        page: &SearchPage<'_>,
         mut snippets: Vec<SearchSnippet>,
     ) -> Result<SearchResult, Error> {
         let listed: HashSet<_> = hits.iter().map(|hit| hit.id).collect();
@@ -790,13 +797,18 @@ impl Engine {
             .filter(|id| !annotated.contains(id))
             .collect();
         if !missing.is_empty() {
-            let local = self.shared.lock()?.search_snippets(criteria, &missing)?;
+            let local = {
+                let storage = self.shared.lock()?;
+                searching(page.abandon)?;
+                storage.search_snippets(page.criteria, &missing)?
+            };
             snippets.extend(
                 local
                     .into_iter()
                     .map(|(message, text)| SearchSnippet { message, text }),
             );
         }
+        searching(page.abandon)?;
         let next = hits.last().filter(|_| more).map(SearchCursor::after);
         Ok(SearchResult {
             messages: hits,
@@ -932,6 +944,7 @@ fn shown_by_a_copy(
             return Ok(true);
         }
         let from = (date, MessageId::new(id.get().saturating_add(1)));
+        searching(page.abandon)?;
         let first = storage.search(page.scope, page.criteria, Some(from), 1)?;
         if first.first().is_some_and(|found| found.id == id) {
             return Ok(true);
@@ -952,9 +965,10 @@ struct ServerHits {
 /// it does its own hits: a summary does not tell the save date.
 fn leave_out_other_dates(
     storage: &dyn crate::Storage,
-    criteria: &SearchCriteria,
+    page: &SearchPage<'_>,
     hits: &mut Vec<MessageSummary>,
 ) -> Result<(), Error> {
+    let criteria = page.criteria;
     let dates = SearchCriteria {
         since: criteria.since,
         before: criteria.before,
@@ -970,6 +984,7 @@ fn leave_out_other_dates(
         // The first message from this one on is the message itself, unless
         // its dates rule it out.
         let from = (hit.date, MessageId::new(hit.id.get().saturating_add(1)));
+        searching(page.abandon)?;
         let first = storage.search(SearchScope::Mailbox(hit.mailbox), &dates, Some(from), 1)?;
         if first.first().is_some_and(|found| found.id == hit.id) {
             kept.push(hit);

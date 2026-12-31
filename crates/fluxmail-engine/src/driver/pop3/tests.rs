@@ -43,6 +43,7 @@ struct FakeState {
     top: bool,
     top_refused: bool,
     retr_refused: HashSet<String>,
+    stop_on_retr: Option<crate::Abandon>,
     /// The messages whose `RETR` ends the connection.
     retr_dropped: HashSet<String>,
     /// The messages `UIDL` leaves out.
@@ -251,6 +252,9 @@ impl PopSession for Session {
         self.check()?;
         let mut state = self.fake.0.lock().unwrap();
         state.calls.push(Call::Retr(number));
+        if let Some(stop) = state.stop_on_retr.take() {
+            stop.abandon();
+        }
         let (uid, raw) = self.message(number)?;
         if state.retr_refused.contains(uid) {
             return Err(refusal("RETR refused"));
@@ -1290,6 +1294,39 @@ fn remote_search_uses_top_or_retr_and_keeps_only_whole_hits() {
         assert_eq!(storage.mailbox(inbox).unwrap().unwrap().mailbox.total, 2);
         assert!(storage.message_body(hit.id).unwrap().is_some());
     }
+}
+
+#[test]
+fn abandoning_a_pop_search_keeps_a_retrieved_expiring_message_and_skips_the_next() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 1);
+    rig.fake.deliver("a", "nonmatching");
+    rig.fake.deliver("b", "search target");
+    rig.fake.deliver("c", "new");
+    rig.sync().unwrap();
+    drop(rig.fake.calls());
+    let approval = crate::driver::SearchApproval::default();
+    {
+        let mut state = rig.fake.0.lock().unwrap();
+        state.expire = Some(PopExpire::Days(0));
+        state.stop_on_retr = Some(approval.abandon.clone());
+    }
+    let inbox = rig.inbox();
+    let result = rig.serve(&Request::Search {
+        approval: Some(approval),
+        mailboxes: vec![inbox],
+        criteria: SearchCriteria {
+            subject: Some("search".to_owned()),
+            ..SearchCriteria::default()
+        },
+        limit: 10,
+    });
+    assert!(matches!(result, Err(Error::SearchStopped)));
+    let calls = rig.fake.calls();
+    assert!(calls.contains(&Call::Retr(1)));
+    assert!(!calls.contains(&Call::Retr(2)));
+    let row = rig.shared.lock().unwrap().mailbox(inbox).unwrap().unwrap();
+    assert_eq!(row.mailbox.total, 2);
+    assert!(row.mailbox.has_older);
 }
 
 #[test]

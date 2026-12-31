@@ -516,38 +516,45 @@ pub(crate) struct Job {
     pub(crate) abandon: Abandon,
 }
 
-/// Permission to send the search terms to this account for this request.
-#[derive(Debug)]
+/// A caller may stop the whole search. A timeout ends only this account's
+/// request, and checked searches also bind it to one approved destination.
+#[derive(Debug, Default)]
 pub(crate) struct SearchApproval {
-    target: Arc<SearchTarget>,
+    pub(crate) target: Option<Arc<SearchTarget>>,
+    pub(crate) abandon: Abandon,
     pub(crate) expired: Abandon,
 }
 
 impl SearchApproval {
-    pub(crate) fn new(target: Arc<SearchTarget>) -> Self {
-        Self {
-            target,
-            expired: Abandon::default(),
+    pub(crate) fn check_waiting(&self) -> Result<(), Error> {
+        if self.abandon.is_abandoned() {
+            return Err(Error::SearchStopped);
         }
+        if self.expired.is_abandoned() {
+            return Err(Error::FetchTimedOut);
+        }
+        Ok(())
     }
 
     /// Recheck the active account immediately before submitting terms.
     /// A login, opening a folder or a previous search can take a while.
     pub(crate) fn check(&self, ctx: &Ctx<'_>) -> Result<(), Error> {
+        if self.target.is_none() {
+            return self.check_waiting();
+        }
         self.check_in(ctx, &*ctx.lock()?)
     }
 
     /// A response can race a switch to another server or delegated mailbox.
     /// Verify its destination under the same lock that will save its hits.
     pub(crate) fn check_in(&self, ctx: &Ctx<'_>, storage: &dyn Storage) -> Result<(), Error> {
-        if self.target.account != ctx.account || !self.target.current(ctx.shared, storage)? {
+        if let Some(target) = &self.target
+            && (target.account != ctx.account || !target.current(ctx.shared, storage)?)
+        {
             return Err(Error::SearchTargetChanged);
         }
         // Even acquiring the storage lock can outlive the caller.
-        if self.expired.is_abandoned() {
-            return Err(Error::FetchTimedOut);
-        }
-        Ok(())
+        self.check_waiting()
     }
 }
 
@@ -567,7 +574,9 @@ impl Request {
         live: Option<&SearchTarget>,
     ) -> Result<(), Error> {
         if let Some(approval) = self.search_approval() {
-            if live.is_some_and(|live| live != approval.target.as_ref()) {
+            if let (Some(live), Some(target)) = (live, approval.target.as_deref())
+                && live != target
+            {
                 return Err(Error::SearchTargetChanged);
             }
             approval.check(ctx)?;
@@ -581,7 +590,7 @@ impl Job {
     /// searches. Other requests can populate the cache after callers leave.
     pub(crate) fn is_abandoned(&self) -> bool {
         if let Some(approval) = self.request.search_approval() {
-            return approval.expired.is_abandoned();
+            return approval.check_waiting().is_err();
         }
         matches!(
             self.request,
