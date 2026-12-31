@@ -33,10 +33,11 @@ struct Claim {
     repeated: bool,
 }
 
-/// Only within this spreadsheet. Retain the identity of a picked file if
-/// the writer goes back, changes template or deselects a column.
+/// Names and fingerprints are local to this one merge. A correction to
+/// the table never makes a previously personal attachment public.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(super) struct PrivateCopies {
+    by_name: HashMap<String, usize>,
     by_size: HashMap<usize, HashMap<[u8; 32], usize>>,
     // The picker must explicitly return an unreadable selection again.
     // Never reopen a remembered path, including after switching templates.
@@ -52,6 +53,12 @@ struct Unchecked {
 }
 
 impl PrivateCopies {
+    pub fn remember_names(&mut self, review: &Review) {
+        for (name, claim) in &review.claims {
+            self.by_name.insert(name.clone(), claim.first);
+        }
+    }
+
     fn remember(&mut self, line: usize, data: &[u8]) {
         self.by_size
             .entry(data.len())
@@ -62,6 +69,9 @@ impl PrivateCopies {
 
     pub fn shared_conflict(&self, shared: &[NewAttachment]) -> Option<usize> {
         shared.iter().find_map(|file| {
+            if let Some(line) = self.by_name.get(&file.name.trim().to_lowercase()) {
+                return Some(*line);
+            }
             let fluxmail_proto::AttachmentContent::Bytes(data) = &file.content else {
                 return None;
             };
@@ -293,7 +303,7 @@ impl Merge {
                 }
             };
             let checked = Arc::clone(&template);
-            let mut private = mapping.private_copies.clone();
+            let mut private = self.private_copies.get_untracked();
             let result = blocking(move || {
                 let paired = attach(
                     plan,
@@ -306,23 +316,16 @@ impl Merge {
             })
             .await;
             self.busy.set(false);
-            if self.table.get_untracked() != table {
-                self.issue
-                    .set(Some(nsh_core::t!("office.review.merge_changed").into()));
-                return;
-            }
             let Ok((result, private)) = result else {
                 self.issue
                     .set(Some(nsh_core::t!("compose.merge.individual.failed").into()));
                 return;
             };
-            // Retain evidence for this spreadsheet even when a template
-            // update arrived while the picker was open.
-            let unchanged = self.mapping.get_untracked() == mapping;
-            self.mapping
-                .update(|mapping| mapping.private_copies = private);
+            // Keep what was checked even if the preview is now stale.
+            self.private_copies.set(private);
             if self.step.get_untracked() != Step::Columns
-                || !unchanged
+                || self.table.get_untracked() != table
+                || self.mapping.get_untracked() != mapping
                 || self.stored_template().as_ref() != Some(template.as_ref())
             {
                 self.issue

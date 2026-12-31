@@ -33,7 +33,6 @@ pub(super) struct Mapping {
     // Other explicitly designated attachment columns remain private if
     // the writer switches columns or turns individual attachments off.
     pub(super) personal_columns: BTreeSet<usize>,
-    pub(super) private_copies: super::individual::PrivateCopies,
     /// Every placeholder of the template, `None` until it has a column.
     pub(super) values: BTreeMap<String, Option<usize>>,
 }
@@ -77,7 +76,6 @@ impl Mapping {
             name: named(&NAME_HEADERS).next(),
             attachment: personal_columns.first().copied(),
             personal_columns,
-            private_copies: Default::default(),
             values: BTreeMap::new(),
         };
         mapping.fit(table, placeholders);

@@ -70,6 +70,9 @@ pub(super) struct Merge {
     table: Signal<Option<Rc<Table>>>,
     directory: directory::Directory,
     mapping: Signal<Mapping>,
+    // Both a corrected table and a switch to a directory replace Mapping.
+    // Personal files stay private until this merge is actually restarted.
+    private_copies: Signal<individual::PrivateCopies>,
     plan: Signal<Rc<Plan>>,
     shown: Signal<usize>,
     skip_missing: Signal<bool>,
@@ -104,6 +107,7 @@ impl Merge {
             table: signal(None),
             directory: directory::Directory::new(),
             mapping: signal(Mapping::default()),
+            private_copies: signal(individual::PrivateCopies::default()),
             plan: signal(Rc::new(Plan::default())),
             shown: signal(0),
             skip_missing: signal(false),
@@ -168,6 +172,8 @@ impl Merge {
             self.run.set(None);
             self.directory.reset();
             self.mapping.set(Mapping::default());
+            self.private_copies
+                .set(individual::PrivateCopies::default());
             self.plan.set(Rc::new(Plan::default()));
             self.table.set(None);
             self.source.set(None);
@@ -351,6 +357,8 @@ impl Merge {
         let plan = self
             .mapping
             .with_untracked(|mapping| Plan::new(&table, mapping));
+        self.private_copies
+            .update(|private| private.remember_names(&plan.files));
         if plan.rows.is_empty() {
             self.issue.set(Some(
                 nsh_core::t!("compose.merge.columns.no_address").into(),
@@ -359,10 +367,8 @@ impl Merge {
         }
         if let Some(line) = self.template.with_untracked(|template| {
             let shared = &template.as_ref()?.draft.attachments;
-            plan.files.shared_conflict(shared).or_else(|| {
-                self.mapping
-                    .with_untracked(|mapping| mapping.private_copies.shared_conflict(shared))
-            })
+            self.private_copies
+                .with_untracked(|private| private.shared_conflict(shared))
         }) {
             self.shared_attachment_warning(line);
             return;
@@ -375,8 +381,8 @@ impl Merge {
         // into an attachment we send to everyone.
         if let Some(line) = self.template.with_untracked(|template| {
             let shared = &template.as_ref()?.draft.attachments;
-            self.mapping
-                .with_untracked(|mapping| mapping.private_copies.unchecked(shared))
+            self.private_copies
+                .with_untracked(|private| private.unchecked(shared))
         }) {
             self.unchecked_attachment_warning(line);
             return;
