@@ -100,7 +100,7 @@ impl CheckIn {
         let list = nsh_core::element::list(guests.len(), move |at| {
             let guests = Rc::clone(&guests);
             let row = computed(move || guests.get(at.index()).cloned());
-            view().px_3().child(recipient_choice_row(
+            view().px_3().child(ui::composer::recipient_choice_row(
                 move || row.get().map(|who| who.address).unwrap_or_default(),
                 move || {
                     row.get()

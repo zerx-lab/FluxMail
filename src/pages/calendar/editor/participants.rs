@@ -15,7 +15,7 @@ use crate::{
     i18n::tr,
     recipient::{mailbox_key, recipient_address, split_display_address, tokens},
     store::Store,
-    ui::{self, ButtonSize, Icon, Variant, composer::recipient_choice_row},
+    ui::{self, ButtonSize, Icon, Variant, composer::recipient_check_row},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -512,7 +512,7 @@ impl Draft {
                         || address.with(|key| key.as_ref().is_none_or(|k| used.contains(k)))
                 });
                 let unavailable = move || unavailable.get();
-                recipient_choice_row(
+                recipient_check_row(
                     move || row.get().map(|entry| entry.address).unwrap_or_default(),
                     move || row.get().and_then(|entry| entry.name).unwrap_or_default(),
                     move || {

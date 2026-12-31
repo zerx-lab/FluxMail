@@ -311,7 +311,7 @@ impl Merge {
             .py_1()
             .child((!affiliation.is_empty()).then(|| ui::group_heading(affiliation).truncate()));
         if person.mailboxes.is_empty() {
-            row = row.child(ui::composer::recipient_choice_row(
+            row = row.child(ui::composer::recipient_check_row(
                 move || name.clone(),
                 tr("compose.picker_no_address"),
                 || false,
@@ -326,7 +326,7 @@ impl Merge {
                 let inactive = mailbox.clone();
                 let choose = mailbox.clone();
                 let shared = mailbox.shared;
-                row = row.child(ui::composer::recipient_choice_row(
+                row = row.child(ui::composer::recipient_check_row(
                     move || title.clone(),
                     move || {
                         if shared {

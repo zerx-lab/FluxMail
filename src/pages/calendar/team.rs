@@ -27,7 +27,7 @@ use crate::{
     nav::ensure_nav,
     recipient::mailbox_key,
     store::{ComposeSender, Message, Store},
-    ui::{self, ButtonSize, Icon, Variant, composer::recipient_choice_row},
+    ui::{self, ButtonSize, Icon, Variant, composer::recipient_check_row},
 };
 
 fn available(event: &CalendarOccurrence) -> bool {
@@ -681,7 +681,7 @@ fn form(
             let blocked = move || {
                 busy.get() || invite && row.with(|row| row.as_ref().is_none_or(|p| !p.can_invite()))
             };
-            view().px_3().child(recipient_choice_row(
+            view().px_3().child(recipient_check_row(
                 move || row.get().map(|p| p.mail.address).unwrap_or_default(),
                 move || row.get().map(|p| p.detail(invite)).unwrap_or_default(),
                 move || selected.with(|picked| picked.contains(&at.index())),

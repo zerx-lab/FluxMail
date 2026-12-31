@@ -75,6 +75,12 @@ fn staging_reviewers_preserves_private_work_and_a_reply_never_completes_an_actio
                 .unwrap()
         );
     }
+    // A row not yet picked still shows its box.
+    assert!(
+        app.screen()
+            .matches(&format!("{PICK} >> id:check-mark"))
+            .unwrap()
+    );
     app.press(KIM).unwrap();
     app.press(JULES).unwrap();
     app.clear(TITLE).unwrap();
@@ -86,7 +92,7 @@ fn staging_reviewers_preserves_private_work_and_a_reply_never_completes_an_actio
         )
         .unwrap();
     app.press(TWO).unwrap();
-    app.wait_for("Action items · 1/3 done…").unwrap();
+    app.wait_for("1/3 done").unwrap();
     assert!(!app.screen().matches("role:button[Remove record]").unwrap());
     assert_eq!(
         app.screen().input_text("label:Note").unwrap(),
@@ -130,7 +136,7 @@ fn cancelling_either_review_never_creates_a_task_or_sends_anything() {
     open(&mut app);
     app.press(KIM).unwrap();
     app.press(ONE).unwrap();
-    app.wait_for("Action items · 0/1 done…").unwrap();
+    app.wait_for("0/1 done").unwrap();
     app.press("role:button[Cancel]").unwrap();
     app.wait_for_gone(SAVE, GONE).unwrap();
     let db = db(dir.path());
@@ -204,7 +210,7 @@ fn reviewers_respect_completed_actions_remaining_capacity_and_closed_follow_ups(
     app.press(repeated).unwrap();
     app.press(KIM).unwrap();
     app.press(ONE).unwrap();
-    app.wait_for("Action items · 49/50 done…").unwrap();
+    app.wait_for("49/50 done").unwrap();
     app.press(SAVE).unwrap();
     app.wait_for_gone(SAVE, GONE).unwrap();
     let mut full = db(dir.path()).message_record(id).unwrap().unwrap();

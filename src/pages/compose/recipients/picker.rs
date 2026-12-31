@@ -18,7 +18,7 @@ use crate::{
     i18n::tr,
     recipient::recipient_address,
     store::{ComposeSender, Message, Store},
-    ui::{self, ButtonSize, ModalPlacement, Variant, composer::recipient_choice_row},
+    ui::{self, ButtonSize, ModalPlacement, Variant, composer::recipient_check_row},
 };
 
 use super::{Field, Recipients, mailbox_key};
@@ -469,7 +469,7 @@ fn browse_contacts(
                     Some(Choice::NoAddress(_)) | None => true,
                 })
             };
-            recipient_choice_row(
+            recipient_check_row(
                 move || row.with(choice_title),
                 move || row.with(|row| choice_detail(row, disabled())),
                 move || {
@@ -951,7 +951,7 @@ fn review_list(
                 let for_selected = Rc::clone(&review);
                 let for_disabled = Rc::clone(&review);
                 let for_press = Rc::clone(&review);
-                recipient_choice_row(
+                recipient_check_row(
                     move || {
                         row.get()
                             .map_or_else(String::new, |row| row.title(&for_title))

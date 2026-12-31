@@ -732,9 +732,77 @@ pub(crate) fn recipient_picker_button(
     sized_icon_button(ButtonSize::Sm, Icon::Contacts, label)
 }
 
-/// The picker and review share a full-width row with an always reserved
-/// checkmark slot. Disabled rows still describe unavailable addresses.
+/// One row of a list to pick a single thing from: the picked one has a
+/// checkmark, in a slot every row reserves. Disabled rows still describe what
+/// is unavailable.
 pub(crate) fn recipient_choice_row(
+    title: impl Fn() -> String + 'static,
+    detail: impl Fn() -> String + 'static,
+    selected: impl Fn() -> bool + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    pick_row(false, title, detail, selected, disabled, on_press)
+}
+
+/// One row of a list to pick any number from: it has a box, empty until the
+/// row is picked, so the list reads as one that takes several.
+pub(crate) fn recipient_check_row(
+    title: impl Fn() -> String + 'static,
+    detail: impl Fn() -> String + 'static,
+    selected: impl Fn() -> bool + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    pick_row(true, title, detail, selected, disabled, on_press)
+}
+
+/// The box of a row that is picked by pressing it, drawn as the lists'
+/// checkboxes are: the platforms mark picked rows with a disc on touch.
+fn check_mark(
+    checked: impl Fn() -> bool + Copy + 'static,
+    dimmed: impl Fn() -> bool + 'static,
+) -> View {
+    let (side, round) = if is_desktop() {
+        (px(16.0), false)
+    } else {
+        (px(22.0), true)
+    };
+    let mark = view()
+        .test_id("check-mark")
+        .size(side)
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(move || {
+            if checked() {
+                theme().primary
+            } else {
+                theme().input
+            }
+        })
+        .bg(move || {
+            if checked() {
+                theme().primary
+            } else {
+                theme().card
+            }
+        })
+        .opacity(move || if dimmed() { 0.5_f32 } else { 1.0_f32 })
+        .accessibility_elements_hidden(true)
+        .child(when(checked, || {
+            icon(Icon::Check, IconSize::Sm).text_color(move || theme().primary_foreground)
+        }));
+    if round {
+        mark.rounded_full()
+    } else {
+        mark.rounded_sm()
+    }
+}
+
+fn pick_row(
+    many: bool,
     title: impl Fn() -> String + 'static,
     detail: impl Fn() -> String + 'static,
     selected: impl Fn() -> bool + 'static,
@@ -749,6 +817,15 @@ pub(crate) fn recipient_choice_row(
     let detail = move || detail_value.get();
     let selected = move || selection.get();
     let disabled = move || unavailable.get();
+    let mark = if many {
+        check_mark(selected, move || disabled() && !selected()).into_element()
+    } else {
+        icon(Icon::Check, IconSize::Sm)
+            .text_color(move || theme().primary)
+            .opacity(move || if selected() { 1.0_f32 } else { 0.0_f32 })
+            .accessibility_elements_hidden(true)
+            .into_element()
+    };
     let row = button()
         .flex_row()
         .items_center()
@@ -774,12 +851,7 @@ pub(crate) fn recipient_choice_row(
         .selected(selected)
         .disabled(disabled)
         .on_press(on_press)
-        .child(
-            icon(Icon::Check, IconSize::Sm)
-                .text_color(move || theme().primary)
-                .opacity(move || if selected() { 1.0_f32 } else { 0.0_f32 })
-                .accessibility_elements_hidden(true),
-        )
+        .child(mark)
         .child(
             view()
                 .flex_1()

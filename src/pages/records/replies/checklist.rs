@@ -250,7 +250,7 @@ impl Picker {
         };
         let locked = disabled.clone();
         Some(
-            ui::composer::recipient_choice_row(
+            ui::composer::recipient_check_row(
                 move || address.clone(),
                 move || {
                     tr(if !valid {
