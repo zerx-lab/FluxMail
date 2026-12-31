@@ -223,6 +223,82 @@ fn named_replies_ignore_cc_automatic_and_ambiguous_answers_and_keep_only_the_peo
 }
 
 #[test]
+fn named_replies_and_review_proofs_distinguish_labels_from_reused_message_ids() {
+    use crate::testing::{Fixture, manual_sync, person};
+    use crate::{Engine, NewMessage, Storage, ThreadLinks};
+    use fluxmail_proto::ReplyEvidence;
+
+    for remote in [true, false] {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let folder = |name: &str, role| fx.storage.seed_mailbox(account, name, role, 1);
+        let sent = folder("Sent", MailboxRole::Sent);
+        let inbox = folder("INBOX", MailboxRole::Inbox);
+        let all = folder("All", MailboxRole::All);
+        let archive = folder("Archive", MailboxRole::Archive);
+        let mut db = fx.storage.clone();
+        let send = |key: &str| NewMessage {
+            uid: 1,
+            date: 100,
+            remote_id: remote.then(|| key.into()),
+            email_id: (!remote).then(|| key.into()),
+            from: Some(person(None, "ada@example.org")),
+            to: vec![person(None, "jo@example.org")],
+            links: ThreadLinks {
+                message_id: Some("request@example.org".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let original = db
+            .insert_messages(sent, vec![send("original")])
+            .unwrap()
+            .added
+            .first()
+            .unwrap()
+            .id;
+        db.insert_messages(all, vec![send("original")]).unwrap();
+        let letter = |key: &str| {
+            NewMessage {
+            uid: 2, date: 200,
+            remote_id: remote.then(|| key.into()),
+            email_id: (!remote).then(|| key.into()),
+            from: Some(person(None, "jo@example.org")),
+            links: ThreadLinks {
+                message_id: Some("answer@example.org".into()),
+                in_reply_to: vec!["request@example.org".into()],
+                ..Default::default()
+            },
+            raw: Some(b"From: jo@example.org\r\nMessage-ID: <answer@example.org>\r\nIn-Reply-To: <request@example.org>\r\n\r\nApproved".to_vec()),
+            ..Default::default()
+        }
+        };
+        db.insert_messages(inbox, vec![letter("answer")]).unwrap();
+        db.insert_messages(all, vec![letter("answer")]).unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let status = || {
+            engine
+                .reply_audience(original)
+                .unwrap()
+                .recipients
+                .remove(0)
+                .evidence
+        };
+        let sources = || engine.review_register(original).unwrap().sources;
+        assert!(matches!(status(), ReplyEvidence::Answered(_)));
+        assert_eq!(sources().len(), 1);
+        // Another server object with an identical header and body is
+        // still a separate possible proof, never choose one arbitrarily.
+        db.insert_messages(archive, vec![letter("unrelated")])
+            .unwrap();
+        assert!(sources().is_empty());
+        db.insert_messages(archive, vec![send("collision")])
+            .unwrap();
+        assert!(matches!(status(), ReplyEvidence::Check(_)));
+    }
+}
+
+#[test]
 fn a_reply_reminder_missed_while_closed_waits_for_a_listener_and_fires_once() {
     use crate::Engine;
     use crate::testing::{Fixture, manual_sync};

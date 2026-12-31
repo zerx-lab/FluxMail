@@ -190,8 +190,16 @@ pub(in crate::engine) fn with_evidence(
         .and_then(|links| links.message_id)
         .filter(|id| !id.is_empty());
     if let Some(id) = original.as_deref() {
+        // A store may expose the Sent message again under All Mail or a
+        // project label. Only server-backed copies can share its identity.
+        let labels: HashSet<_> = storage
+            .message_copies(sent.id)?
+            .into_iter()
+            .filter(|copy| copy.date == sent.date && copy.from == sent.from && copy.to == sent.to)
+            .map(|copy| copy.id)
+            .collect();
         for mail in &thread {
-            if mail.id != sent.id
+            if !labels.contains(&mail.id)
                 && mail.account == sent.account
                 && storage
                     .message_links(mail.id)?
