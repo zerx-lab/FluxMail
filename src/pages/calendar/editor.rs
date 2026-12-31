@@ -729,9 +729,7 @@ impl Fields {
         (start <= end).then_some((start, end))
     }
 
-    /// When it takes place, as it is saved: by the clocks the series `event`
-    /// goes by where those are another zone's, as its rule and exceptions
-    /// are, else by the ones here.
+    /// The rule and exceptions of a timed series use the series' own clocks.
     fn times(&self, event: Option<&CalendarEvent>) -> Option<(EventTime, EventTime)> {
         self.interval()?;
         if self.all_day {
@@ -750,9 +748,14 @@ impl Fields {
             ));
         }
         let (start, end) = (self.start?, self.end?);
-        let elsewhere =
-            |event: &&CalendarEvent| event.recurrence.is_some() && !is_local(&event.start);
-        if let Some(event) = event.filter(elsewhere) {
+        // A floating series follows the displayed wall clock. On a device
+        // with only a fixed offset, the UTC fallback below could otherwise
+        // shift its weekday even when the writer only changes the title.
+        if let Some(event) = event
+            && event.recurrence.is_some()
+            && !event.start.all_day
+            && (event.start.zone == EventZone::Floating || !is_local(&event.start))
+        {
             return Some((
                 occurrence_time(start, false, &event.start.zone),
                 occurrence_time(end, false, &event.end.zone),

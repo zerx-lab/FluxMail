@@ -2921,6 +2921,92 @@ fn a_series_of_another_zone_keeps_its_days_through_an_edit() {
     assert_eq!(event.recurrence.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO"));
 }
 
+/// Both local Monday starts fall on a different weekday in UTC.
+fn rename_floating_shift(zone: &str, days: &str) {
+    let (start, end, time) = match zone {
+        "GMT+05:30" => ("003000", "013000", "12:30 AM"),
+        "GMT-03:30" => ("220000", "230000", "10:00 PM"),
+        _ => panic!("unexpected test zone"),
+    };
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("shifts.ics");
+    let rule = format!("FREQ=WEEKLY;BYDAY={days};COUNT=3");
+    std::fs::write(
+        &file,
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:shift@example.org\r\n\
+         SUMMARY:Desk duty\r\nDTSTART:20300107T{start}\r\nDTEND:20300107T{end}\r\n\
+         RRULE:{rule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+    )
+    .unwrap();
+    let mut cfg = config(dir.path(), 1200.0, 800.0, zone);
+    cfg.clock =
+        Clock::manual(UNIX_EPOCH + Duration::from_secs((NEW_YEAR + 12 * HOUR).unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:button[Actions for Personal]").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.answer_dialogs_myself();
+    app.press("role:button[Actions for Personal]").unwrap();
+    app.press("Import .ics file…").unwrap();
+    app.wait_until("weekly shift", TIMEOUT, |s| !s.dialogs().is_empty())
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".into()))
+        .unwrap();
+    app.wait_for("Imported 1 event").unwrap();
+    let original = stored(dir.path()).pop().unwrap();
+    assert_eq!(original.start.zone, EventZone::Floating);
+    assert_eq!(original.recurrence.as_deref(), Some(rule.as_str()));
+    edit(
+        &mut app,
+        &format!("role:button[/^{time} .*Desk duty, Personal, Monday, Jan 7, 2030/]"),
+    );
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("role:button[Edit: All events]").unwrap();
+    app.clear("label:Title").unwrap();
+    app.type_text("label:Title", "Reception").unwrap();
+    app.wait_for("Upcoming starts · local time").unwrap();
+    let preview = app.screen().texts().join("\n");
+    save(&mut app);
+    drop(app);
+    let event = database(dir.path())
+        .calendar_event(original.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.summary, "Reception");
+    assert_eq!(event.start, original.start);
+    assert_eq!(event.end, original.end);
+    assert_eq!(event.recurrence, original.recurrence, "{zone}\n{preview}");
+    let dates = if days == "MO" {
+        ["Monday, Jan 7", "Monday, Jan 14", "Monday, Jan 21"]
+    } else {
+        ["Monday, Jan 7", "Wednesday, Jan 9", "Monday, Jan 14"]
+    };
+    for date in dates {
+        assert!(
+            preview.contains(&format!("{date}, 2030, {time}")),
+            "{zone}\n{preview}"
+        );
+    }
+}
+
+#[test]
+fn a_floating_monday_series_keeps_its_weekday_east_and_west_of_utc() {
+    for zone in ["GMT+05:30", "GMT-03:30"] {
+        rename_floating_shift(zone, "MO");
+    }
+}
+
+#[test]
+fn a_floating_multi_day_series_keeps_its_local_first_weekday() {
+    for zone in ["GMT-03:30", "GMT+05:30"] {
+        rename_floating_shift(zone, "MO,WE");
+    }
+}
+
 #[test]
 fn an_event_of_another_zone_begins_to_repeat_by_the_clocks_here() {
     for (typed, hour) in [(None, 9), (Some("800"), 8)] {
