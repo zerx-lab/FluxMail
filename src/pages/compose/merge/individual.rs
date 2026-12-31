@@ -12,6 +12,7 @@ use std::{
 
 use fluxmail_proto::{Bytes, MergeFile, NewAttachment, Template};
 use nsh_core::{element::blocking, platform::Os, prelude::*};
+use sha2::{Digest, Sha256};
 
 use super::{Merge, PickedFile, Plan, RecipientPolicy, Run, Step};
 use crate::recipient::mailbox_key;
@@ -30,6 +31,32 @@ pub(super) struct Review {
 struct Claim {
     first: usize,
     repeated: bool,
+}
+
+/// Only within this spreadsheet. Retain the identity of a picked file if
+/// the writer goes back, changes template or deselects a column.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(super) struct PrivateCopies(HashMap<usize, HashMap<[u8; 32], usize>>);
+
+impl PrivateCopies {
+    fn remember(&mut self, line: usize, data: &[u8]) {
+        self.0
+            .entry(data.len())
+            .or_default()
+            .entry(Sha256::digest(data).into())
+            .or_insert(line);
+    }
+
+    pub fn shared_conflict(&self, shared: &[NewAttachment]) -> Option<usize> {
+        shared.iter().find_map(|file| {
+            let fluxmail_proto::AttachmentContent::Bytes(data) = &file.content else {
+                return None;
+            };
+            let candidates = self.0.get(&data.0.len())?;
+            let digest: [u8; 32] = Sha256::digest(&data.0).into();
+            candidates.get(&digest).copied()
+        })
+    }
 }
 
 impl Review {
@@ -80,6 +107,7 @@ fn snapshot(path: &Path, remaining: usize) -> Option<Vec<u8>> {
 #[derive(Debug, PartialEq, Eq)]
 enum PairingError {
     Shared(usize),
+    Unchecked(usize),
     Incomplete,
 }
 
@@ -88,11 +116,11 @@ fn attach<'a>(
     picked: impl IntoIterator<Item = &'a Path>,
     shared: &[NewAttachment],
     mobile: bool,
+    private: &mut PrivateCopies,
 ) -> Result<Plan, PairingError> {
     if let Some(line) = plan.files.shared_conflict(shared) {
         return Err(PairingError::Shared(line));
     }
-    let contents = MergeFile::shared_contents(shared);
     let mut choices: HashMap<String, Vec<&Path>> = HashMap::new();
     for file in picked {
         if let Some(name) = file.file_name().and_then(|part| part.to_str()) {
@@ -132,18 +160,21 @@ fn attach<'a>(
         let Some(file) = choices
             .get(&key)
             .and_then(|files| files.first())
+            .copied()
             .filter(|file| file.file_name().and_then(|part| part.to_str()) == Some(name.as_str()))
         else {
             review.missing.push(line);
             continue;
         };
+        choices.remove(&key);
         let Some(data) = snapshot(file, remaining) else {
+            if !shared.is_empty() {
+                return Err(PairingError::Unchecked(line));
+            }
             review.unreadable.push(line);
             continue;
         };
-        if contents.contains(data.as_slice()) {
-            return Err(PairingError::Shared(line));
-        }
+        private.remember(line, &data);
         remaining -= data.len();
         if !mobile {
             review.desktop.insert(name.clone(), file.to_path_buf());
@@ -154,6 +185,25 @@ fn attach<'a>(
             data: Bytes(data),
         });
         plan.rows.push(row);
+    }
+    // An explicitly picked file may belong to a held row. Never attach it,
+    // but still check for renamed shared copies. Use only picker paths and
+    // the same byte budget, after the matched rows have had their turn.
+    for (name, paths) in choices {
+        let Some(claim) = review.claims.get(&name) else {
+            continue;
+        };
+        for path in paths {
+            if let Some(data) = snapshot(path, remaining) {
+                private.remember(claim.first, &data);
+                remaining -= data.len();
+            } else if !shared.is_empty() {
+                return Err(PairingError::Unchecked(claim.first));
+            }
+        }
+    }
+    if let Some(line) = private.shared_conflict(shared) {
+        return Err(PairingError::Shared(line));
     }
     // These duplicates were held back in full, never merely warned about.
     plan.repeated.clear();
@@ -194,13 +244,16 @@ impl Merge {
                 }
             };
             let checked = Arc::clone(&template);
+            let mut private = mapping.private_copies.clone();
             let result = blocking(move || {
-                attach(
+                let paired = attach(
                     plan,
                     files.iter().map(PickedFile::path),
                     &checked.draft.attachments,
                     mobile,
-                )
+                    &mut private,
+                );
+                (paired, private)
             })
             .await;
             self.busy.set(false);
@@ -213,10 +266,20 @@ impl Merge {
                     .set(Some(nsh_core::t!("office.review.merge_changed").into()));
                 return;
             }
+            let Ok((result, private)) = result else {
+                self.issue
+                    .set(Some(nsh_core::t!("compose.merge.individual.failed").into()));
+                return;
+            };
+            self.mapping
+                .update(|mapping| mapping.private_copies = private);
             match result {
-                Ok(Err(PairingError::Shared(line))) => self.shared_attachment_warning(line),
-                Ok(Ok(plan)) if !plan.rows.is_empty() => self.preview_plan(plan),
-                Ok(Ok(plan)) => self.issue.set(Some(
+                Err(PairingError::Shared(line)) => self.shared_attachment_warning(line),
+                Err(PairingError::Unchecked(line)) => self.issue.set(Some(
+                    nsh_core::t!("compose.merge.individual.unchecked", line = line).into(),
+                )),
+                Ok(plan) if !plan.rows.is_empty() => self.preview_plan(plan),
+                Ok(plan) => self.issue.set(Some(
                     nsh_core::t!(
                         "compose.merge.individual.none",
                         missing = plan.files.missing.len(),
@@ -225,7 +288,7 @@ impl Merge {
                     )
                     .into(),
                 )),
-                _ => self
+                Err(PairingError::Incomplete) => self
                     .issue
                     .set(Some(nsh_core::t!("compose.merge.individual.failed").into())),
             }
@@ -328,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_and_ambiguous_rows_are_not_read_or_assigned_by_position() {
+    fn paths_and_ambiguous_rows_are_never_attached_or_assigned_by_position() {
         let dir = tempfile::tempdir().unwrap();
         let pick = |name: &str| {
             let path = dir.path().join(name);
@@ -356,6 +419,7 @@ mod tests {
                 picked.iter().map(PathBuf::as_path),
                 files,
                 false,
+                &mut PrivateCopies::default(),
             )
         };
         assert_eq!(
@@ -365,6 +429,21 @@ mod tests {
         assert_eq!(
             pair(&[common("renamed.txt", "b.txt")]),
             Err(PairingError::Shared(2))
+        );
+        let mut private = PrivateCopies::default();
+        assert_eq!(
+            attach(
+                plan.clone(),
+                picked.iter().map(PathBuf::as_path),
+                &[common("renamed.txt", "shared.txt")],
+                true,
+                &mut private
+            ),
+            Err(PairingError::Shared(7))
+        );
+        assert_eq!(
+            private.shared_conflict(&[common("another.txt", "shared.txt")]),
+            Some(7)
         );
         let plan = pair(&[common("policy.txt", "public")]).unwrap();
         assert_eq!(plan.unusable, [10]);

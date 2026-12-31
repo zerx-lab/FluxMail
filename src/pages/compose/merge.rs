@@ -167,6 +167,7 @@ impl Merge {
             self.step.set(Step::Template);
             self.run.set(None);
             self.directory.reset();
+            self.mapping.set(Mapping::default());
             self.plan.set(Rc::new(Plan::default()));
             self.table.set(None);
             self.source.set(None);
@@ -357,8 +358,11 @@ impl Merge {
             return;
         }
         if let Some(line) = self.template.with_untracked(|template| {
-            plan.files
-                .shared_conflict(&template.as_ref()?.draft.attachments)
+            let shared = &template.as_ref()?.draft.attachments;
+            plan.files.shared_conflict(shared).or_else(|| {
+                self.mapping
+                    .with_untracked(|mapping| mapping.private_copies.shared_conflict(shared))
+            })
         }) {
             self.shared_attachment_warning(line);
             return;
@@ -515,7 +519,11 @@ impl Merge {
     /// checked them when they were attached or saved.
     fn check_files(self, run: Run) {
         let checked = self.stored_template();
-        if checked.is_none() || checked != self.template.get_untracked() {
+        if checked.is_none()
+            || self
+                .template
+                .with_untracked(|selected| *selected != checked)
+        {
             let message = if self.step.get_untracked() == Step::RetryPeople {
                 nsh_core::t!("contacts.team.merge_retry_template")
             } else {

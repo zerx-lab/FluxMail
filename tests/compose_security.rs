@@ -791,6 +791,57 @@ fn a_merge_never_shares_one_persons_file_after_a_bad_address_or_an_explicit_skip
 }
 
 #[test]
+fn a_merge_keeps_a_held_file_private_even_after_it_is_renamed_and_deselected() {
+    let (dir, _) = seeded();
+    add_template(
+        dir.path(),
+        vec![NewAttachment {
+            name: "public.txt".into(),
+            mime_type: "text/plain".into(),
+            content_id: None,
+            content: AttachmentContent::Bytes(Bytes(b"Joe only".to_vec())),
+        }],
+    );
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        concat!(
+            "Email,Name,Shift,Attachment filename\n",
+            "bad-address,Joe,day,joe.txt\n",
+            "grace@example.org,Grace,night,grace.txt"
+        ),
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    let choose = "role:button[Choose files and preview…]";
+    let blocked = "text:/The individual file on line 2 is also in the template/";
+    let joe = dir.path().join("joe.txt");
+    let grace = dir.path().join("grace.txt");
+    std::fs::write(&grace, "Grace only").unwrap();
+    // The original was offline when first selected. Restoring it must
+    // trigger a fresh comparison, even for the row with the bad address.
+    app.on_open_dialog(vec![joe.clone(), grace.clone()])
+        .unwrap();
+    app.press(choose).unwrap();
+    app.wait_for("text:/Couldn’t compare the file on line 2/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    std::fs::write(&joe, "Joe only").unwrap();
+    app.on_open_dialog(vec![joe, grace.clone()]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for(blocked).unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for_gone(blocked, GONE).unwrap();
+    app.press(NEXT).unwrap();
+    app.on_open_dialog(vec![grace]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for(blocked).unwrap();
+    assert!(!app.screen().matches("role:button[Send 1]").unwrap());
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
 fn a_merge_requires_consent_to_skip_a_missing_statement() {
     let (dir, _) = seeded();
     add_template(dir.path(), Vec::new());
