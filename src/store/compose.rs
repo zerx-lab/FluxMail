@@ -14,10 +14,10 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, Command, ComposeId, DiscoveredKey, Draft, DraftSource, EditableDraft, EmailAddress,
-    EncryptionRecommendation, Event, IdentityId, KeyInfo, MailboxRole, MergeRequest, MessageId,
-    OutboxId, OutboxItem, OutboxKind, OutboxState, Query, QuoteRequest, QuotedBody, Response,
-    ScheduledSend, ServerSettings, SubmissionCapabilities, Template, TemplateDraft, TemplateId,
-    TemplateRequest,
+    EncryptionRecommendation, Event, IdentityId, KeyInfo, Mailbox, MailboxRole, MergeRequest,
+    MessageId, OutboxId, OutboxItem, OutboxKind, OutboxState, Query, QuoteRequest, QuotedBody,
+    Response, ScheduledSend, ServerSettings, SubmissionCapabilities, Template, TemplateDraft,
+    TemplateId, TemplateRequest,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use nsh_core::prelude::{SharedString, timer};
@@ -314,6 +314,37 @@ impl Store {
             && self
                 .account_sync(activity.account)
                 .is_some_and(|sync| sync.state == fluxmail_proto::SyncState::Idle)
+    }
+
+    /// Event subscribers run before the store replaces its folder list. Only
+    /// compare Sent coverage on the original's account, not the sender chosen
+    /// for this reply. A first sync can finish without changing any counts.
+    pub(crate) fn reply_history_changed(self, event: &Event, owner: Option<AccountId>) -> bool {
+        let watches = |id| owner.is_none_or(|account| account == id);
+        match event {
+            Event::SyncStateChanged(sync) => {
+                watches(sync.account) && sync.state == fluxmail_proto::SyncState::Idle
+            }
+            Event::AccountRemoved { id } => watches(*id),
+            Event::MailboxesChanged { account, mailboxes } if watches(*account) => {
+                let coverage = |folders: &[Mailbox]| {
+                    let mut sent = folders
+                        .iter()
+                        .filter(|m| m.account == *account && m.role == MailboxRole::Sent)
+                        .map(|m| {
+                            let readable =
+                                m.selectable && m.rights.is_none_or(|rights| rights.read);
+                            (m.id, readable, m.has_older, m.total)
+                        })
+                        .collect::<Vec<_>>();
+                    sent.sort_unstable();
+                    sent
+                };
+                self.mailboxes
+                    .with_untracked(|known| coverage(known) != coverage(mailboxes))
+            }
+            _ => false,
+        }
     }
 
     /// Queues a composition in place of the draft its session saved before.

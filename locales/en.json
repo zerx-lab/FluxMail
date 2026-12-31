@@ -1608,6 +1608,7 @@
   "compose.replies.not_synced": "Other replies are unknown. A Sent folder hasn’t finished its first sync.",
   "compose.replies.older": "Other replies are unknown. Older messages in Sent haven’t been downloaded.",
   "compose.replies.unknown": "Other replies are unknown until the original and Sent folder are synced.",
+  "compose.replies.history_changed": "The available reply history changed",
   "compose.replies.found": "Direct replies on this device · Sent %{sent} · Outbox %{queued}",
   "compose.replies.title": "This message already has a reply",
   "compose.replies.new": "Another reply appeared while you were writing",
