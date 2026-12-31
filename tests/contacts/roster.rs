@@ -27,6 +27,32 @@ fn original(dir: &Path) {
 }
 
 #[test]
+fn contact_shortcuts_leave_the_list_alone_under_the_roster_dialog() {
+    let dir = tempdir().unwrap();
+    original(dir.path());
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note").unwrap();
+    roster(&mut app);
+    app.press_key("Meta+a").unwrap();
+    assert!(!app.screen().matches("1 selected").unwrap());
+    // Nor does the search behind the dialog take the focus: what is typed
+    // once it is gone does not land there.
+    app.press_key("Meta+f").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(PASTE, GONE).unwrap();
+    app.press_char("z").unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("label:Search contacts or recipients")
+            .unwrap(),
+        Some("")
+    );
+    // The keys are the list's again.
+    app.press_key("Meta+a").unwrap();
+    app.wait_for("1 selected").unwrap();
+}
+
+#[test]
 fn roster_file_reviews_the_frozen_utf16_table_and_only_fills_local_gaps_by_choice() {
     let dir = tempdir().unwrap();
     original(dir.path());

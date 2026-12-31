@@ -756,6 +756,7 @@ pub(super) fn controls(
     let shown = computed(move || !is_desktop() || nav.active() == Tab::Contacts);
     let can_act = move || {
         !nav.modal_owns_keyboard()
+            && store.notifications().open_dialogs() == 0
             && !book.team_open.get_untracked()
             && creating.with_untracked(Option::is_none)
             && !book.editing()

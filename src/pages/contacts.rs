@@ -751,7 +751,11 @@ fn directory(
         // A tab in the back keeps living: the key is the shown one's.
         let nav = ensure_nav();
         effect(move || {
-            if nav.active() == Tab::Contacts && !book.team_open.get() {
+            // Focusing the search takes the keyboard from a dialog over it.
+            if nav.active() == Tab::Contacts
+                && !book.team_open.get()
+                && store.notifications().open_dialogs() == 0
+            {
                 on_key("mod+f", move |_| search_handle.focus());
             }
         });
