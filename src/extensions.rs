@@ -703,7 +703,10 @@ const TRANSLATION_PATIENCE: Duration = Duration::from_secs(120);
 const INSPECTION_PATIENCE: Duration = Duration::from_secs(30);
 
 /// What `answer` gives, or none once `patience` has passed.
-async fn answer_within<T>(answer: impl Future<Output = T>, patience: Duration) -> Option<T> {
+pub(crate) async fn answer_within<T>(
+    answer: impl Future<Output = T>,
+    patience: Duration,
+) -> Option<T> {
     let mut answer = pin!(answer);
     let mut deadline = pin!(timer(patience));
     std::future::poll_fn(|cx| match answer.as_mut().poll(cx) {

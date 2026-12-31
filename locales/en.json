@@ -5236,6 +5236,7 @@
   "compose.security.send_plain": "Send without encryption",
   "compose.security.save_plain": "Save without encryption",
   "compose.waiting.files": "Checking attachments…",
+  "compose.waiting.replies": "Checking for replies…",
   "compose.waiting.draft": "Waiting for the draft to be saved…",
   "compose.waiting.stop": "Stop sending",
   "compose.waiting.stop_saving": "Stop saving",

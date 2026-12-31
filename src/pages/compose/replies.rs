@@ -5,9 +5,11 @@ use crate::{
     store::{Message, Store},
     ui,
 };
-use fluxmail_proto::{ComposeId, Draft, OutboxState, ReplyActivity, ReplyHistoryGap, ReplySource};
+use fluxmail_proto::{
+    AccountId, ComposeId, Draft, OutboxState, ReplyActivity, ReplyHistoryGap, ReplySource,
+};
 use nsh_core::prelude::*;
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 #[derive(Clone, Copy)]
 pub(super) struct Replies {
@@ -24,6 +26,7 @@ pub(super) struct History {
     first: Option<Rc<ReplyActivity>>,
     was_complete: bool,
     request: u64,
+    opening: Option<async_channel::Sender<()>>,
 }
 
 pub(super) enum Review {
@@ -92,6 +95,7 @@ impl Replies {
             let original = source.get();
             replies.history.with(|history| {
                 history.request = history.request.wrapping_add(1);
+                history.opening = None;
                 if history.first.as_ref().map(|first| first.source) != original {
                     history.first = None;
                     history.was_complete = false;
@@ -117,9 +121,16 @@ impl Replies {
             // Keep that baseline and coalesce those changes into one refresh.
             let opened = signal(false);
             let opening = replies.read(store, id);
+            // An immediate Send must not overtake the original snapshot.
+            // Dropping the receiver releases it even on editor teardown.
+            let (waiting, done) = async_channel::bounded(1);
+            replies.history.with(|history| {
+                history.opening = history.first.is_none().then_some(waiting);
+            });
             spawn(async move {
-                drop(opening.await);
+                drop(crate::extensions::answer_within(opening, Duration::from_secs(3)).await);
                 opened.try_set(true);
+                drop(done);
             });
             effect(move || {
                 if opened.get() && revision.get() != 0 {
@@ -196,19 +207,39 @@ impl Replies {
         })
     }
 
-    pub(super) async fn review(self, store: Store, draft: &Draft) -> Result<Review, Message> {
-        let Some(source) = store.reply_source(self.compose, draft.reply_of) else {
-            return Ok(Review::Send(None));
-        };
+    pub(super) async fn review(
+        self,
+        store: Store,
+        source: ReplySource,
+        sender: AccountId,
+        waiting: Signal<Option<super::Waiting>>,
+        called_off: &Cell<bool>,
+    ) -> Result<Review, Message> {
+        // Stopping and immediately retrying must share the same opening
+        // check. A stopped attempt never opens a dialog or clears a new wait.
+        if let Some(opening) = self
+            .history
+            .try_with(|history| history.opening.clone())
+            .flatten()
+        {
+            opening.closed().await;
+            if called_off.get() {
+                return Ok(Review::Keep);
+            }
+        }
         let (prior, was_complete) = self
             .history
             .try_with(|history| (history.first.clone(), history.was_complete))
             .unwrap_or_default();
         let current = self.read(store, source).await?;
+        if called_off.get() {
+            return Ok(Review::Keep);
+        }
+        waiting.try_set(None);
         // The engine only carries over In-Reply-To for a replaced draft
         // in the same account. Plain messages need no reply review.
         if !current.is_reply()
-            || (matches!(source, ReplySource::SavedDraft(_)) && current.account != draft.account)
+            || (matches!(source, ReplySource::SavedDraft(_)) && current.account != sender)
         {
             return Ok(Review::Send(None));
         }
