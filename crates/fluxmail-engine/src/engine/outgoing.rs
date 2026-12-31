@@ -560,9 +560,14 @@ impl Engine {
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
     ) -> Result<(), Error> {
-        let account = draft.account;
-        self.store_draft(draft, replaces, kind, hold, engine_header, None)?;
-        announce_queued(&self.shared, account)
+        let (item, storage) = self.store_draft(draft, replaces, kind, hold, engine_header, None)?;
+        // A failed read after this commit would invite a second submission.
+        // Publish the write itself before an active worker can claim it.
+        let account = item.account;
+        storage.publish(Event::OutboxUpserted(Box::new(item)));
+        drop(storage);
+        self.shared.wake_outbox(account);
+        Ok(())
     }
 
     /// Returns the committed item and its lock so the caller can announce it

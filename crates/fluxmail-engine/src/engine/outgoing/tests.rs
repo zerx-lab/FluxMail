@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod burl;
+mod enqueue;
 mod staged;
 
 #[derive(Clone, Default)]
