@@ -257,16 +257,30 @@ pub(crate) fn record_dialog() -> impl IntoElement {
     })
 }
 
-/// Rows finished or removed under the person can leave a later page with
-/// nothing on it. Goes back one page, which then loads, and says so.
-pub(super) fn step_back(cursors: Signal<Vec<OrganizerCursor>>, page: &OrganizerPage) -> bool {
-    let emptied = page.items.is_empty() && !cursors.with_untracked(Vec::is_empty);
-    if emptied {
-        cursors.update(|stack| {
-            stack.pop();
-        });
+/// Rows finished or removed under the person can leave them on a later page
+/// with nothing on it, or numbered past what the count fills. An empty page
+/// goes back one. Past the count, rows have gone from the earlier pages, so
+/// the cursors no longer say where those start: it goes to the first. Says
+/// whether that other page now loads.
+pub(super) fn step_back(
+    cursors: Signal<Vec<OrganizerCursor>>,
+    page: &OrganizerPage,
+    limit: u32,
+) -> bool {
+    let earlier = cursors.with_untracked(Vec::len);
+    let empty = page.items.is_empty();
+    let filled = u32::try_from(earlier).map_or(u32::MAX, |pages| pages.saturating_mul(limit));
+    if earlier == 0 || !empty && filled < page.rows {
+        return false;
     }
-    emptied
+    cursors.update(|stack| {
+        if empty {
+            stack.pop();
+        } else {
+            stack.clear();
+        }
+    });
+    true
 }
 
 pub(super) fn task_label(status: TaskStatus) -> &'static str {

@@ -137,11 +137,57 @@ fn related_follow_ups_keep_their_page_and_notes_until_the_page_empties() {
             .unwrap()
     );
 
+    // The second page still has its row, but one page now holds them all.
+    db.set_message_record(MessageId::new(26), &MessageRecord::default())
+        .unwrap();
+    mail_changes(&mut app);
+    app.wait_for("text:Matches · 25 · Page 1").unwrap();
+
     // The only row of the second page is the last in line.
+    db.set_message_record(
+        MessageId::new(26),
+        &db.message_record(MESSAGE).unwrap().unwrap(),
+    )
+    .unwrap();
+    mail_changes(&mut app);
+    press(&mut app, "role:button[Next page of related follow-ups]");
+    app.wait_for(SECOND).unwrap();
     db.set_message_record(MessageId::new(2), &MessageRecord::default())
         .unwrap();
     mail_changes(&mut app);
     app.wait_for("text:Matches · 25 · Page 1").unwrap();
+}
+
+#[test]
+fn a_compared_receipt_is_renumbered_when_an_earlier_match_goes() {
+    let dir = tempdir().unwrap();
+    let mut app = several(dir.path(), 3);
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let record = MessageRecord {
+        expense: Some(Expense {
+            status: ExpenseStatus::Submitted,
+            hundredths: None,
+            currency: String::new(),
+            number: "TX-1".into(),
+            note: String::new(),
+        }),
+        ..Default::default()
+    };
+    for id in 1..=3 {
+        db.set_message_record(MessageId::new(id), &record).unwrap();
+    }
+    press(&mut app, "role:button[Mail organizer]");
+    press(&mut app, "role:button[Receipts]");
+    press(&mut app, "id:organizer-rows >> text:Dome schedule");
+    press(&mut app, "role:button[Review matching receipts (2)]");
+    press(&mut app, "role:button[Next matching receipt]");
+    app.wait_for("text:Same account · 2 of 2").unwrap();
+
+    // The newest is compared first.
+    db.set_message_record(MessageId::new(3), &MessageRecord::default())
+        .unwrap();
+    mail_changes(&mut app);
+    app.wait_for("text:Same account · 1 of 1").unwrap();
 }
 
 #[test]

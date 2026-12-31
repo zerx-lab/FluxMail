@@ -72,7 +72,7 @@ fn lookup(
                     timer(ui::TYPING_PAUSE).await;
                 }
                 let page = store.organizer_page(request).await?;
-                step_back(cursors, &page);
+                step_back(cursors, &page, 1);
                 Ok::<_, Message>(page)
             }
         },

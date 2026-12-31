@@ -442,7 +442,7 @@ fn panel(state: Center) -> impl IntoElement {
             let grouped = query.view.groups_subscriptions();
             let account = query.account;
             let page = store.organizer_page(query).await?;
-            if step_back(state.cursors, &page) {
+            if step_back(state.cursors, &page, PAGE) {
                 return Ok(());
             }
             let cache = if storage {

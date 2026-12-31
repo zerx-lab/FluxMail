@@ -206,7 +206,7 @@ fn dialog(
         },
         move |(query, _), _| async move {
             let page = store.organizer_page(query).await?;
-            step_back(cursors, &page);
+            step_back(cursors, &page, PAGE);
             Ok::<_, Message>(Rc::new(page))
         },
     );
