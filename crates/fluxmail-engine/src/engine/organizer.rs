@@ -21,12 +21,48 @@ fn same_task_source(current: &OrganizerItem, shown: &OrganizerItem) -> bool {
     mail.account == expected.account
         && mail.mailbox == expected.mailbox
         && mail.id == expected.id
+        && mail.flags.draft == expected.flags.draft
         && mail.from == expected.from
         && mail.subject == expected.subject
         && mail.date == expected.date
         && mail.follow_up == expected.follow_up
         && current.reminder == shown.reminder
         && current.record == shown.record
+}
+
+/// Normal selections must remain visible. Only an editor opened directly
+/// on a hidden message can name its folder role. Recheck that role and
+/// the original row under the same storage lock as the first task write.
+fn task_source(
+    storage: &dyn crate::Storage,
+    shown: &OrganizerItem,
+    hidden_folder: Option<MailboxRole>,
+) -> Result<OrganizerItem, Error> {
+    let id = shown.message.id;
+    let Some(role) = hidden_folder else {
+        let query = OrganizerQuery::selected_tasks(shown.message.account, vec![id]);
+        return storage
+            .organizer(&query)?
+            .items
+            .pop()
+            .ok_or(Error::RecordChanged);
+    };
+    let message = storage
+        .summaries(&[id])?
+        .into_iter()
+        .next()
+        .ok_or(Error::RecordChanged)?;
+    if !storage.mailbox(message.mailbox)?.is_some_and(|folder| {
+        folder.mailbox.account == message.account && folder.mailbox.role == role
+    }) {
+        return Err(Error::RecordChanged);
+    }
+    let record = storage.message_record(id)?.ok_or(Error::RecordChanged)?;
+    let reminder = storage
+        .reply_reminders()?
+        .into_iter()
+        .find(|r| r.message == id);
+    OrganizerItem::hidden_task_source(message, role, record, reminder).ok_or(Error::RecordChanged)
 }
 
 /// When a follow-up becomes a local task, its previous state may come
@@ -145,14 +181,18 @@ impl Engine {
         &self,
         expected: &OrganizerItem,
         task: Option<MailTask>,
+        hidden_folder: Option<MailboxRole>,
     ) -> Result<(), Error> {
+        if hidden_folder.is_some() && task.is_none() {
+            return Err(Error::RecordChanged);
+        }
         let mut record = expected.record.clone();
         record.task = task;
         self.write_record(
             expected.message.id,
             &expected.record,
             &record,
-            Some(expected),
+            Some((expected, hidden_folder)),
             None,
         )
     }
@@ -214,22 +254,16 @@ impl Engine {
         id: MessageId,
         expected: &MessageRecord,
         record: &MessageRecord,
-        selection: Option<&OrganizerItem>,
+        selection: Option<(&OrganizerItem, Option<MailboxRole>)>,
         origins: Option<&[u32]>,
     ) -> Result<(), Error> {
         validate(record)?;
         let mut storage = self.shared.lock()?;
-        let current = if let Some(shown) = selection {
+        let current = if let Some((shown, hidden_folder)) = selection {
             // The last row in a long operation may have moved or gained
             // a reminder after the initial review. Re-read the indexed ID
             // under the write lock. A read flag alone can change harmlessly.
-            let message = &shown.message;
-            let query = OrganizerQuery::selected_tasks(message.account, vec![id]);
-            let row = storage
-                .organizer(&query)?
-                .items
-                .pop()
-                .ok_or(Error::RecordChanged)?;
+            let row = task_source(&*storage, shown, hidden_folder)?;
             if !same_task_source(&row, shown) {
                 return Err(Error::RecordChanged);
             }
@@ -272,7 +306,7 @@ impl Engine {
             // original positions, never infer a completion from a promotion.
             if !changed_versions || current.other_tasks.is_empty() {
                 let inherited = (current.task.is_none()
-                    && inherited_completion(&*storage, id, selection)?)
+                    && inherited_completion(&*storage, id, selection.map(|(row, _)| row))?)
                 .then(|| MailTask {
                     status: TaskStatus::Done,
                     ..MailTask::default()
@@ -593,7 +627,7 @@ mod tests {
             project: "Procurement".into(),
             ..Default::default()
         };
-        engine.set_selected_task(&row, Some(task)).unwrap();
+        engine.set_selected_task(&row, Some(task), None).unwrap();
         let current = engine.message_record(id).unwrap().task.unwrap();
         assert!(
             !current.active_during(3_499_999, 3_500_001),
@@ -664,7 +698,7 @@ mod tests {
                 .unwrap();
             // The original selection predates this reminder.
             assert!(matches!(
-                engine.set_selected_task(&row, assigned.task.clone()),
+                engine.set_selected_task(&row, assigned.task.clone(), None),
                 Err(Error::RecordChanged)
             ));
             engine
@@ -1075,6 +1109,81 @@ mod tests {
     }
 
     #[test]
+    fn only_a_single_first_task_can_use_its_reviewed_hidden_folder() {
+        use crate::Storage;
+        use fluxmail_proto::FollowUp;
+
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "Inbox", MailboxRole::Inbox, 1);
+        let mut db = fx.storage.clone();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        for (uid, name, role) in [
+            (1, "Trash", MailboxRole::Trash),
+            (2, "Drafts", MailboxRole::Drafts),
+            (3, "Spam", MailboxRole::Junk),
+        ] {
+            let hidden = db.seed_mailbox(account, name, role, 1);
+            let id = db.seed_message(inbox, uid, name, 1).id;
+            let read = || OrganizerQuery::selected_tasks(account, vec![id]);
+            let shown = db.organizer(&read()).unwrap().items.remove(0);
+            let write = |source: &OrganizerItem, hidden_folder| Command::SetSelectedTask {
+                expected: Box::new(source.clone()),
+                task: Some(MailTask::default()),
+                hidden_folder,
+            };
+            let command = write(&shown, None);
+            let legacy = serde_json::to_string(&command).unwrap();
+            assert!(!legacy.contains("hidden_folder"));
+            assert_eq!(serde_json::from_str::<Command>(&legacy).unwrap(), command);
+            db.move_messages(&[id], hidden, false).unwrap();
+            assert!(db.organizer(&read()).unwrap().items.is_empty());
+            assert!(matches!(engine.execute(command), Err(Error::RecordChanged)));
+            let source = || {
+                OrganizerItem::hidden_task_source(
+                    fx.storage.summaries(&[id]).unwrap().remove(0),
+                    role,
+                    MessageRecord::default(),
+                    None,
+                )
+                .unwrap()
+            };
+            let opened = source();
+            for invalid in [None, Some(MailboxRole::Inbox)] {
+                assert!(matches!(
+                    engine.execute(write(&opened, invalid)),
+                    Err(Error::RecordChanged)
+                ));
+            }
+            db.set_follow_ups(&[(
+                id,
+                Some(FollowUp {
+                    due: Some(20),
+                    completed: None,
+                }),
+            )])
+            .unwrap();
+            assert!(matches!(
+                engine.execute(write(&opened, Some(role))),
+                Err(Error::RecordChanged)
+            ));
+            assert_eq!(
+                db.message_record(id).unwrap(),
+                Some(MessageRecord::default())
+            );
+            let fresh = write(&source(), Some(role));
+            let wire = serde_json::to_string(&fresh).unwrap();
+            engine
+                .execute(serde_json::from_str(&wire).unwrap())
+                .unwrap();
+            assert!(db.message_record(id).unwrap().unwrap().task.is_some());
+            assert!(matches!(engine.execute(fresh), Err(Error::RecordChanged)));
+        }
+    }
+
+    #[test]
     fn selected_tasks_check_scope_location_and_reminders_through_apply_and_undo() {
         use crate::Storage;
         use fluxmail_proto::{Query, ReplyReminder};
@@ -1124,6 +1233,7 @@ mod tests {
             engine.execute(Command::SetSelectedTask {
                 expected: Box::new(row.clone()),
                 task,
+                hidden_folder: None,
             })
         };
         let fresh = read();

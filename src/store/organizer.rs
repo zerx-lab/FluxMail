@@ -139,9 +139,19 @@ impl Store {
         expected: OrganizerItem,
         task: Option<MailTask>,
     ) -> Result<(), Message> {
+        self.set_task_source(expected, task, None).await
+    }
+
+    pub(crate) async fn set_task_source(
+        self,
+        expected: OrganizerItem,
+        task: Option<MailTask>,
+        hidden_folder: Option<fluxmail_proto::MailboxRole>,
+    ) -> Result<(), Message> {
         self.send(Command::SetSelectedTask {
             expected: Box::new(expected),
             task,
+            hidden_folder,
         })
         .await
     }

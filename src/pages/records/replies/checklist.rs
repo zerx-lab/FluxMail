@@ -217,6 +217,7 @@ impl Picker {
             }
             panel.state.show(Editor::Single(Request {
                 message: sent.id,
+                mailbox: sent.mailbox,
                 account: sent.account,
                 subject: sent.subject.clone(),
                 kind: Kind::Task,

@@ -1391,6 +1391,10 @@ pub enum Command {
     SetSelectedTask {
         expected: Box<crate::OrganizerItem>,
         task: Option<crate::MailTask>,
+        /// Only for a first follow-up opened directly on a draft, spam
+        /// or trash message. A normal selection never has this exception.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hidden_folder: Option<crate::MailboxRole>,
     },
     /// Update only the reviewed open actions in a single account. Reject
     /// the entire selection if any of the source records changed.

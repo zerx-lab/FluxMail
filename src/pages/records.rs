@@ -14,8 +14,9 @@ mod templates;
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary,
-    OrganizerCursor, OrganizerPage, TaskLabelField, TaskStatus, TaskStep,
+    AccountId, Expense, ExpenseStatus, MailTask, MailboxId, MailboxRole, MessageId, MessageRecord,
+    MessageSummary, OrganizerCursor, OrganizerItem, OrganizerPage, OrganizerQuery, TaskLabelField,
+    TaskStatus, TaskStep,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -53,6 +54,7 @@ impl Kind {
 #[derive(Clone, PartialEq)]
 struct Request {
     message: MessageId,
+    mailbox: MailboxId,
     account: AccountId,
     subject: String,
     kind: Kind,
@@ -134,6 +136,7 @@ impl Records {
     pub(super) fn open(self, kind: Kind, message: &MessageSummary) {
         self.show(Editor::Single(Request {
             message: message.id,
+            mailbox: message.mailbox,
             account: message.account,
             subject: message.subject.clone(),
             kind,
@@ -190,6 +193,68 @@ pub(super) fn actions(targets: Targets) -> impl IntoElement {
     })
 }
 
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    record: MessageRecord,
+    inherited: Option<Rc<InitialTask>>,
+}
+
+#[derive(PartialEq)]
+struct InitialTask {
+    row: OrganizerItem,
+    hidden_folder: Option<MailboxRole>,
+}
+
+/// A single-message editor may come from the reader, an attachment, a
+/// meeting, the organizer or a replies checklist. Keep the private record
+/// as read, and separately freeze any inherited task shown in the form.
+async fn snapshot(
+    store: Store,
+    kind: Kind,
+    account: AccountId,
+    mailbox: MailboxId,
+    id: MessageId,
+) -> Result<Snapshot, Message> {
+    let record = store.message_record(id).await?;
+    if kind != Kind::Task || record.task.is_some() {
+        return Ok(Snapshot {
+            record,
+            inherited: None,
+        });
+    }
+    let query = OrganizerQuery::selected_tasks(account, vec![id]);
+    let mut page = store.organizer_page(query).await?;
+    let (row, hidden_folder) = if let Some(row) = page.items.pop() {
+        (row, None)
+    } else {
+        // The organizer deliberately omits drafts, spam and trash. An
+        // explicitly opened message there still supports private notes.
+        let message = store.message_summary(id).await?;
+        let role = store
+            .managed_folder(mailbox)
+            .filter(|folder| folder.account == account)
+            .ok_or(Message::Conflict)?
+            .role;
+        let reminder = store.reply_audience(id).await?.reminder;
+        let row = OrganizerItem::hidden_task_source(message, role, record.clone(), reminder)
+            .ok_or(Message::Conflict)?;
+        (row, Some(role))
+    };
+    if row.message.id != id
+        || row.message.account != account
+        || row.message.mailbox != mailbox
+        || row.record != record
+        || !page.items.is_empty()
+        || page.next.is_some()
+    {
+        return Err(Message::Conflict);
+    }
+    Ok(Snapshot {
+        record,
+        inherited: Some(Rc::new(InitialTask { row, hidden_folder })),
+    })
+}
+
 pub(crate) fn record_dialog() -> impl IntoElement {
     let store = use_store();
     let state = Records::ensure();
@@ -207,13 +272,14 @@ pub(crate) fn record_dialog() -> impl IntoElement {
                 Editor::Single(request) => request,
             };
             let id = request.message;
+            let (kind, account, mailbox) = (request.kind, request.account, request.mailbox);
             let loaded = signal(None);
             // Retry goes away with the error it sits under, so the load
             // cannot belong to it.
             let reload = move || {
                 loaded.set(None);
                 store.run_operation(async move {
-                    loaded.try_set(Some(store.message_record(id).await));
+                    loaded.try_set(Some(snapshot(store, kind, account, mailbox, id).await));
                 });
             };
             reload();
@@ -229,9 +295,9 @@ pub(crate) fn record_dialog() -> impl IntoElement {
             let shows_form = move || {
                 busy.get()
                     || loaded.with(|loaded| {
-                        matches!(loaded, Some(Ok(record)) if !checklist
+                        matches!(loaded, Some(Ok(snapshot)) if !checklist
                             .as_ref()
-                            .is_some_and(|checklist| checklist.before != *record))
+                            .is_some_and(|checklist| checklist.before != snapshot.record))
                     })
             };
             let content = view()
@@ -253,18 +319,18 @@ pub(crate) fn record_dialog() -> impl IntoElement {
                                 ui::button(Variant::Outline, tr("common.retry")).on_press(reload),
                             )
                             .into_element(),
-                        Some(Ok(record))
+                        Some(Ok(snapshot))
                             if request
                                 .checklist
                                 .as_ref()
-                                .is_some_and(|checklist| checklist.before != record) =>
+                                .is_some_and(|checklist| checklist.before != snapshot.record) =>
                         {
                             ui::dialog_body()
                                 .child(ui::inline_error(tr("organizer.conflict")))
                                 .into_element()
                         }
-                        Some(Ok(record)) => untracked(|| {
-                            form(state, request.clone(), record, busy, close).into_element()
+                        Some(Ok(snapshot)) => untracked(|| {
+                            form(state, request.clone(), snapshot, busy, close).into_element()
                         }),
                     })
                 }));
@@ -575,13 +641,14 @@ impl Fields {
 fn form(
     state: Records,
     request: Request,
-    record: MessageRecord,
+    snapshot: Snapshot,
     busy: Signal<bool>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let store = state.store;
     let kind = request.kind;
     let id = request.message;
+    let Snapshot { record, inherited } = snapshot;
     let old = match kind {
         Kind::Task => record.task.is_some(),
         Kind::Expense => record.expense.is_some(),
@@ -589,7 +656,18 @@ fn form(
     let subject = request.subject;
     let source = request.source.clone();
     let applied = signal(false);
-    let fields = Fields::new(kind, &record);
+    // Seed only the editable copy. Its due date is the original instant,
+    // so editing a label does not round a server deadline to end of day.
+    let mut initial = record.clone();
+    if let Some(source) = &inherited {
+        let (status, due) = team::effective(&source.row);
+        initial.task = Some(MailTask {
+            status,
+            due,
+            ..MailTask::default()
+        });
+    }
+    let fields = Fields::new(kind, &initial);
     let checklist = request.checklist;
     let from_replies = checklist.is_some();
     if let Some(review) = &checklist {
@@ -600,7 +678,7 @@ fn form(
     let others = copies::count(kind, &record);
     // Keep the original CAS snapshot separate from edits, including any
     // alternatives the user has removed or promoted in this dialog.
-    let draft = signal(record.clone());
+    let draft = signal(initial);
     let multiple = kind == Kind::Expense
         && record
             .expense
@@ -619,6 +697,7 @@ fn form(
             return;
         }
         let before = record.clone();
+        let inherited = inherited.clone();
         let source = source.clone();
         let checklist = checklist.clone();
         let updated = match fields.record(draft.get_untracked(), kind, remove) {
@@ -691,7 +770,11 @@ fn form(
                     return;
                 }
             }
-            let result = if kind == Kind::Task && !remove && others > 0 {
+            let result = if let Some(source) = inherited {
+                store
+                    .set_task_source(source.row.clone(), updated.task, source.hidden_folder)
+                    .await
+            } else if kind == Kind::Task && !remove && others > 0 {
                 store
                     .save_task_versions(id, before, updated, fields.origins.get_untracked())
                     .await
