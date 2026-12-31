@@ -1158,6 +1158,16 @@ pub(super) struct Editing {
     scope: Signal<Scope>,
 }
 
+impl Editing {
+    pub(super) fn single(occurrence: &CalendarOccurrence) -> Self {
+        Self {
+            id: occurrence.event,
+            instance: occurrence.instance,
+            scope: signal(Scope::Occurrence),
+        }
+    }
+}
+
 fn blocks(planner: Planner, own: Option<Editing>, event: &CalendarOccurrence) -> bool {
     let same = own.is_some_and(|own| {
         event.event == own.id

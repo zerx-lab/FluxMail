@@ -60,7 +60,11 @@ impl Planner {
                 self.reminder.set(None);
             }
             if self.meeting_mail.with_untracked(|open| {
-                matches!(open, Some(team::Request::Meeting { event, .. }) if removed.contains(&event.calendar))
+                matches!(
+                    open,
+                    Some(team::Request::Meeting { event, .. } | team::Request::Revision { event, .. })
+                        if removed.contains(&event.calendar)
+                )
             }) {
                 self.meeting_mail.set(None);
             }

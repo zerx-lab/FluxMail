@@ -5607,6 +5607,10 @@ mod meeting_submission {
     }
 
     pub(super) fn check_in_meeting(dir: &Path) -> CalendarEvent {
+        sent_meeting(dir, false)
+    }
+
+    pub(super) fn sent_meeting(dir: &Path, keep_route: bool) -> CalendarEvent {
         let mut db = database(dir);
         let (account, _) = db
             .insert_account_with_identity(&NewAccount {
@@ -5749,16 +5753,19 @@ mod meeting_submission {
         }
         assert!(db.put_invitation(&record).unwrap());
         assert!(db.update_calendar_event(&event).unwrap());
-        // The subsequent headless composer has no configured credentials.
-        db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
-            .unwrap();
+        // The headless client has no credentials. Older check-in tests
+        // deliberately reopen with another route. Formal updates must not.
+        if !keep_route {
+            db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+                .unwrap();
+        }
         event
     }
 }
 
 use meeting_submission::check_in_meeting;
 
-fn open_meeting_mail(app: &mut Headless) {
+fn open_meeting_card(app: &mut Headless) {
     app.wait_for("role:tab[Calendar]").unwrap();
     // A desktop with an open draft also has a Calendar workspace tab.
     let rail = "role:tablist[Places] >> role:tab[Calendar]";
@@ -5772,7 +5779,172 @@ fn open_meeting_mail(app: &mut Headless) {
     app.wait_for(meeting).unwrap();
     app.press(meeting).unwrap();
     app.wait_for("role:button[Email participants]").unwrap();
+}
+
+fn open_meeting_mail(app: &mut Headless) {
+    open_meeting_card(app);
     app.press("role:button[Email participants]").unwrap();
+}
+
+const MANAGE_MEETING: &str = "role:button[Update or cancel meeting]";
+const CHANGE_MEETING: &str = "role:button[Review update]";
+const CANCEL_MEETING: &str = "role:button[Cancel meeting…]";
+
+fn open_organizer(app: &mut Headless) {
+    open_meeting_card(app);
+    press_option(app, MANAGE_MEETING);
+    app.wait_for(CHANGE_MEETING).unwrap();
+    app.wait_for("Organizer · support@example.org · ada@example.org")
+        .unwrap();
+}
+
+fn check_queued_revision(
+    dir: &Path,
+    original: &CalendarEvent,
+    method: fluxmail_proto::InvitationMethod,
+) -> fluxmail_proto::Invitation {
+    let db = database(dir);
+    let outbox = db.outbox(None).unwrap();
+    let [mail] = outbox.as_slice() else {
+        panic!("expected only the reviewed change: {outbox:?}")
+    };
+    assert!(!mail.item.accepted);
+    assert_eq!(mail.item.compose, fluxmail_proto::ComposeId(0));
+    assert_eq!(mail.envelope.from, "support@example.org");
+    assert_eq!(mail.envelope.recipients.len(), original.attendees.len());
+    for guest in &original.attendees {
+        assert!(mail.envelope.recipients.contains(&guest.address));
+    }
+    let raw = db.outbox_raw(mail.item.id).unwrap().unwrap();
+    let parsed = fluxmail_engine::parse::invitation(&raw).unwrap();
+    let body = fluxmail_engine::parse::body(fluxmail_proto::MessageId::new(0), &raw);
+    assert!(!body.text.unwrap().contains("Private appointment"));
+    assert_eq!(parsed.summary.as_deref(), Some("Launch review"));
+    assert_eq!(parsed.method, method);
+    assert_eq!(parsed.uid, original.uid);
+    assert_eq!(parsed.sequence, 1);
+    assert_eq!(parsed.description, original.description);
+    assert_eq!(
+        db.calendar_event(original.id).unwrap().as_ref(),
+        Some(original)
+    );
+    parsed
+}
+
+#[test]
+fn a_meeting_update_reviews_the_original_list_and_queues_only_the_final_choice() {
+    let dir = tempdir().unwrap();
+    let original = meeting_submission::sent_meeting(dir.path(), true);
+    let mut db = database(dir.path());
+    let local = db
+        .calendars()
+        .unwrap()
+        .into_iter()
+        .find(|calendar| calendar.kind == CalendarKind::Local)
+        .map_or_else(|| personal(&mut db), |calendar| calendar.id);
+    db.insert_calendar_event(&hour_long(local, "Private appointment", 16))
+        .unwrap();
+    drop(db);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    open_organizer(&mut app);
+    app.press(CHANGE_MEETING).unwrap();
+    app.wait_for("Change the time or location to review an update.")
+        .unwrap();
+    app.press("label:Starts").unwrap();
+    app.wait_for("label:Time").unwrap();
+    app.type_text("label:Time", "330").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Time", TIMEOUT).unwrap();
+    app.type_text("label:Location", "Studio").unwrap();
+    app.press(CHANGE_MEETING).unwrap();
+    let send = "role:button[Send update]";
+    app.wait_for(send).unwrap();
+    app.wait_for("Original guests · 5").unwrap();
+    app.wait_for("Updated location · Studio").unwrap();
+    app.wait_for("text:/Overlaps “Private appointment”/")
+        .unwrap();
+    app.wait_for("text:/^Updated · Tuesday, Jan 1, 2030, 3:30 PM/")
+        .unwrap();
+    app.wait_for("text:Confidential").unwrap();
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    app.press_key("escape").unwrap();
+    app.wait_for(CHANGE_MEETING).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Location").unwrap(),
+        Some("Studio")
+    );
+    app.press(CHANGE_MEETING).unwrap();
+    press_option(&mut app, send);
+    app.wait_for_gone(send, TIMEOUT).unwrap();
+    drop(app);
+    let update = check_queued_revision(
+        dir.path(),
+        &original,
+        fluxmail_proto::InvitationMethod::Request,
+    );
+    assert_eq!(update.start.unwrap().seconds, NEW_YEAR + 15 * HOUR + 1800);
+    assert_eq!(update.end.unwrap().seconds, NEW_YEAR + 16 * HOUR + 1800);
+    assert_eq!(update.location.as_deref(), Some("Studio"));
+    let mut again = start(dir.path(), 1200.0, 800.0);
+    open_meeting_card(&mut again);
+    again.wait_for("text:/A change is in the Outbox/").unwrap();
+    assert!(!has(&again, MANAGE_MEETING));
+}
+
+#[test]
+fn phone_cancellation_requires_confirmation_and_keeps_the_meeting_while_offline() {
+    let dir = tempdir().unwrap();
+    let original = meeting_submission::sent_meeting(dir.path(), true);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "Asia/Tokyo");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    open_organizer(&mut app);
+    app.wait_for("text:/Original · Tuesday, Jan 1, 2030, 11:00 PM/")
+        .unwrap();
+    press_option(&mut app, CANCEL_MEETING);
+    let send = "role:button[Send cancellation]";
+    app.wait_for(send).unwrap();
+    app.wait_for("Original guests · 5").unwrap();
+    press_option(&mut app, "role:button[Back]");
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    press_option(&mut app, CANCEL_MEETING);
+    app.wait_for(send).unwrap();
+    let layout = app.screen().layout(send).unwrap().unwrap();
+    assert!(layout.bounds.right() <= px(360.0) && !layout.clipped);
+    app.press(send).unwrap();
+    app.wait_for_gone(send, TIMEOUT).unwrap();
+    drop(app);
+    let cancel = check_queued_revision(
+        dir.path(),
+        &original,
+        fluxmail_proto::InvitationMethod::Cancel,
+    );
+    assert_eq!(cancel.start, Some(original.start));
+    assert_eq!(cancel.end, Some(original.end));
+}
+
+#[test]
+fn a_newer_version_while_reviewing_a_meeting_blocks_its_cancellation() {
+    let dir = tempdir().unwrap();
+    let original = meeting_submission::sent_meeting(dir.path(), true);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    open_organizer(&mut app);
+    press_option(&mut app, CANCEL_MEETING);
+    let send = "role:button[Send cancellation]";
+    app.wait_for(send).unwrap();
+    let mut db = database(dir.path());
+    let account = db.accounts().unwrap().first().unwrap().id;
+    let mut changed = db.invitation(account, &original.uid, "").unwrap().unwrap();
+    changed.sequence += 1;
+    db.put_invitation(&changed).unwrap();
+    drop(db);
+    app.press(send).unwrap();
+    app.wait_for(
+        "The meeting or sending account changed. Reopen the meeting to check the latest details.",
+    )
+    .unwrap();
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
 }
 
 fn start_check_in(app: &mut Headless) {
