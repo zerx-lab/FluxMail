@@ -2287,8 +2287,15 @@ fn collect_word_text(node: roxmltree::Node<'_, '_>) -> String {
     for d in node.descendants() {
         match d.tag_name().name() {
             "t" => {
-                if let Some(s) = d.text() {
-                    out.push_str(s);
+                // Element::text only reads the first child. XML comments
+                // can split a single Word run, including amounts and bidi
+                // controls. Read every text fragment, never comment text.
+                for part in d
+                    .children()
+                    .filter(|n| n.is_text())
+                    .filter_map(|n| n.text())
+                {
+                    out.push_str(part);
                 }
             }
             "tab" => out.push('\t'),
@@ -4016,6 +4023,27 @@ mod tests {
         assert_eq!(read(&text, b.as_bytes()), blocked);
         assert_eq!(read(&doc, &word(b)), blocked);
         assert_eq!(read(&doc, &word("Pay USD &#x202E;123&#x202C;.00")), blocked);
+        let split = word("Pay USD <!--x-->123.00");
+        let changed = word("Pay USD <!--x-->&#x202E;123&#x202C;.00");
+        assert_eq!(
+            (read(&doc, &split), read(&doc, &changed)),
+            (Ok(vec![a.to_owned()]), blocked.clone())
+        );
+        let cdata = word("<!--x-->Pay USD 1<!--comment-->2<![CDATA[3.]]>00");
+        assert_eq!(read(&doc, &cdata).unwrap(), [a]);
+        assert_eq!(
+            parse_docx_markdown(&cdata, &labels("en")).unwrap().trim(),
+            a
+        );
+        assert_eq!(
+            read(
+                &doc,
+                &word("Pay USD <!--x--><![CDATA[\u{202E}123\u{202C}]]>.00")
+            ),
+            blocked
+        );
+        let long = word(&format!("1<!--x-->{}", "2".repeat(MAX_DOC_TEXT_BYTES)));
+        assert_eq!(read(&doc, &long), Err("attachments.versions.large"));
         let utf16: Vec<_> = std::iter::once(0xfeff)
             .chain(b.encode_utf16())
             .flat_map(u16::to_le_bytes)
