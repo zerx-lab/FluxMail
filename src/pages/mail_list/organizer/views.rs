@@ -7,6 +7,7 @@ use nsh_core::prelude::*;
 use super::{Center, Filter, Section, team};
 use crate::{
     i18n::tr,
+    mail_security::review_text,
     store::task_views::{CHANGED, Filters, INVALID_SEARCH, MailboxKey, Period, Preset},
     ui::{self, ButtonSize, Icon, Variant},
 };
@@ -58,15 +59,15 @@ fn capture(state: Center) -> Option<Filters> {
 fn describe(filters: &Filters) -> String {
     let mut parts = vec![nsh_core::t!(filter(filters.period).label())];
     let labels = team::Values {
-        project: filters.project.clone(),
-        person: filters.person.clone(),
-        owner: filters.owner.clone(),
+        project: filters.project.as_deref().map(review_text),
+        person: filters.person.as_deref().map(review_text),
+        owner: filters.owner.as_deref().map(review_text),
     };
     parts.extend(labels.summary());
     if !filters.text.is_empty() {
         parts.push(nsh_core::t!(
             "organizer.team.views_search",
-            text = &filters.text
+            text = review_text(&filters.text)
         ));
     }
     parts.join(" · ")
@@ -188,7 +189,10 @@ impl Editor {
             let agreed = match (&prior, &next) {
                 (Some(old), Some(new)) if saving && old.filters != new.filters => {
                     ui::confirm_text(
-                        nsh_core::t!("organizer.team.views_replace_title", name = &old.name),
+                        nsh_core::t!(
+                            "organizer.team.views_replace_title",
+                            name = review_text(&old.name)
+                        ),
                         nsh_core::t!(
                             "organizer.team.views_replace_detail",
                             old = describe(&old.filters),
@@ -200,7 +204,10 @@ impl Editor {
                 }
                 (Some(old), None) => {
                     ui::confirm_destructive(
-                        nsh_core::t!("organizer.team.views_delete_title", name = &old.name),
+                        nsh_core::t!(
+                            "organizer.team.views_delete_title",
+                            name = review_text(&old.name)
+                        ),
                         "organizer.team.views_delete_detail",
                         "organizer.team.views_delete",
                     )
@@ -248,8 +255,9 @@ impl Editor {
             move || presets.with(Vec::len),
             move |at| {
                 let row = computed(move || presets.with(|items| items.get(at.index()).cloned()));
-                let name =
-                    move || row.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default());
+                let name = move || {
+                    row.with(|p| p.as_ref().map(|p| review_text(&p.name)).unwrap_or_default())
+                };
                 let disabled = move || self.busy.get() || row.with(Option::is_none);
                 view()
                     .style_when(|| !ui::is_compact(), |s| s.min_h(px(ROW_HEIGHT)))

@@ -1026,7 +1026,7 @@
   "organizer.team.views_delete": "删除视图",
   "organizer.team.views_changed": "账户或常用视图已变化，请重新打开常用待办视图。",
   "organizer.team.views_invalid": "视图名称请使用单行文字，最多 120 个字符。",
-  "organizer.team.views_invalid_search": "请使用不含空字符、最多 512 个字符的搜索词，重新搜索并保存视图。"
+  "organizer.team.views_invalid_search": "请使用不含空字符、最多 512 个字符的搜索词，重新搜索并保存视图。",
   "organizer.team.views_failed": "未能在此设备上保存视图，请重试。",
   "organizer.team.views_duplicate": "已有同名视图，请换一个名称。",
   "organizer.team.views_limit": "此账户已有 20 个视图，请先替换或删除一个。",
@@ -1709,6 +1709,7 @@
   "attachment_preset.replace": "替换",
   "attachment_preset.replace_title": "替换“%{name}”？",
   "attachment_preset.replace_body": "保存后，原来的筛选条件将被当前条件替换。",
+  "attachment_preset.search_change": "原搜索词 · %{before}\n新搜索词 · %{after}",
   "attachment_preset.remove": "移除",
   "attachment_preset.remove_name": "移除常用筛选“%{name}”",
   "attachment_preset.remove_title": "移除“%{name}”？",
@@ -3049,9 +3050,10 @@
   "data.views.filter": "附件筛选 · %{name}",
   "data.views.inspect": "查看筛选条件",
   "data.views.kept_local": "此视图会保留在本机。",
+  "data.views.codes": "不可见字符用 [U+200B] 等编码标出，@2 表示在第 2 位。迁移会保留原文。",
   "data.views.unsupported_name": "视图名称不符合迁移要求。",
   "data.views.unsupported_filter": "筛选条件不符合迁移要求。",
-  "data.views.repeated_name": "有多个同名视图，无法迁移。"
+  "data.views.repeated_name": "有多个同名视图，无法迁移。",
   "data.views.same": "已保存 · 条件相同",
   "data.views.conflict": "同名视图 · 替换前请核对",
   "data.views.new": "本机尚无此视图",
@@ -3073,7 +3075,7 @@
   "data.views.requested": "已请求复制。请在另一台设备上粘贴并核对视图。",
   "data.views.copy_failed": "复制视图失败，请重试。",
   "data.views.invalid": "请选择 240 KB 以内的有效 FluxMail 视图文件。不支持的筛选条件无法导入。",
-  "data.views.invalid_search": "待办搜索词无效。请移除空字符，将每个搜索词缩短到 512 个字符以内再导入。"
+  "data.views.invalid_search": "待办搜索词无效。请移除空字符，将每个搜索词缩短到 512 个字符以内再导入。",
   "data.views.missing": "未找到唯一匹配的邮箱。请核对本机邮箱地址和委派目标。",
   "data.views.changed": "邮箱或常用视图已发生变化。请关闭后重新核对。",
   "data.views.none": "当前邮箱或范围内没有常用视图。",
@@ -5323,7 +5325,7 @@
   "compose.merge.individual.choose": "选择文件并预览…",
   "compose.merge.individual.hint": "每行填写完整文件名，不填路径。从你选择的文件中逐一匹配。模板自带的附件仍会发给所有人。单个文件最多 16 MiB，整批最多 64 MiB。",
   "compose.merge.individual.shared": "第 %{line} 行的个人文件与模板附件同名或内容相同。核对范围包括本次合并中用过的名单。请移除该模板附件或改用其他模板，以免发给所有人。",
-  "compose.merge.individual.unchecked": "无法核对第 %{line} 行的文件与模板附件。请检查文件大小和读取权限，重新选择该文件，有同名文件时请一并选择。也可改用不含附件的模板。"
+  "compose.merge.individual.unchecked": "无法核对第 %{line} 行的文件与模板附件。请检查文件大小和读取权限，重新选择该文件，有同名文件时请一并选择。也可改用不含附件的模板。",
   "compose.merge.individual.failed": "无法读取所选文件，请重新选择。",
   "compose.merge.individual.none": "没有可发的记录。缺件或文件名无效 %{missing} 行，重复 %{ambiguous} 行，无法读取、空文件或超限 %{unreadable} 行。",
   "compose.merge.individual.missing": "%{count} 行缺件或文件名无效，暂停发送。行号 %{lines}",

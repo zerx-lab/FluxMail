@@ -296,6 +296,7 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
     page.store.notifications().defer_sync();
     let importing = review.importing;
     let recovering = review.recovering();
+    let uses_codes = review.choices.iter().any(summary::uses_codes);
     let title = if recovering {
         "data.views.previous_review"
     } else if importing {
@@ -408,6 +409,11 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
                     } else {
                         detail
                     };
+                    let detail = if summary::uses_codes(&row) {
+                        format!("{detail}\n\n{}", nsh_core::t!("data.views.codes"))
+                    } else {
+                        detail
+                    };
                     let key = if row.unchanged() {
                         "common.close"
                     } else if remove {
@@ -473,6 +479,7 @@ fn panel(page: Page, review: Rc<Review>) -> impl IntoElement {
                     } else {
                         "data.views.export_hint"
                     })))
+                    .child(uses_codes.then(|| ui::note(tr("data.views.codes"))))
                     .child(picker.feedback()),
             ),
         )
