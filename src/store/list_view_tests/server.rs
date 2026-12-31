@@ -1,6 +1,8 @@
 //! The fake backend records exactly which search terms would be sent.
 //! Account settings only reach the store. No workers or servers are created.
 
+pub(super) mod groups;
+
 use std::sync::Mutex;
 
 use fluxmail_proto::{
@@ -43,6 +45,7 @@ pub(super) fn record(search: &Search, target: Option<(&EmailAddress, &ServerSett
         matches!(search.scope, SearchScope::Account(_))
     );
     assert!(search.remote);
+    groups::probe(search);
     if let Some((address, settings)) = target
         && let Some(store) = SYNC_FIXTURE.get()
     {
@@ -113,6 +116,7 @@ pub(super) fn publish(page: &mut SearchResult, later: bool) {
 }
 
 pub(super) fn fixture(store: Store) {
+    groups::fixture(store);
     on_host_event("search-probe", move |event| {
         if event.as_str() == Some("phone") {
             PHONE_PROBE.set(true);

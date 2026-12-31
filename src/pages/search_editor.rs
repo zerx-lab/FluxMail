@@ -1,6 +1,7 @@
 //! The same local criteria can be run immediately or saved as a smart folder.
 
 mod dates;
+mod groups;
 mod server;
 
 use dates::DateFilter;
@@ -160,6 +161,7 @@ pub(super) fn dialog(
         }
     };
     let busy = signal(false);
+    let groups = groups::Panel::new(store);
     let issue = signal(None::<Message>);
     let owner = Owner::current();
     let (title, action) = if finding {
@@ -177,12 +179,14 @@ pub(super) fn dialog(
         });
     }
     let close = move || {
-        if !busy.get_untracked() {
+        if groups.active() {
+            groups.back();
+        } else if !busy.get_untracked() {
             dismiss();
         }
     };
-    let save = Rc::new(move || {
-        if busy.get_untracked() || !available.get_untracked() {
+    let save = Rc::new(move |group: bool| {
+        if busy.get_untracked() || groups.active() || !group && !available.get_untracked() {
             return;
         }
         let trimmed = name.get_untracked().trim().to_owned();
@@ -236,6 +240,12 @@ pub(super) fn dialog(
             limit: base.as_ref().map_or(50, |search| search.limit),
             cursor: None,
         };
+        if group && finding {
+            server.reset();
+            issue.set(None);
+            groups.open(search);
+            return;
+        }
         let apply = if let Some(apply) = &apply {
             match server.prepare(search.clone()) {
                 Ok(run) => Some((Rc::clone(apply), run)),
@@ -287,11 +297,11 @@ pub(super) fn dialog(
     });
     let submit_field = {
         let save = Rc::clone(&save);
-        move || save()
+        move || save(false)
     };
     let submit_button = {
         let save = Rc::clone(&save);
-        move || save()
+        move || save(false)
     };
     let tag_label = move || {
         let picked = match tag.get() {
@@ -370,6 +380,7 @@ pub(super) fn dialog(
     });
     let disabled_busy = move || busy.get();
     let content = view()
+        .style_when(move || groups.active(), |s| s.hidden())
         .style_when(ui::is_compact, |s| s.flex_1())
         .min_h(px(0.0))
         .child(ui::dialog_title_with_disabled_close(
@@ -462,6 +473,12 @@ pub(super) fn dialog(
                             } else {
                                 nsh_core::t!("search.coverage.choose_scope")
                             }
+                        }))
+                        .child(finding.then(|| {
+                            ui::button(Variant::Outline, tr("search.group.open"))
+                                .disabled(busy)
+                                .on_press(move || save(true))
+                                .into_element()
                         }))
                         .child(dates.fields(busy, issue))
                         .child({
@@ -583,7 +600,11 @@ pub(super) fn dialog(
         ui::FORM_DIALOG_WIDTH,
         ui::ModalPlacement::Adaptive,
         close,
-        content,
+        view()
+            .style_when(ui::is_compact, |s| s.flex_1())
+            .min_h(px(0.0))
+            .child(content)
+            .child(when(move || groups.active(), move || groups.body(dismiss))),
     )
 }
 
