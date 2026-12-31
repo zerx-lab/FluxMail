@@ -379,8 +379,11 @@ fn reviewed_reply_rechecks_new_direct_copies_and_other_composers_under_the_queue
     let (engine, events) = start(&fixture, &smtp, Http::default());
     let original = latest(&engine, MailboxRole::Inbox);
     let read = || {
-        let Response::ReplyActivity(found) =
-            engine.query(Query::ReplyActivity { original }).unwrap()
+        let Response::ReplyActivity(found) = engine
+            .query(Query::ReplyActivity {
+                source: fluxmail_proto::ReplySource::Original(original),
+            })
+            .unwrap()
         else {
             panic!("missing reply activity")
         };

@@ -277,13 +277,28 @@ impl Store {
         }
     }
 
+    /// The saved message can be the only local record of the parent header.
+    pub(crate) fn reply_source(
+        self,
+        compose: ComposeId,
+        original: Option<MessageId>,
+    ) -> Option<fluxmail_proto::ReplySource> {
+        original
+            .map(fluxmail_proto::ReplySource::Original)
+            .or_else(|| {
+                self.session_drafts
+                    .with(|drafts| drafts.get(&compose).and_then(|draft| draft.saved))
+                    .map(fluxmail_proto::ReplySource::SavedDraft)
+            })
+    }
+
     /// Only headers on this device, including direct replies in Sent.
     pub(crate) async fn reply_activity(
         self,
-        original: MessageId,
+        source: fluxmail_proto::ReplySource,
     ) -> Result<fluxmail_proto::ReplyActivity, Message> {
-        match self.request(Query::ReplyActivity { original }).await? {
-            Response::ReplyActivity(review) if review.original == original => Ok(review),
+        match self.request(Query::ReplyActivity { source }).await? {
+            Response::ReplyActivity(review) if review.source == source => Ok(review),
             _ => Err(Message::MailOperation),
         }
     }

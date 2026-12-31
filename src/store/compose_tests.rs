@@ -408,9 +408,10 @@ impl Backend for Scripted {
                 }]))
                 .unwrap(),
             ),
-            Query::ReplyActivity { original } => {
+            Query::ReplyActivity { source } => {
                 Response::ReplyActivity(fluxmail_proto::ReplyActivity {
-                    original,
+                    source,
+                    parent: None,
                     account: ACCOUNT,
                     sent: Vec::new(),
                     queued: Vec::new(),
@@ -442,7 +443,10 @@ impl Backend for Scripted {
             reviewed,
         } = command
         {
-            assert_eq!(draft.reply_of, Some(reviewed.original));
+            assert_eq!(
+                draft.reply_of.map(fluxmail_proto::ReplySource::Original),
+                Some(reviewed.source)
+            );
             assert_eq!(reviewed.account, ACCOUNT);
             assert!(reviewed.queued.is_empty() && reviewed.sent.is_empty());
             return self.send(match timing {

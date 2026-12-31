@@ -156,6 +156,93 @@ fn reopening_a_draft_returns_to_the_original_editor_with_unsaved_changes() {
 }
 
 #[test]
+fn restored_reply_warns_about_colleagues_sent_copies_before_the_parent_is_local() {
+    use fluxmail_engine::ThreadLinks;
+
+    let dir = tempdir().unwrap();
+    let account = seed(dir.path());
+    let mut db = storage(dir.path());
+    let drafts = db
+        .mailboxes(Some(account))
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.mailbox.role == MailboxRole::Drafts)
+        .unwrap()
+        .mailbox
+        .id;
+    let sent = db
+        .insert_mailbox(
+            account,
+            &MailboxRecord {
+                remote: "Sent".into(),
+                path: vec!["Sent".into()],
+                role: MailboxRole::Sent,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox
+        .id;
+    let answer = |id: &str, title: &str| {
+        NewMessage {
+        uid: 2,
+        subject: title.into(),
+        date: 1_800_000_200,
+        from: Some(person("ada@example.org")),
+        links: ThreadLinks {
+            message_id: Some(format!("{id}@example.org")),
+            in_reply_to: vec!["request@example.org".into()],
+            ..Default::default()
+        },
+        raw: Some(format!("From: ada@example.org\r\nTo: grace@example.org\r\nSubject: {title}\r\nMessage-ID: <{id}@example.org>\r\nIn-Reply-To: <request@example.org>\r\n\r\nWe can help.").into_bytes()),
+        ..Default::default()
+    }
+    };
+    db.insert_messages(drafts, vec![answer("draft", "Re: Missing shipment")])
+        .unwrap();
+    let mut app = start(dir.path());
+    app.press("role:tab[Drafts]").unwrap();
+    app.wait_for("Re: Missing shipment").unwrap();
+    app.press("Re: Missing shipment").unwrap();
+    app.wait_for("role:button[Edit draft]").unwrap();
+    app.press("role:button[Edit draft]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.wait_for("text:/Other replies are unknown/").unwrap();
+    db.insert_messages(sent, vec![answer("resolved", "We've replaced your order")])
+        .unwrap();
+    app.answer_dialogs_myself();
+    for choice in ["Keep draft", "Reply anyway"] {
+        let before = app.screen().dialogs().len();
+        app.press(SEND).unwrap();
+        app.wait_until("check restored answer", GONE, |s| {
+            s.dialogs().len() > before
+        })
+        .unwrap();
+        let note = app.pending_dialog().unwrap().message.as_deref().unwrap();
+        assert!(
+            note.contains("Sent 1 · Outbox 0") && note.contains("Other replies are unknown"),
+            "{note}"
+        );
+        assert!(db.outbox(None).unwrap().is_empty());
+        app.answer_dialog(DialogAnswer::Press(choice.into()))
+            .unwrap();
+        if choice == "Keep draft" {
+            app.wait_until("draft kept", GONE, |s| s.enabled(SEND) == Ok(true))
+                .unwrap();
+        }
+    }
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let entries = db.outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    let queued = entries.first().unwrap();
+    assert!(queued.replaces.is_some() && queued.reply_of.is_none());
+    let wire = db.outbox_raw(queued.item.id).unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&wire).contains("In-Reply-To: <request@example.org>"));
+}
+
+#[test]
 fn editing_a_waiting_draft_save_returns_to_the_open_editor_and_keeps_its_later_text() {
     let dir = tempdir().unwrap();
     seed(dir.path());

@@ -263,9 +263,10 @@ impl Backend for ScriptedBackend {
                 }]))
                 .unwrap(),
             ),
-            Query::ReplyActivity { original } => {
+            Query::ReplyActivity { source } => {
                 Response::ReplyActivity(fluxmail_proto::ReplyActivity {
-                    original,
+                    source,
+                    parent: None,
                     account: ACCOUNT,
                     comparable: true,
                     sent: Vec::new(),
@@ -368,7 +369,10 @@ impl Backend for ScriptedBackend {
         } = command
         {
             assert!(reviewed.sent.is_empty() && reviewed.queued.is_empty());
-            assert_eq!(draft.reply_of, Some(reviewed.original));
+            assert_eq!(
+                draft.reply_of.map(fluxmail_proto::ReplySource::Original),
+                Some(reviewed.source)
+            );
             self.sender
                 .try_send(Event::OutboxChanged(vec![OutboxItem {
                     id: OutboxId::new(1),
