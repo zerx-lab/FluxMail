@@ -75,12 +75,38 @@ fn register(
     }
     let mut sources = Vec::new();
     let visible = reminders::with_evidence(storage, &sent, Some(&mut sources))?;
-    // Never select one of two possible originals by local row order.
-    let mut counts = HashMap::new();
+    // A single answer in Inbox and All Mail is one possible proof.
+    // Keep a stable local row only when both the server identity and
+    // the full evidence match. A reused Message-ID remains ambiguous.
+    let mut groups = HashMap::new();
     for mail in &sources {
-        *counts.entry(mail.key.rfc_id.clone()).or_insert(0usize) += 1;
+        groups
+            .entry(&mail.key.rfc_id)
+            .or_insert_with(Vec::new)
+            .push(mail);
     }
-    sources.retain(|mail| counts.get(&mail.key.rfc_id) == Some(&1));
+    let mut keep = HashSet::new();
+    for group in groups.into_values() {
+        let Some((first, others)) = group.split_first() else {
+            continue;
+        };
+        if !others.is_empty() {
+            let labels: HashSet<_> = storage
+                .message_copies(first.message)?
+                .into_iter()
+                .map(|copy| copy.id)
+                .collect();
+            if others.iter().any(|other| {
+                other.key != first.key
+                    || other.sender != first.sender
+                    || !labels.contains(&other.message)
+            }) {
+                continue;
+            }
+        }
+        keep.insert(first.message);
+    }
+    sources.retain(|mail| keep.contains(&mail.message));
     sources.reverse();
     Ok(ReviewRegister {
         message,
