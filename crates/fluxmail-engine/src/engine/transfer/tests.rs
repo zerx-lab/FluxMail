@@ -242,3 +242,90 @@ fn an_eml_file_keeps_one_message_with_crlf_lines() {
         Err(Error::InvalidTransfer(_))
     ));
 }
+
+#[test]
+fn reviewed_import_rechecks_destination_and_rejects_hidden_extra_messages_before_writing() {
+    use crate::{
+        Engine, Storage,
+        testing::{Fixture, imap_settings, manual_sync},
+    };
+    use fluxmail_proto::{
+        Bytes, Command, ImportDestination, ImportReport, MailImportSource, MailboxRole,
+        MessageFormat, MessageScope, ReviewedMail, ServerSettings,
+    };
+    let fx = Fixture::new();
+    let account = fx.account("test@example.org").id;
+    let mut db = fx.storage.clone();
+    db.set_account_settings(account, &ServerSettings::Imap(imap_settings()))
+        .unwrap();
+    let mailbox = db.seed_mailbox(account, "Contracts", MailboxRole::Inbox, 1);
+    let engine = Engine::new(fx.services(), manual_sync(5));
+    let target = ImportDestination {
+        account,
+        mailbox,
+        fingerprint: db.account(account).unwrap().unwrap().mailbox_fingerprint(),
+        path: vec!["Contracts".to_owned()],
+        role: MailboxRole::Inbox,
+        uploads: true,
+    };
+    let eml = ReviewedMail {
+        format: MessageFormat::Eml,
+        data: Bytes(b"Subject: First\r\nFrom: alice@example.org\r\n\r\nBody".to_vec()),
+    };
+    let archive = exported_with(
+        None,
+        MessageFlags {
+            seen: true,
+            ..Default::default()
+        },
+        b"Subject: Second\r\nFrom: bob@example.org\r\n\r\nBody",
+    );
+    let run = |destination, bytes| {
+        engine.execute(Command::ImportMailTracked {
+            request: Bytes(vec![1; ImportReport::REQUEST_BYTES]),
+            checks: Vec::new(),
+            source: MailImportSource::Reviewed {
+                destination,
+                messages: vec![
+                    eml.clone(),
+                    ReviewedMail {
+                        format: MessageFormat::Mbox,
+                        data: Bytes(bytes),
+                    },
+                ],
+            },
+        })
+    };
+    for stale in [
+        ImportDestination {
+            uploads: false,
+            ..target.clone()
+        },
+        ImportDestination {
+            path: vec!["Other".into()],
+            ..target.clone()
+        },
+        ImportDestination {
+            fingerprint: "retired".into(),
+            ..target.clone()
+        },
+    ] {
+        assert!(matches!(
+            run(stale, archive.clone()),
+            Err(Error::CrossAccount)
+        ));
+    }
+    assert!(matches!(
+        run(target.clone(), archive.repeat(2)),
+        Err(Error::InvalidTransfer(_))
+    ));
+    let messages = || {
+        db.messages(MessageScope::Mailbox(mailbox), None, 10)
+            .unwrap()
+    };
+    assert!(messages().is_empty());
+    run(target, archive).unwrap();
+    let stored = messages();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().any(|m| m.subject == "Second" && m.flags.seen));
+}

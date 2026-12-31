@@ -156,6 +156,9 @@ impl Store {
         checks: Vec<ImportCheck>,
     ) -> Result<ImportReport, Message> {
         let (account, mailbox) = match &source {
+            MailImportSource::Reviewed { destination, .. } => {
+                (destination.account, Some(destination.mailbox))
+            }
             MailImportSource::File { mailbox, .. } | MailImportSource::Maildir { mailbox, .. } => (
                 self.account_of(*mailbox).ok_or(Message::NotFound)?,
                 Some(*mailbox),

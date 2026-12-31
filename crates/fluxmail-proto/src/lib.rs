@@ -181,9 +181,10 @@ pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, 
 pub use transfer::{
     ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
     BackupItem, BackupReason, ExportFilter, ExportProgress, ExportReport, ExportRequest,
-    ExportSource, ImportCheck, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS,
-    MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox, RestoreReport,
-    RestoredAccount, RestoredAccountOutcome, SettingsApplied, SettingsMerge,
+    ExportSource, ImportCheck, ImportDestination, ImportReport, MAX_ARCHIVE_SELECTION,
+    MAX_IMPORT_CHECKS, MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox,
+    RestoreReport, RestoredAccount, RestoredAccountOutcome, ReviewedMail, SettingsApplied,
+    SettingsMerge,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

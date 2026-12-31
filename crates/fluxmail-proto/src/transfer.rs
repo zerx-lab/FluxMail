@@ -257,10 +257,39 @@ pub struct Pop3MaildirInbox {
     pub messages: u32,
 }
 
+/// An explicit review is valid for this mailbox and upload policy only.
+/// Counts and unread state may change while the file picker is open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportDestination {
+    pub account: AccountId,
+    pub mailbox: MailboxId,
+    pub fingerprint: String,
+    pub path: Vec<String>,
+    pub role: crate::MailboxRole,
+    pub uploads: bool,
+}
+
+/// Exactly one selected message. A member of an mbox includes its original
+/// envelope and status headers, preserving flags and mboxrd escaping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedMail {
+    pub format: MessageFormat,
+    pub data: Bytes,
+}
+
+impl ReviewedMail {
+    pub const MAX_MESSAGES: usize = 100_000;
+    pub const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+}
+
 /// Exactly one source which the user asked to import or retry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum MailImportSource {
+    Reviewed {
+        destination: ImportDestination,
+        messages: Vec<ReviewedMail>,
+    },
     File {
         mailbox: MailboxId,
         format: MessageFormat,
