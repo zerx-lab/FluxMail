@@ -713,6 +713,7 @@ fn center(
     let choosing = signal(false);
     effect(move || {
         if !visible() {
+            presets_open.set(false);
             center.finding.set(false);
             center.comparing.set(false);
         }
@@ -733,7 +734,7 @@ fn center(
                 // The picker belongs to the composer, itself a modal on phones.
                 !nav.palette_open()
             } else {
-                !nav.modal_owns_keyboard()
+                !nav.modal_owns_keyboard() && store.notifications().open_dialogs() == 0
             }
     });
     if is_desktop() {

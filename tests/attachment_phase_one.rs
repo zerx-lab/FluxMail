@@ -985,6 +985,51 @@ fn a_receipt_is_recorded_directly_from_a_selected_attachment() {
     app.wait_for("Team trip").unwrap();
 }
 
+#[test]
+fn page_shortcuts_leave_the_selection_alone_under_the_record_editor() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("train.txt", "Rail"), ("taxi.txt", "Cab")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    click(&mut app, FIRST);
+    app.wait_for("1 selected").unwrap();
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Record expense…]");
+    app.wait_for("role:button[Save record]").unwrap();
+    // From the last field on to a button, where typing keys are commands.
+    app.type_text("label:Note", "Team trip").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("mod+a").unwrap();
+    assert!(!app.shows("2 selected"));
+}
+
+#[test]
+fn the_saved_filters_dialog_closes_when_its_tab_is_left() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("train.txt", "Rail")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    click(&mut app, PRESETS);
+    app.wait_for(PRESET_NAME).unwrap();
+    // The settings shortcut works over a dialog and leaves its tab.
+    app.press_key("mod+,").unwrap();
+    app.wait_for_gone(PRESET_NAME, GONE).unwrap();
+    // Nor does it come back with the tab.
+    click(&mut app, "role:tab[Attachment Center] >> nth=0");
+    app.wait_for("train.txt").unwrap();
+    assert!(!app.screen().matches(PRESET_NAME).unwrap());
+}
+
 const PRESETS: &str = "id:attachment-presets";
 const PRESET_NAME: &str = "label:Filter name";
 const PRESET_SAVE: &str = "id:attachment-preset-save";
