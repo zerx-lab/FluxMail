@@ -26,6 +26,10 @@ struct Archive {
     address: EmailAddress,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jmap_mailbox: Option<String>,
+    // Older clients reject unknown fields. Never let them silently attach
+    // a shared inbox's private records to the signed-in person's own mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    graph_mailbox: Option<EmailAddress>,
     entries: Vec<Entry>,
     // Local review information. Do not include a count or an identifier
     // from another mailbox in a file, copied part or imported plan.
@@ -36,25 +40,32 @@ struct Archive {
 }
 
 // Different devices can have different defaults for the very same login.
-// Reuse the archive's existing mailbox ID field, never the internal key
-// (which also contains the session URL and the username).
-fn mailbox(
+// Use the same resolved target for records and views. The internal key
+// (which also contains the session URL and username) stays on this device.
+fn transfer_target(
     storage: &dyn Storage,
     account: &fluxmail_proto::Account,
-) -> Result<Option<String>, Error> {
-    match &account.settings {
+) -> Result<TransferMailbox, Error> {
+    let delegate = match &account.settings {
+        Some(ServerSettings::Graph(settings)) => {
+            settings.mailbox.clone().map(TransferDelegate::Graph)
+        }
         Some(ServerSettings::Jmap(settings)) => {
             let selected = match &settings.account_id {
                 Some(named) => Some(named.clone()),
                 None => crate::driver::jmap::selected(storage, account.id, settings)?,
             };
-            selected
+            let id = selected
                 .filter(|id| !id.is_empty())
-                .map(Some)
-                .ok_or(Error::RecordMailboxUnknown)
+                .ok_or(Error::RecordMailboxUnknown)?;
+            Some(TransferDelegate::Jmap(id))
         }
-        _ => Ok(None),
-    }
+        _ => None,
+    };
+    Ok(TransferMailbox {
+        address: account.address.clone(),
+        delegate,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,12 +170,26 @@ fn folders(storage: &dyn Storage, account: AccountId) -> Result<HashMap<MailboxI
 }
 
 impl Archive {
+    fn target(&self) -> TransferMailbox {
+        TransferMailbox {
+            address: self.address.clone(),
+            delegate: self
+                .jmap_mailbox
+                .clone()
+                .map(TransferDelegate::Jmap)
+                .or_else(|| self.graph_mailbox.clone().map(TransferDelegate::Graph)),
+        }
+    }
+
     fn parse(data: &Bytes) -> Result<Self, Error> {
         if count(data.0.len())? > RECORD_ARCHIVE_LIMIT {
             return Err(invalid());
         }
         let file: Self = serde_json::from_slice(&data.0).map_err(|_| invalid())?;
-        if file.fluxmail_records != FORMAT || count(file.entries.len())? > MAX_RECORDS {
+        if file.fluxmail_records != FORMAT
+            || count(file.entries.len())? > MAX_RECORDS
+            || (file.jmap_mailbox.is_some() && file.graph_mailbox.is_some())
+        {
             return Err(invalid());
         }
         for entry in &file.entries {
@@ -268,16 +293,7 @@ impl Engine {
         let who = storage
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
-        let delegate = match who.settings.as_ref() {
-            Some(ServerSettings::Graph(settings)) => {
-                settings.mailbox.clone().map(TransferDelegate::Graph)
-            }
-            _ => mailbox(&*storage, &who)?.map(TransferDelegate::Jmap),
-        };
-        Ok(TransferMailbox {
-            address: who.address,
-            delegate,
-        })
+        transfer_target(&*storage, &who)
     }
 
     pub(in crate::engine) fn record_archive(
@@ -297,7 +313,7 @@ impl Engine {
     }
 
     fn collect_records(&self, account: AccountId) -> Result<(Archive, u32), Error> {
-        let (jmap_mailbox, address, mailbox, parked, folders, sources, candidates) = {
+        let (target, mailbox, parked, folders, sources, candidates) = {
             let storage = self.shared.lock()?;
             let who = storage
                 .account(account)?
@@ -318,8 +334,7 @@ impl Engine {
                 .collect();
             let candidates = candidate_sources(&*storage, account, &ids)?;
             (
-                mailbox(&*storage, &who)?,
-                who.address.clone(),
+                transfer_target(&*storage, &who)?,
                 Some(who.mailbox_fingerprint()),
                 storage.parked_record_count(account)?,
                 folders,
@@ -399,11 +414,17 @@ impl Engine {
             });
         }
         let skipped = total - count(entries.len())?;
+        let (jmap_mailbox, graph_mailbox) = match target.delegate {
+            Some(TransferDelegate::Jmap(id)) => (Some(id), None),
+            Some(TransferDelegate::Graph(address)) => (None, Some(address)),
+            None => (None, None),
+        };
         Ok((
             Archive {
                 fluxmail_records: FORMAT,
-                address,
+                address: target.address,
                 jmap_mailbox,
+                graph_mailbox,
                 entries,
                 parked,
                 mailbox,
@@ -600,7 +621,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     });
     let account = if let Some(who) = matching.next()
         && matching.next().is_none()
-        && mailbox(storage, &who)? == file.jmap_mailbox
+        && transfer_target(storage, &who)?.same_as(&file.target())
     {
         Some(who.id)
     } else {

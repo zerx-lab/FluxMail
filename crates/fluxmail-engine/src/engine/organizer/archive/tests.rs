@@ -1275,3 +1275,70 @@ fn transfer_mailbox_uses_only_local_resolved_targets_and_never_exports_login_set
         .unwrap();
     assert!(!team.same_as(&target()));
 }
+
+#[test]
+fn record_transfer_matches_the_graph_delegate_again_at_commit() {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let who = fx.account(ADDRESS).id;
+    let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let id = issue(&fx, inbox, 1, "shared@example.org", 100);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let open = |address: Option<&str>| {
+        let mailbox = address.map(|value| EmailAddress::parse(value).unwrap());
+        fx.storage
+            .clone()
+            .set_account_settings(
+                who,
+                &ServerSettings::Graph(fluxmail_proto::GraphSettings { mailbox }),
+            )
+            .unwrap();
+    };
+    open(Some("legal@example.org"));
+    engine
+        .set_message_record(id, &MessageRecord::default(), &record(1500))
+        .unwrap();
+    let data = engine.record_archive(who).unwrap().data;
+    let mut old = Archive::parse(&data).unwrap();
+    assert_eq!(
+        old.graph_mailbox.as_ref().unwrap().as_str(),
+        "legal@example.org"
+    );
+    old.jmap_mailbox = Some("invalid".into());
+    assert!(Archive::parse(&old.encode(0).unwrap().data).is_err());
+    old.jmap_mailbox = None;
+    old.graph_mailbox = None;
+    let legacy = old.encode(0).unwrap().data;
+
+    fx.storage
+        .clone()
+        .set_message_record(id, &MessageRecord::default())
+        .unwrap();
+    let preview = || engine.record_import_preview(data.clone()).unwrap();
+    assert!(
+        engine
+            .record_import_preview(legacy.clone())
+            .unwrap()
+            .account
+            .is_none()
+    );
+    let reviewed = preview();
+    assert_eq!(reviewed.additions.len(), 1);
+    for other in [Some("sales@example.org"), None] {
+        open(other);
+        assert_eq!(preview().account, None);
+        assert!(matches!(
+            engine.import_records(data.clone(), reviewed.clone()),
+            Err(Error::RecordChanged)
+        ));
+        assert_eq!(engine.message_record(id).unwrap(), MessageRecord::default());
+    }
+    assert_eq!(
+        engine.record_import_preview(legacy).unwrap().account,
+        Some(who)
+    );
+    open(Some("LEGAL@example.org"));
+    assert_eq!(preview(), reviewed);
+    engine.import_records(data, reviewed).unwrap();
+    assert_eq!(engine.message_record(id).unwrap(), record(1500));
+}
