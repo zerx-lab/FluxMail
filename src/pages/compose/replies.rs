@@ -5,7 +5,7 @@ use crate::{
     store::{Message, Store},
     ui,
 };
-use fluxmail_proto::{ComposeId, Draft, OutboxState, ReplyActivity, ReplySource, SyncState};
+use fluxmail_proto::{ComposeId, Draft, OutboxState, ReplyActivity, ReplySource};
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
@@ -27,13 +27,6 @@ fn counts(current: &ReplyActivity) -> String {
         sent = current.sent.len(),
         queued = current.queued.len()
     )
-}
-
-fn incomplete(store: Store, current: &ReplyActivity) -> bool {
-    !current.comparable
-        || !store
-            .account_sync(current.account)
-            .is_some_and(|state| state.state == SyncState::Idle)
 }
 
 fn newly_arrived(current: &ReplyActivity, prior: Option<&ReplyActivity>) -> bool {
@@ -100,7 +93,7 @@ impl Replies {
             }
             if found
                 .as_deref()
-                .is_none_or(|activity| incomplete(store, activity))
+                .is_none_or(|activity| !store.can_compare_replies(activity))
             {
                 parts.push(nsh_core::t!("compose.replies.unknown"));
             }
@@ -139,7 +132,7 @@ impl Replies {
                 time = ui::day_time(sent.date)
             ));
         }
-        if incomplete(store, &current) {
+        if !store.can_compare_replies(&current) {
             lines.push(nsh_core::t!("compose.replies.unknown"));
         }
         lines.push(nsh_core::t!("compose.replies.keep_hint"));

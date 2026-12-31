@@ -485,16 +485,9 @@ impl MailAlerts {
                 };
                 let external = policy.review_draft(&draft).is_some();
                 let safe = review.as_ref().is_ok_and(|found| {
-                    found.comparable
+                    self.store.can_compare_replies(found)
                         && found.sent.is_empty()
                         && found.queued.is_empty()
-                        && self.store.account_sync(found.account).is_some_and(|sync| {
-                            matches!(
-                                sync.state,
-                                fluxmail_proto::SyncState::Idle
-                                    | fluxmail_proto::SyncState::Syncing
-                            )
-                        })
                 });
                 if external || !safe {
                     self.focus_main_window();
