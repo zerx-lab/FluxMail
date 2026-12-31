@@ -703,10 +703,9 @@ impl Store {
             Ok(backend) => backend,
             Err(failure) => return Err(failure),
         };
-        // Subscribe before the snapshot, so nothing that changes in between
-        // is lost. Events the snapshot already contains replay harmlessly:
-        // `apply` is idempotent and later events win.
-        let events = backend.subscribe();
+        // A send can finish while we load the accounts. Its final event
+        // carries only IDs, so keep the queue at the point of subscription.
+        let (events, outbox) = backend.subscribe_with_outbox().await?;
         match backend.request(Query::Accounts).await {
             Ok(Response::Accounts(accounts)) => {
                 batch(|| {
@@ -735,10 +734,6 @@ impl Store {
         let sync = match backend.request(Query::SyncStates).await? {
             Response::SyncStates(sync) => sync,
             _ => return unexpected_snapshot("sync states"),
-        };
-        let outbox = match backend.request(Query::Outbox).await? {
-            Response::Outbox(outbox) => outbox,
-            _ => return unexpected_snapshot("outbox"),
         };
         let tags = match backend.request(Query::Tags).await? {
             Response::Tags(tags) => tags,

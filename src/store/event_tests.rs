@@ -40,6 +40,7 @@ const DISMISS: &str = "role:button[Dismiss notification]";
 const LONG: Duration = Duration::from_secs(5);
 
 struct Scripted {
+    sending: RefCell<Option<OutboxItem>>,
     sender: Sender<Event>,
     events: Receiver<Event>,
     /// Open while the engine holds its answers back.
@@ -158,7 +159,16 @@ impl Backend for Scripted {
                 reminder(MESSAGE, ACCOUNT),
                 reminder(MessageId::new(50), OTHER),
             ]),
-            Query::Accounts => Response::Accounts(Vec::new()),
+            Query::Accounts => {
+                if let Some(item) = self.sending.take() {
+                    self.emit(Event::OutboxRemoved { id: item.id });
+                    self.emit(Event::MessageSent {
+                        id: item.id,
+                        account: item.account,
+                    });
+                }
+                Response::Accounts(Vec::new())
+            }
             Query::MessageSummary { id: MESSAGE } => Response::MessageSummary(
                 serde_json::from_value(serde_json::json!({
                     "id": MESSAGE, "account": ACCOUNT, "mailbox": INBOX, "thread": 1,
@@ -167,7 +177,7 @@ impl Backend for Scripted {
                 }))
                 .unwrap(),
             ),
-            Query::Outbox => Response::Outbox(Vec::new()),
+            Query::Outbox => Response::Outbox(self.sending.borrow().iter().cloned().collect()),
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
             Query::SyncStates => Response::SyncStates(Vec::new()),
             Query::DomainPictures { domains } => {
@@ -251,6 +261,10 @@ thread_local! {
 
 #[component]
 fn Probe() -> impl IntoElement {
+    probe_with_queue(None)
+}
+
+fn probe_with_queue(sending: Option<OutboxItem>) -> impl IntoElement {
     let (sender, events) = async_channel::unbounded();
     let lookups = signal(0);
     let undos = signal(0);
@@ -259,6 +273,7 @@ fn Probe() -> impl IntoElement {
     let reads = signal(Vec::new());
     let picture_queries = signal(Vec::new());
     let engine = Rc::new(Scripted {
+        sending: RefCell::new(sending),
         sender,
         events,
         held: async_channel::unbounded(),
@@ -368,6 +383,19 @@ fn Probe() -> impl IntoElement {
         .child(text(move || format!("Body: {}", body.get())))
         .child(text(move || format!("Reads: {:?}", reads.get())))
         .child(text(move || {
+            let tasks = store.recent_tasks();
+            let Some(task) = tasks.first() else {
+                return String::new();
+            };
+            format!(
+                "{:?} {} to {}, pending {}",
+                task.outcome,
+                task.subject,
+                task.recipients,
+                store.outbox().len()
+            )
+        }))
+        .child(text(move || {
             if broken.get() {
                 return format!(
                     "Failed picture: {}",
@@ -414,10 +442,14 @@ fn Probe() -> impl IntoElement {
 }
 
 fn start(storage: Option<Arc<dyn StorageBackend>>) -> Headless {
+    start_probe(Root::of::<Probe>(), storage)
+}
+
+fn start_probe(root: Root, storage: Option<Arc<dyn StorageBackend>>) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_893_456_000)),
-        ..EngineConfig::new(Root::of::<Probe>().translations(crate::i18n::translations()))
+        ..EngineConfig::new(root.translations(crate::i18n::translations()))
     };
     config.environment.os = Os::Android;
     config.environment.idiom = Idiom::Phone;
@@ -434,6 +466,22 @@ fn tell(app: &mut Headless, name: &str) {
 
 fn engine(app: &mut Headless, what: &str) {
     app.send_host_event("engine", serde_json::json!(what))
+        .unwrap();
+}
+
+#[test]
+fn a_send_that_finishes_during_startup_keeps_its_subject_and_leaves_the_queue() {
+    #[component]
+    fn Sending() -> impl IntoElement {
+        let item = serde_json::from_value(serde_json::json!({
+            "id": 91, "compose": 4, "account": ACCOUNT, "kind": "send", "subject": "Budget",
+            "to": [{"address": "team@example.org"}], "queued_at": 1, "state": OutboxState::Working
+        }))
+        .unwrap();
+        probe_with_queue(Some(item))
+    }
+    let mut app = start_probe(Root::of::<Sending>(), None);
+    app.wait_for("Sent Budget to team@example.org, pending 0")
         .unwrap();
 }
 
