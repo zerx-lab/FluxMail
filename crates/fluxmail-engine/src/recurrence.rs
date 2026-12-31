@@ -704,30 +704,86 @@ fn period_days(rule: &Rule) -> usize {
     }
 }
 
-/// The days that reading the instances of `event` in `[from, to)` looks at
-/// for its rule, counting no further than `limit`.
-pub(crate) fn work(event: &CalendarEvent, from: i64, to: i64, limit: usize) -> usize {
+/// The stretches `rule` is walked over to find the instances at `moved`. A
+/// `COUNT` is counted from the start, so one walk to the last of them; else
+/// each is looked up where it was, as centuries may lie between two.
+fn lookups(counted: bool, moved: impl Iterator<Item = i64>) -> Vec<(i64, i64)> {
+    if !counted {
+        return moved.map(|at| (at, at)).collect();
+    }
+    let span = moved.fold(None, |span, at| {
+        let (first, last) = span.unwrap_or((at, at));
+        Some((at.min(first), at.max(last)))
+    });
+    span.into_iter().collect()
+}
+
+/// What reading the instances of `event` in `[from, to)` can cost.
+#[derive(Debug, Default)]
+pub(crate) struct Cost {
+    /// The days looked at for its rule.
+    pub days: usize,
+    /// The bytes its instances copy.
+    pub bytes: usize,
+}
+
+/// About the bytes each instance of `event` copies.
+fn instance_bytes(event: &CalendarEvent) -> usize {
+    let length = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    let person = |person: &Participant| {
+        size_of::<Participant>() + person.address.len() + length(&person.name)
+    };
+    size_of::<CalendarOccurrence>()
+        + event.uid.len()
+        + event.summary.len()
+        + length(&event.description)
+        + length(&event.location)
+        + event.organizer.as_ref().map_or(0, person)
+        + event.attendees.iter().map(person).sum::<usize>()
+        + size_of_val(event.reminders.as_slice())
+}
+
+/// See [`Cost`]. The days are counted no further than `limit`.
+pub(crate) fn cost(event: &CalendarEvent, from: i64, to: i64, limit: usize) -> Cost {
     let reader = TimeZone::UTC;
     let (Some(rule), Some(start_wall)) = (
         event.recurrence.as_deref().and_then(parse_rule),
         wall_of(&event.start, &reader),
     ) else {
-        return 0;
+        return Cost::default();
     };
     let duration = instant(&event.end, &reader)
         .saturating_sub(instant(&event.start, &reader))
         .max(0);
+    let since = from.saturating_sub(duration);
+    let zone = zone_of(&event.start, &reader);
     let days = period_days(&rule);
-    each_instance(
-        &rule,
-        start_wall,
-        event.start.all_day,
-        &zone_of(&event.start, &reader),
-        (from.saturating_sub(duration), to),
-        limit.div_ceil(days).min(MAX_STEPS),
-        |_| {},
-    )
-    .saturating_mul(days)
+    let max_steps = limit.div_ceil(days).min(MAX_STEPS);
+    let walk = |span, visit: &mut dyn FnMut(i64)| {
+        let all_day = event.start.all_day;
+        each_instance(&rule, start_wall, all_day, &zone, span, max_steps, visit)
+    };
+    let moved: Vec<i64> = event
+        .overrides
+        .iter()
+        .filter(|change| !change.cancelled && (change.start.is_some() || change.end.is_some()))
+        .map(|change| instant(&change.recurrence_id, &reader))
+        .collect();
+    // Each moved instance may show in the range too.
+    let mut instances = moved.len();
+    let mut steps = walk((since, to), &mut |original| {
+        instances += usize::from(original >= since && original < to);
+    });
+    for span in lookups(rule.count.is_some(), moved.into_iter()) {
+        if steps.saturating_mul(days) > limit {
+            break;
+        }
+        steps += walk(span, &mut |_| {});
+    }
+    Cost {
+        days: steps.saturating_mul(days),
+        bytes: instances.saturating_mul(instance_bytes(event)),
+    }
 }
 
 fn until_allows(rule: &Rule, wall: DateTime, instant: i64) -> bool {
@@ -973,11 +1029,10 @@ pub(crate) fn expand(
             moved_in.insert(original, item);
         }
     }
-    if let (Some(first), Some(last)) = (
-        moved_in.keys().min().copied(),
-        moved_in.keys().max().copied(),
-    ) {
-        instances(first, last, &mut |original| {
+    // A rule that cannot be read gives one instance, whatever the stretch.
+    let counted = rule.as_ref().is_none_or(|rule| rule.count.is_some());
+    for (since, to) in lookups(counted, moved_in.keys().copied()) {
+        instances(since, to, &mut |original| {
             occurrences.extend(moved_in.remove(&original));
         });
     }
@@ -1803,6 +1858,40 @@ mod tests {
         let found = expand(&event, from, from + 30 * 86_400, &TimeZone::UTC);
         assert_eq!(found.len(), 30);
         assert_eq!(found.first().unwrap().start, from + 9 * 3600);
+    }
+
+    #[test]
+    fn instances_moved_from_centuries_apart_are_each_looked_up() {
+        let start = stamp("0001-01-01T09:00:00Z");
+        let mut event = event(utc(start), utc(start + 3600), Some("FREQ=DAILY"));
+        let from = stamp("2026-06-01T00:00:00Z");
+        event.overrides = [("0001-01-03T09:00:00Z", 1), ("2100-01-01T09:00:00Z", 2)]
+            .into_iter()
+            .map(|(original, day)| EventOverride {
+                recurrence_id: utc(stamp(original)),
+                start: Some(utc(from + day * 86_400)),
+                end: Some(utc(from + day * 86_400 + 60)),
+                summary: None,
+                location: None,
+                description: None,
+                reminders: None,
+                cancelled: false,
+                attendees: Vec::new(),
+                replace_attendees: false,
+                inherit_answers: false,
+                invited_addresses: Vec::new(),
+                message: None,
+            })
+            .collect();
+        let moved: Vec<i64> = expand(&event, from, from + 3 * 86_400, &TimeZone::UTC)
+            .iter()
+            .filter(|item| item.end - item.start == 60)
+            .map(|item| item.instance)
+            .collect();
+        assert_eq!(
+            moved,
+            [stamp("0001-01-03T09:00:00Z"), stamp("2100-01-01T09:00:00Z")]
+        );
     }
 
     /// Skipping to the range gives what walking from the start gives.

@@ -9,6 +9,9 @@ use fluxmail_proto::{Bytes, CalendarImport, MAX_CALENDAR_BYTES};
 /// Every read of the calendar walks each series anew. The most days the rules
 /// of one file may make that look at, over the range reminders are read in.
 const MAX_IMPORT_WORK: usize = 1_000_000;
+/// And the most bytes their instances in that range may copy: each holds its
+/// own text and guest list.
+const MAX_IMPORT_COPIES: usize = 128 << 20;
 
 fn valid_time(at: &EventTime) -> bool {
     validate_time(at).is_ok() && invites::time_value(at).is_some()
@@ -195,12 +198,14 @@ impl Engine {
             now.saturating_sub(2 * 86_400),
             now.saturating_add(370 * 86_400),
         );
-        let mut work = MAX_IMPORT_WORK;
+        let (mut work, mut copies) = (MAX_IMPORT_WORK, MAX_IMPORT_COPIES);
         for entry in series {
             let dropped = entry.3;
             let fits = local_event(calendar, entry, now).and_then(|event| {
-                let cost = recurrence::work(&event, from, to, work.saturating_add(1));
-                work = work.checked_sub(cost)?;
+                let cost = recurrence::cost(&event, from, to, work.saturating_add(1));
+                (work, copies) = work
+                    .checked_sub(cost.days)
+                    .zip(copies.checked_sub(cost.bytes))?;
                 Some(event)
             });
             if let Some(event) = fits {

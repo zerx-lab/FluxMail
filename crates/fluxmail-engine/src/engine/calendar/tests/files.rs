@@ -605,3 +605,44 @@ fn an_exported_file_defines_the_zones_it_names() {
     };
     assert_eq!(times(&other), times(&engine));
 }
+
+#[test]
+fn a_file_pays_for_what_reading_its_moved_instances_and_long_texts_costs() {
+    let (_fx, engine) = engine();
+    // An instance moved from the year 2500 is found by counting up to it.
+    let moved: String = (0..6)
+        .map(|n| {
+            format!(
+                "BEGIN:VEVENT\nUID:far-{n}\nSUMMARY:Far\nDTSTART:20260101T090000Z\n\
+                 RRULE:FREQ=DAILY;COUNT=4000000\nEND:VEVENT\n\
+                 BEGIN:VEVENT\nUID:far-{n}\nRECURRENCE-ID:25000101T090000Z\n\
+                 DTSTART:20260301T100000Z\nEND:VEVENT\n"
+            )
+        })
+        .collect();
+    let review = preview(&engine, local_calendar(&engine), &file(&moved));
+    assert_eq!((review.add, review.skipped), (5, 1));
+    // Each instance of a series copies its text and guests.
+    let note = "x".repeat(400_000);
+    let guests: String = (0..5_000)
+        .map(|n| format!("ATTENDEE:mailto:guest-{n:04}@long-department-name.example.org\n"))
+        .collect();
+    let daily = |uid: &str, more: &str| {
+        format!(
+            "BEGIN:VEVENT\nUID:{uid}\nSUMMARY:Daily\nDTSTART:20200101T090000Z\n{more}\
+             END:VEVENT\n"
+        )
+    };
+    let data = file(
+        &[
+            daily("note", &format!("DESCRIPTION:{note}\nRRULE:FREQ=DAILY\n")),
+            daily("guests", &format!("{guests}RRULE:FREQ=DAILY\n")),
+            daily("once", &format!("DESCRIPTION:{note}\n{guests}")),
+            daily("plain", "RRULE:FREQ=DAILY\n"),
+        ]
+        .concat(),
+    );
+    let calendar = local_calendar(&engine);
+    let review = import(&engine, calendar, &data);
+    assert_eq!((review.add, review.skipped), (2, 2));
+}
