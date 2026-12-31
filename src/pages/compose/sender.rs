@@ -1,8 +1,12 @@
 //! A delegated mailbox can have the same From address and identity as
 //! the last one. Only an explicit pick can move an existing draft to it.
 
-use fluxmail_proto::ServerSettings;
+use std::{collections::BTreeSet, rc::Rc};
 
+use fluxmail_proto::{AttachmentContent, Draft, MessageId, ServerSettings};
+use nsh_core::prelude::*;
+
+use super::AttachedFile;
 use crate::{
     mail_security::clean_invisible_text,
     store::{ComposeSender, Message, Store},
@@ -30,15 +34,85 @@ fn mailbox(settings: &ServerSettings) -> Option<String> {
     }
 }
 
+/// The stored message the engine reads this file from when the draft is
+/// saved or sent; staged files and typed bytes need none.
+fn stored_in(file: &AttachedFile) -> Option<MessageId> {
+    match &file.attachment.content {
+        AttachmentContent::Part { message, .. } | AttachmentContent::Message(message) => {
+            Some(*message)
+        }
+        AttachmentContent::Bytes(_) | AttachmentContent::Staged { .. } => None,
+    }
+}
+
+/// Which of the messages the draft leans on are no longer stored: another
+/// mailbox took their place.
+async fn missing(
+    store: Store,
+    quote: Signal<Option<Rc<Draft>>>,
+    files: Signal<Vec<AttachedFile>>,
+) -> Result<BTreeSet<MessageId>, Message> {
+    let mut wanted: BTreeSet<_> =
+        files.with_untracked(|files| files.iter().filter_map(stored_in).collect());
+    quote.with_untracked(|quote| {
+        if let Some(draft) = quote {
+            wanted.extend(draft.reply_of.into_iter().chain(draft.forward_of));
+        }
+    });
+    let mut gone = BTreeSet::new();
+    for message in wanted {
+        match store.message_summary(message).await {
+            Ok(_) => {}
+            Err(Message::NotFound) => {
+                gone.insert(message);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(gone)
+}
+
+/// Lets go of the messages `gone`: the quoted text stays, but it answers
+/// nothing any more, and the files read from them leave the draft.
+pub(super) fn let_go(
+    quote: Signal<Option<Rc<Draft>>>,
+    files: Signal<Vec<AttachedFile>>,
+    next: &ComposeSender,
+    gone: &BTreeSet<MessageId>,
+) {
+    let lost = |message: Option<MessageId>| message.is_some_and(|id| gone.contains(&id));
+    if quote.with_untracked(|quote| {
+        quote
+            .as_ref()
+            .is_some_and(|draft| lost(draft.reply_of) || lost(draft.forward_of))
+    }) {
+        quote.update(|quote| {
+            if let Some(draft) = quote {
+                let draft = Rc::make_mut(draft);
+                draft.reply_of = draft.reply_of.filter(|id| !gone.contains(id));
+                draft.forward_of = draft.forward_of.filter(|id| !gone.contains(id));
+                draft.account = next.account;
+                draft.identity = Some(next.identity);
+                draft.expected_sender = Some(next.address.to_string());
+            }
+        });
+    }
+    if files.with_untracked(|files| files.iter().any(|file| lost(stored_in(file)))) {
+        files.update(|files| files.retain(|file| !lost(stored_in(file))));
+    }
+}
+
 async fn confirm(
     store: Store,
     next: &ComposeSender,
-    attachments: usize,
+    quote: Signal<Option<Rc<Draft>>>,
+    files: Signal<Vec<AttachedFile>>,
     sources: Option<&str>,
-) -> Result<bool, Message> {
+) -> Result<Option<BTreeSet<MessageId>>, Message> {
     if !store.sender_current(next) {
         return Err(CHANGED);
     }
+    let gone = missing(store, quote, files).await?;
     let account = store
         .accounts()
         .into_iter()
@@ -52,10 +126,31 @@ async fn confirm(
     if let Some(name) = account.settings.as_ref().and_then(mailbox) {
         lines.push(name);
     }
-    lines.push(nsh_core::t!(
-        "compose.mailbox.preserve",
-        count = attachments
-    ));
+    let (kept, dropped) = files.with_untracked(|files| {
+        let dropped = files
+            .iter()
+            .filter(|file| stored_in(file).is_some_and(|id| gone.contains(&id)))
+            .map(|file| clean_invisible_text(&file.attachment.name).replace(char::is_control, " "))
+            .collect::<Vec<_>>();
+        (files.len() - dropped.len(), dropped)
+    });
+    lines.push(nsh_core::t!("compose.mailbox.preserve", count = kept));
+    if quote.with_untracked(|quote| {
+        quote.as_ref().is_some_and(|draft| {
+            draft
+                .reply_of
+                .or(draft.forward_of)
+                .is_some_and(|id| gone.contains(&id))
+        })
+    }) {
+        lines.push(nsh_core::t!("compose.mailbox.unlinked"));
+    }
+    if !dropped.is_empty() {
+        lines.push(nsh_core::t!(
+            "compose.mailbox.dropped",
+            files = dropped.join("\n")
+        ));
+    }
     if let Some(sources) = sources {
         lines.push(nsh_core::t!("compose.mailbox.sources", sources = sources));
     }
@@ -66,26 +161,28 @@ async fn confirm(
     )
     .await?
     {
-        return Ok(false);
+        return Ok(None);
     }
     // The confirmation may have outlived either the mailbox or the alias.
     if !store.compose_senders().await?.contains(next) {
         return Err(CHANGED);
     }
-    Ok(true)
+    Ok(Some(gone))
 }
 
+/// Asks to move the draft to `next`. `Some` is a yes, with the messages the
+/// draft has to [`let_go`] of.
 pub(super) async fn rebind(
     store: Store,
     next: &ComposeSender,
-    attachments: usize,
+    quote: Signal<Option<Rc<Draft>>>,
+    files: Signal<Vec<AttachedFile>>,
     sources: Option<&str>,
-) -> bool {
-    match confirm(store, next, attachments, sources).await {
-        Ok(confirmed) => confirmed,
-        Err(error) => {
+) -> Option<BTreeSet<MessageId>> {
+    confirm(store, next, quote, files, sources)
+        .await
+        .unwrap_or_else(|error| {
             store.report("compose.sender_refresh_failed", error);
-            false
-        }
-    }
+            None
+        })
 }

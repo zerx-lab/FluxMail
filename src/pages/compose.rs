@@ -17,7 +17,7 @@ mod templates;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -2526,7 +2526,7 @@ fn compose_editor_body(
         retired.get() || quote.with(|draft| draft.as_deref().is_some_and(Store::quote_needs_sender))
     });
     let change_sender = move |next: ComposeSender| {
-        let refreshed = resigned.with(|quotes| {
+        let mut refreshed = resigned.with(|quotes| {
             quotes.as_ref().map(|(written, unsigned)| {
                 if written.identity == Some(next.identity)
                     && written
@@ -2540,6 +2540,19 @@ fn compose_editor_body(
                 }
             })
         });
+        // An answer that let go of its original stays let go.
+        if let Some(draft) = &mut refreshed
+            && quote.with_untracked(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|current| current.reply_of.or(current.forward_of).is_none())
+            })
+            && draft.reply_of.or(draft.forward_of).is_some()
+        {
+            let draft = Rc::make_mut(draft);
+            draft.reply_of = None;
+            draft.forward_of = None;
+        }
         batch(|| {
             if refreshed.is_some() {
                 quote.set(refreshed);
@@ -2548,6 +2561,9 @@ fn compose_editor_body(
             mark_dirty();
         });
     };
+    // A pick outlives the menu row that was pressed, which goes as the menu
+    // closes, and belongs to the editor.
+    let editor = Owner::current();
     let select_sender = move |next: ComposeSender| {
         if editing_busy.get_untracked()
             || !store.sender_current(&next)
@@ -2556,35 +2572,54 @@ fn compose_editor_body(
             return;
         }
         let rebind = retired.get_untracked();
-        let (sources, count) =
-            attachments_sig.with_untracked(|files| (files::source_summary(files), files.len()));
-        if !rebind && sources.is_none() && requote.is_none() {
+        let sources = attachments_sig.with_untracked(|files| files::source_summary(files));
+        // A quote that let go of its original has nothing to be made from.
+        let linked = move |(message, _): &(fluxmail_proto::MessageId, QuoteKind)| {
+            quote.with_untracked(|draft| {
+                draft
+                    .as_ref()
+                    .is_none_or(|draft| draft.forward_of.or(draft.reply_of) == Some(*message))
+            })
+        };
+        if !rebind && sources.is_none() && requote.filter(linked).is_none() {
             change_sender(next);
             return;
         }
         let held = Held::new(requoting);
-        spawn(async move {
+        let pick = async move {
             let _held = held;
-            if rebind {
-                if !sender::rebind(store, &next, count, sources.as_deref()).await {
+            let gone = if rebind {
+                let Some(gone) =
+                    sender::rebind(store, &next, quote, attachments_sig, sources.as_deref()).await
+                else {
+                    return;
+                };
+                gone
+            } else {
+                if let Some(sources) = sources
+                    && !files::confirm_sender(store, &next, sources).await
+                {
                     return;
                 }
-            } else if let Some(sources) = sources
-                && !files::confirm_sender(store, &next, sources).await
-            {
-                return;
-            }
+                BTreeSet::new()
+            };
             let current = || store.sender_current(&next) && (rebind || !retired.get_untracked());
             if !current() {
                 return;
             }
+            let requote = requote
+                .filter(linked)
+                .filter(|(message, _)| !gone.contains(message));
             let Some((message, kind)) = requote else {
-                if rebind {
-                    // Saving under a new target must not replace or
-                    // discard a draft from the old mailbox.
-                    store.adopt_draft(compose, None);
-                }
-                change_sender(next);
+                batch(|| {
+                    if rebind {
+                        // Saving under a new target must not replace or
+                        // discard a draft from the old mailbox.
+                        store.adopt_draft(compose, None);
+                        sender::let_go(quote, attachments_sig, &next, &gone);
+                    }
+                    change_sender(next);
+                });
                 return;
             };
             let signature = next.identity;
@@ -2604,6 +2639,7 @@ fn compose_editor_body(
                 Ok(mut refreshed) => batch(|| {
                     if rebind {
                         store.adopt_draft(compose, None);
+                        sender::let_go(quote, attachments_sig, &next, &gone);
                     }
                     // Only the signature was requested above. The choice is
                     // explicit even when it happens to be the sole default.
@@ -2617,19 +2653,20 @@ fn compose_editor_body(
                 }),
                 Err(error) => store.report("compose.sender_refresh_failed", error),
             }
+        };
+        editor.run(|| {
+            spawn(pick);
         });
     };
     let sender_row = move || {
-        dynamic(move || {
-            sender_header_row(
-                store,
-                sender,
-                senders.get(),
-                choosing_sender.get(),
-                editing_busy,
-                select_sender,
-            )
-        })
+        sender_header_row(
+            store,
+            sender,
+            senders,
+            move || choosing_sender.get(),
+            editing_busy,
+            select_sender,
+        )
     };
 
     let recipients = fields.recipients();
@@ -3225,13 +3262,13 @@ fn sender_choices(store: Store, initial: Vec<ComposeSender>) -> Signal<Vec<Compo
 fn sender_header_row(
     store: Store,
     selected: Signal<ComposeSender>,
-    senders: Vec<ComposeSender>,
-    choosing: bool,
+    senders: Signal<Vec<ComposeSender>>,
+    choosing: impl Fn() -> bool + Copy + 'static,
     busy: Signal<bool>,
     select: impl Fn(ComposeSender) + Copy + 'static,
 ) -> impl IntoElement {
     let address = move || {
-        if choosing {
+        if choosing() {
             nsh_core::t!("compose.choose_sender").into()
         } else {
             selected.with(|sender| sender.address.clone())
@@ -3239,39 +3276,50 @@ fn sender_header_row(
     };
     let trigger =
         ui::header_field_trigger(address, tr("compose.choose_sender"), move || !busy.get());
-    let mut counts = HashMap::new();
-    let choices = senders
-        .into_iter()
-        .filter(|s| store.sender_current(s))
-        .collect::<Vec<_>>();
-    for choice in &choices {
-        *counts
-            .entry(choice.address.to_ascii_lowercase())
-            .or_insert(0_usize) += 1;
-    }
-    let control = ui::menu(trigger, false).children(choices.into_iter().map(|sender| {
-        let choice = sender.clone();
-        let address = sender.address.as_str();
-        let label = if counts
-            .get(&address.to_ascii_lowercase())
-            .is_some_and(|n| *n > 1)
-        {
-            format!(
-                "{address} · {}",
-                store.folder_account_address(sender.account)
-            )
-        } else {
-            address.to_owned()
-        };
-        ui::check_menu_item(
-            move || label.clone(),
-            move || !choosing && selected.with(|current| *current == choice),
-            move || {
-                if !busy.get_untracked() {
-                    select(sender.clone());
-                }
-            },
-        )
+    // Only the rows follow the accounts: a menu made again would close under
+    // the writer's press.
+    let control = ui::menu(trigger, false).child(dynamic(move || {
+        let choices = senders.with(|senders| {
+            senders
+                .iter()
+                .filter(|s| store.sender_current(s))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let mut counts = HashMap::new();
+        for choice in &choices {
+            *counts
+                .entry(choice.address.to_ascii_lowercase())
+                .or_insert(0_usize) += 1;
+        }
+        choices
+            .into_iter()
+            .map(|sender| {
+                let choice = sender.clone();
+                let address = sender.address.as_str();
+                let label = if counts
+                    .get(&address.to_ascii_lowercase())
+                    .is_some_and(|n| *n > 1)
+                {
+                    format!(
+                        "{address} · {}",
+                        store.folder_account_address(sender.account)
+                    )
+                } else {
+                    address.to_owned()
+                };
+                ui::check_menu_item(
+                    move || label.clone(),
+                    move || !choosing() && selected.with(|current| *current == choice),
+                    move || {
+                        if !busy.get_untracked() {
+                            select(sender.clone());
+                        }
+                    },
+                )
+                .into_element()
+            })
+            .collect::<Vec<_>>()
     }));
 
     ui::compose_header_row(tr("compose.from"), control, None)
@@ -3396,8 +3444,54 @@ mod tests {
     static TEMPLATES_FAIL: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    /// Lets one test change what its backend answers and announces. Each test
+    /// has its own, as `cargo test` runs them side by side.
+    struct Outside {
+        events: std::sync::Mutex<Option<async_channel::Sender<Event>>>,
+        /// Holds the identities back until the test drops the sender.
+        identities: std::sync::Mutex<Option<async_channel::Receiver<()>>>,
+        original_gone: std::sync::atomic::AtomicBool,
+        saved: std::sync::Mutex<Option<Draft>>,
+    }
+
+    impl Outside {
+        const fn new() -> Self {
+            Self {
+                events: std::sync::Mutex::new(None),
+                identities: std::sync::Mutex::new(None),
+                original_gone: std::sync::atomic::AtomicBool::new(false),
+                saved: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// The account now opens another mailbox.
+        fn move_account(&self) {
+            self.events
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .try_send(Event::AccountUpdated(gmail("moved@example.org")))
+                .unwrap();
+        }
+    }
+
+    static OPEN_MENU: Outside = Outside::new();
+    static MOVED_REPLY: Outside = Outside::new();
+
+    fn gmail(address: &str) -> Account {
+        Account {
+            id: AccountId::new(1),
+            display_name: "Ada".to_owned(),
+            address: EmailAddress::parse(address).unwrap(),
+            settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+            sync_interval_secs: None,
+        }
+    }
+
     struct GatedQuoteBackend {
         gate: Option<async_channel::Receiver<()>>,
+        outside: Option<&'static Outside>,
         staged: std::cell::RefCell<HashMap<String, Bytes>>,
         _events_sender: async_channel::Sender<Event>,
         events_receiver: async_channel::Receiver<Event>,
@@ -3406,33 +3500,37 @@ mod tests {
     impl Backend for GatedQuoteBackend {
         fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
             match query {
-                Query::Accounts => Box::pin(async {
-                    Ok(Response::Accounts(vec![Account {
-                        id: AccountId::new(1),
-                        display_name: "Ada".to_owned(),
-                        address: EmailAddress::parse("ada@example.org").unwrap(),
-                        settings: Some(ServerSettings::Gmail(GmailSettings::default())),
-                        sync_interval_secs: None,
-                    }]))
-                }),
-                Query::Identities => Box::pin(async {
-                    let identity = |id, address: &str| Identity {
-                        id: IdentityId::new(id),
-                        account: AccountId::new(1),
-                        name: "Ada".to_owned(),
-                        address: EmailAddress::parse(address).unwrap(),
-                        reply_to: None,
-                        signature: String::new(),
-                        signature_html: None,
-                        is_default: id == 1,
-                        remote_id: None,
-                        signature_position: Default::default(),
-                    };
-                    Ok(Response::Identities(vec![
-                        identity(1, "ada@example.org"),
-                        identity(2, "alias@example.org"),
-                    ]))
-                }),
+                Query::Accounts => {
+                    Box::pin(async { Ok(Response::Accounts(vec![gmail("ada@example.org")])) })
+                }
+                Query::Identities => {
+                    let gate = self
+                        .outside
+                        .and_then(|outside| outside.identities.lock().unwrap().clone());
+                    Box::pin(async move {
+                        if let Some(gate) = gate {
+                            match gate.recv().await {
+                                Ok(()) | Err(_) => {}
+                            }
+                        }
+                        let identity = |id, address: &str| Identity {
+                            id: IdentityId::new(id),
+                            account: AccountId::new(1),
+                            name: "Ada".to_owned(),
+                            address: EmailAddress::parse(address).unwrap(),
+                            reply_to: None,
+                            signature: String::new(),
+                            signature_html: None,
+                            is_default: id == 1,
+                            remote_id: None,
+                            signature_position: Default::default(),
+                        };
+                        Ok(Response::Identities(vec![
+                            identity(1, "ada@example.org"),
+                            identity(2, "alias@example.org"),
+                        ]))
+                    })
+                }
                 Query::Mailboxes => Box::pin(async { Ok(Response::Mailboxes(Vec::new())) }),
                 Query::SyncStates => Box::pin(async { Ok(Response::SyncStates(Vec::new())) }),
                 Query::Outbox => Box::pin(async { Ok(Response::Outbox(Vec::new())) }),
@@ -3499,6 +3597,15 @@ mod tests {
                     }]))
                 }),
                 Query::MessageSummary { id } => {
+                    if self.outside.is_some_and(|outside| {
+                        outside
+                            .original_gone
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        return Box::pin(async {
+                            Err(Failure::new(FailureKind::NotFound, "gone"))
+                        });
+                    }
                     let mut summary = crate::store::security_tests::setup_message();
                     summary.id = id;
                     Box::pin(async move { Ok(Response::MessageSummary(summary)) })
@@ -3522,8 +3629,16 @@ mod tests {
         }
 
         fn send(&self, command: fluxmail_proto::Command) -> BoxFuture<Result<(), Failure>> {
-            if let fluxmail_proto::Command::ReleaseStagedAttachment { token } = command {
-                self.staged.borrow_mut().remove(&token);
+            match command {
+                fluxmail_proto::Command::ReleaseStagedAttachment { token } => {
+                    self.staged.borrow_mut().remove(&token);
+                }
+                fluxmail_proto::Command::SaveDraft { draft, .. } => {
+                    if let Some(outside) = self.outside {
+                        *outside.saved.lock().unwrap() = Some(draft);
+                    }
+                }
+                _ => {}
             }
             Box::pin(async { Ok(()) })
         }
@@ -3538,15 +3653,20 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        open_backend(gate)
+        open_backend(gate, None)
     }
 
     fn open_backend(
         gate: Option<async_channel::Receiver<()>>,
+        outside: Option<&'static Outside>,
     ) -> BoxFuture<Result<SharedBackend, Failure>> {
         let (events_sender, events_receiver) = async_channel::unbounded();
+        if let Some(outside) = outside {
+            *outside.events.lock().unwrap() = Some(events_sender.clone());
+        }
         let backend = GatedQuoteBackend {
             gate,
+            outside,
             staged: std::cell::RefCell::default(),
             _events_sender: events_sender,
             events_receiver,
@@ -3608,21 +3728,68 @@ mod tests {
 
     #[component]
     fn RequoteProbe() -> impl IntoElement {
-        compose_probe(open_gated_backend)
+        compose_probe(open_gated_backend, requote_snapshot())
     }
 
     #[component]
     fn TemplatesProbe() -> impl IntoElement {
-        compose_probe(|| open_backend(None))
+        compose_probe(|| open_backend(None, None), requote_snapshot())
     }
 
-    fn compose_probe(open: fn() -> BoxFuture<Result<SharedBackend, Failure>>) -> impl IntoElement {
+    #[component]
+    fn OpenMenuProbe() -> impl IntoElement {
+        compose_probe(|| open_backend(None, Some(&OPEN_MENU)), requote_snapshot())
+    }
+
+    /// A reply with the original's quote, a file read from it and one of the
+    /// writer's own.
+    #[component]
+    fn MovedReplyProbe() -> impl IntoElement {
+        let original = MessageId::new(31);
+        let mut snapshot = requote_snapshot();
+        snapshot.prepared.quote = Some(Rc::new(Draft {
+            identity: Some(IdentityId::new(1)),
+            expected_sender: Some("ada@example.org".to_owned()),
+            reply_of: Some(original),
+            ..new_draft(ComposeId(1), AccountId::new(1))
+        }));
+        let file = |id, name: &str, content| AttachedFile {
+            id,
+            origin: AttachmentOrigin::Added,
+            attachment: NewAttachment {
+                name: name.to_owned(),
+                mime_type: "text/plain".to_owned(),
+                content_id: None,
+                content,
+            },
+            lease: None,
+            source_address: None,
+        };
+        snapshot.attachments = vec![
+            file(
+                1,
+                "original.txt",
+                AttachmentContent::Part {
+                    message: original,
+                    part: PartId("2".to_owned()),
+                },
+            ),
+            file(2, "own.txt", AttachmentContent::Bytes(Bytes(vec![1, 2, 3]))),
+        ];
+        snapshot.next_attachment_id = 3;
+        compose_probe(|| open_backend(None, Some(&MOVED_REPLY)), snapshot)
+    }
+
+    fn compose_probe(
+        open: fn() -> BoxFuture<Result<SharedBackend, Failure>>,
+        snapshot: ComposeSnapshot,
+    ) -> impl IntoElement {
         let store = Store::start(open);
         provide_context(store);
         provide_context(Extensions::new());
         let cache = ComposeTabCache::new(None, false);
         cache.open(1);
-        cache.save(1, Rc::new(requote_snapshot()));
+        cache.save(1, Rc::new(snapshot));
         let shown = signal(true);
         view()
             .child(when(
@@ -3687,6 +3854,71 @@ mod tests {
         drop(gate_sender);
     }
 
+    const CHOOSE: &str = "label:Choose sending account";
+    const ADA: &str = "role:menuitemradio[ada@example.org]";
+    const MOVED: &str = "text:/The sending mailbox changed/";
+
+    #[test]
+    fn the_from_menu_stays_open_while_the_senders_are_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            nsh_engine::EngineConfig::new(crate::configure_root(Root::of::<OpenMenuProbe>()));
+        config.data_dir = Some(dir.path().to_owned());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for(CHOOSE).unwrap();
+        let (answer, gate) = async_channel::bounded::<()>(1);
+        *OPEN_MENU.identities.lock().unwrap() = Some(gate);
+        OPEN_MENU.move_account();
+        app.wait_for(MOVED).unwrap();
+        app.press(CHOOSE).unwrap();
+        drop(answer);
+        app.wait_for(ADA).unwrap();
+    }
+
+    #[test]
+    fn a_reply_whose_original_left_with_its_mailbox_can_still_be_moved_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            nsh_engine::EngineConfig::new(crate::configure_root(Root::of::<MovedReplyProbe>()));
+        config.data_dir = Some(dir.path().to_owned());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for(CHOOSE).unwrap();
+        MOVED_REPLY
+            .original_gone
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        MOVED_REPLY.move_account();
+        app.wait_for(MOVED).unwrap();
+        app.answer_dialogs_myself();
+        app.press(CHOOSE).unwrap();
+        app.wait_for(ADA).unwrap();
+        app.press(ADA).unwrap();
+        app.wait_until("review the mailbox", Duration::from_secs(5), |screen| {
+            !screen.dialogs().is_empty()
+        })
+        .unwrap();
+        let detail = app.pending_dialog().unwrap().message.clone().unwrap();
+        assert!(detail.contains("sent as a new message"), "{detail}");
+        assert!(detail.contains("original.txt"), "{detail}");
+        assert!(detail.contains("attachments (1)"), "{detail}");
+        app.answer_dialog(nsh_testing::DialogAnswer::Press(
+            "Use this mailbox".to_owned(),
+        ))
+        .unwrap();
+        app.wait_for_gone(MOVED, Duration::from_secs(5)).unwrap();
+        app.press("role:button[More message actions]").unwrap();
+        app.press("role:menuitem[Save draft]").unwrap();
+        app.wait_until("save the draft", Duration::from_secs(5), |_| {
+            MOVED_REPLY.saved.lock().unwrap().is_some()
+        })
+        .unwrap();
+        let saved = MOVED_REPLY.saved.lock().unwrap().take().unwrap();
+        assert_eq!((saved.reply_of, saved.forward_of), (None, None));
+        assert_eq!(saved.identity, Some(IdentityId::new(1)));
+        assert_eq!(saved.expected_sender.as_deref(), Some("ada@example.org"));
+        let names: Vec<_> = saved.attachments.iter().map(|file| &file.name).collect();
+        assert_eq!(names, ["own.txt"]);
+    }
+
     #[test]
     fn trying_again_loads_the_templates_after_a_failure() {
         use std::sync::atomic::Ordering;
@@ -3728,7 +3960,7 @@ mod tests {
 
     #[component]
     fn ForwardSnapshotProbe() -> impl IntoElement {
-        let store = Store::start(|| open_backend(None));
+        let store = Store::start(|| open_backend(None, None));
         let extensions = Extensions::new();
         let finished = signal(false);
         effect(move || {

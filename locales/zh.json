@@ -1182,6 +1182,8 @@
   "compose.mailbox.primary": "JMAP 默认邮箱",
   "compose.mailbox.preserve": "\n将保留正文、收件人和附件（%{count} 个）。保存或发送时会使用此邮箱，请核对内容后再继续。",
   "compose.mailbox.sources": "\n来自这些邮箱的附件\n%{sources}",
+  "compose.mailbox.unlinked": "\n原邮件已不在此邮箱中。引用的内容会保留，但这封信将作为新邮件发送，不再是回复或转发。",
+  "compose.mailbox.dropped": "\n以下附件来自已不存在的邮件，将从草稿中移除\n%{files}",
   "compose.mailbox.use": "使用此邮箱",
   "compose.files.blocked": "安全检查后未添加 %{name}。",
   "compose.files.stage_failed": "无法暂存 %{name}，请检查可用存储空间后重试。",

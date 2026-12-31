@@ -1182,6 +1182,8 @@
   "compose.mailbox.primary": "Primary JMAP mailbox",
   "compose.mailbox.preserve": "\nThis keeps the text, recipients and attachments (%{count}). Saving or sending will use this mailbox. Review the contents before continuing.",
   "compose.mailbox.sources": "\nAttachments from mail\n%{sources}",
+  "compose.mailbox.unlinked": "\nThe original message is no longer in this mailbox. The quoted text stays, but this will be sent as a new message, not as a reply or forward.",
+  "compose.mailbox.dropped": "\nThese attachments came from mail that is gone and will be removed\n%{files}",
   "compose.mailbox.use": "Use this mailbox",
   "compose.files.blocked": "%{name} was not added after the security check.",
   "compose.files.stage_failed": "Couldn’t save a temporary copy of %{name}. Check available storage and try again.",
