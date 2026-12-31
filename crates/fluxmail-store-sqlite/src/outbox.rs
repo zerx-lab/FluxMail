@@ -648,13 +648,12 @@ pub(crate) fn set_uncertain(db: &DatabaseConnection, id: OutboxId) -> Result<(),
     })
 }
 
-/// Only the real local original and the submitting account can establish
-/// this link. Run in the transaction that removes the accepted queue row.
-pub(crate) fn remember_direct_reply(
+/// A person replying to an explicit local original. Keep this test the
+/// same for moving the source and for recording a completed submission.
+pub(crate) fn direct_reply(
     db: &impl ConnectionTrait,
     id: OutboxId,
-) -> Result<(), StorageError> {
-    use crate::entity::reply_delivery::{ActiveModel, Entity};
+) -> Result<Option<(MessageId, AccountId)>, StorageError> {
     // Most outgoing entries are not replies. Do not load their envelopes,
     // hidden copies or raw MIME as part of bookkeeping.
     let Some(row) = select()
@@ -664,17 +663,32 @@ pub(crate) fn remember_direct_reply(
         .one(db)
         .map_err(backend)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let entry = row.into_entry(Vec::new())?;
-    if let Some(fluxmail_proto::ReplySource::Original(original)) = entry.reply_source()
+    Ok(match entry.reply_source() {
+        Some(fluxmail_proto::ReplySource::Original(original)) => {
+            Some((original, entry.item.account))
+        }
+        _ => None,
+    })
+}
+
+/// Only the real local original and the submitting account can establish
+/// this link. Run in the transaction that removes the accepted queue row.
+pub(crate) fn remember_direct_reply(
+    db: &impl ConnectionTrait,
+    id: OutboxId,
+) -> Result<(), StorageError> {
+    use crate::entity::reply_delivery::{ActiveModel, Entity};
+    if let Some((original, sender)) = direct_reply(db, id)?
         && let Some(owner) = crate::messages::location(db, original)?
-        && owner.account != entry.item.account
+        && owner.account != sender
     {
         Entity::insert(ActiveModel {
             id: Set(id.get()),
             message_id: Set(original.get()),
-            account_id: Set(entry.item.account.get()),
+            account_id: Set(sender.get()),
         })
         .exec(db)
         .map_err(backend)?;
