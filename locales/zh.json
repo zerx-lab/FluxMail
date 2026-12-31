@@ -180,6 +180,7 @@
   "organizer.matches.previous": "上一张同号票据",
   "organizer.matches.next": "下一张同号票据",
   "organizer.matches.position": "同一账户 · 第 %{current} 张，共 %{count} 张",
+  "organizer.matches.invoices": "邮件 %{current}/%{messages} · 本封票据 %{invoice}/%{count}",
   "organizer.matches.failed": "无法核对同号票据。",
   "organizer.export_anyway": "仍然导出",
   "organizer.status_menu": "更新所选票据状态",

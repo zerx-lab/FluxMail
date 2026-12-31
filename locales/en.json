@@ -180,6 +180,7 @@
   "organizer.matches.previous": "Previous matching receipt",
   "organizer.matches.next": "Next matching receipt",
   "organizer.matches.position": "Same account · %{current} of %{count}",
+  "organizer.matches.invoices": "Email %{current}/%{messages} · Receipt %{invoice}/%{count}",
   "organizer.matches.failed": "Couldn’t check for matching receipts.",
   "organizer.export_anyway": "Export anyway",
   "organizer.status_menu": "Update selected receipt status",

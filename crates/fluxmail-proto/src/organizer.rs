@@ -797,6 +797,10 @@ pub struct OrganizerPage {
     /// Across all pages. A subscription counts as one row.
     pub rows: u32,
     pub messages: u32,
+    /// Active invoice lines across all matching messages for SameNumber.
+    /// The message cursor and row count remain independent of this total.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub matching_receipts: u32,
     pub bytes: u64,
     pub unknown_sizes: u32,
 }
