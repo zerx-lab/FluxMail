@@ -6244,6 +6244,38 @@ fn save_times(mut app: Headless, dir: &Path, phone: bool, from: &str) -> String 
 }
 
 #[test]
+fn two_offices_on_a_phone_share_both_local_times_but_no_calendar_details() {
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "Asia/Shanghai"), true);
+    press_option(&mut app, "role:switch[Compare working hours]");
+    app.clear("label:Other time zone").unwrap();
+    app.type_text("label:Other time zone", "Nowhere/Zone")
+        .unwrap();
+    app.wait_for("text:/^Enter a different time zone/").unwrap();
+    assert!(!has(&app, "role:button[/^Use Tuesday/]"));
+    app.clear("label:Other time zone").unwrap();
+    app.type_text("label:Other time zone", "Europe/London")
+        .unwrap();
+    press_option(
+        &mut app,
+        "role:button[/^Use Tuesday, Jan 1, 2030, 5:00 PM.*Europe.London.*9:00 AM/]",
+    );
+    press_option(
+        &mut app,
+        "role:button[/^Use Wednesday, Jan 2, 2030, 5:00 PM.*Europe.London.*9:00 AM/]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    let text = save_times(app, dir.path(), true, "ada@example.org");
+    assert_eq!(text.matches("Asia/Shanghai").count(), 2);
+    assert_eq!(text.matches("Europe/London").count(), 2);
+    assert!(text.contains("5:00 PM") && text.contains("UTC+08:00"));
+    assert!(text.contains("9:00 AM") && text.contains("UTC+00:00"));
+    assert!(text.contains("haven’t checked your calendar"));
+    assert!(stored(dir.path()).is_empty());
+}
+
+#[test]
 fn time_options_cross_weeks_and_share_only_the_reviewed_times_from_the_chosen_sender() {
     for phone in [false, true] {
         let dir = tempdir().unwrap();

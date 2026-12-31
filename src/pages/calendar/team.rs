@@ -173,6 +173,27 @@ fn clean(raw: &str) -> String {
 }
 
 /// Use the displayed occurrence, never its series start or recurrence ID.
+fn option_time(slot: &super::editor::free::Slot) -> Option<String> {
+    let local = meeting_time(slot.when)?;
+    let Some(other) = slot.other_time() else {
+        return Some(local);
+    };
+    Some(nsh_core::t!(
+        "calendar.offices.both",
+        zone = ui::local_zone().iana_name().unwrap_or("UTC"),
+        local = local,
+        other = other
+    ))
+}
+
+fn time_note(text: String, compared: bool) -> String {
+    if compared {
+        format!("{text}\n\n{}", nsh_core::t!("calendar.offices.disclosure"))
+    } else {
+        text
+    }
+}
+
 /// A whole day stays on its civil date. A clock change names both offsets.
 fn meeting_time(when: When) -> Option<String> {
     if when.all_day {

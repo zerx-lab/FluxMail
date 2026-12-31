@@ -1,5 +1,7 @@
 //! Finder for a timed event or calendar openings to suggest by mail.
 
+mod zones;
+
 use super::{
     CalendarOccurrence, Editing, Planner, When, Window, blocks, choice_field, local_date, model,
 };
@@ -47,17 +49,22 @@ impl Search {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(in super::super) struct Slot {
+    other: Option<jiff::tz::TimeZone>,
     pub(in super::super) when: When,
     gaps: (i64, i64),
 }
 
 impl Slot {
+    pub(in super::super) fn other_time(&self) -> Option<String> {
+        zones::time(self.other.as_ref()?, self.when)
+    }
+
     /// Mail can stay on the review step past the start of a slot, or
     /// while another event fills the meeting or either of its gaps.
     pub(in super::super) async fn available(
-        self,
+        &self,
         planner: Planner,
         original: When,
         owner: Owner,
@@ -67,19 +74,19 @@ impl Slot {
     }
 
     pub(in super::super) async fn available_to_offer(
-        self,
+        &self,
         planner: Planner,
         owner: Owner,
     ) -> Result<bool, Message> {
         self.recheck(planner, Search::Edit(None), owner).await
     }
 
-    pub(in super::super) fn upcoming(self, now: i64) -> bool {
+    pub(in super::super) fn upcoming(&self, now: i64) -> bool {
         self.fits(now, &[])
     }
 
     async fn recheck(
-        self,
+        &self,
         planner: Planner,
         search: Search,
         owner: Owner,
@@ -103,7 +110,7 @@ impl Slot {
         Ok(self.fits(now, &busy))
     }
 
-    fn fits(self, now: i64, busy: &[(i64, i64)]) -> bool {
+    fn fits(&self, now: i64, busy: &[(i64, i64)]) -> bool {
         first_free(
             (self.when.start, self.when.end),
             self.when.end.saturating_sub(self.when.start),
@@ -142,6 +149,7 @@ fn first_other(
 #[test]
 fn time_options_can_share_gaps_but_never_overlap_even_after_changing_duration() {
     let choice = |start, end| Slot {
+        other: None,
         when: When {
             start,
             end,
@@ -201,6 +209,7 @@ fn first_free(
 #[test]
 fn proposed_times_are_rechecked_with_both_gaps_and_the_current_clock() {
     let slot = Slot {
+        other: None,
         when: When {
             start: 900,
             end: 1800,
@@ -392,6 +401,7 @@ pub(in super::super) fn options(
 
 #[derive(Clone, PartialEq)]
 enum Answer {
+    Invalid(&'static str),
     Loading,
     Failed,
     Hidden,
@@ -411,6 +421,7 @@ fn panel(
     let day = move || anchor.get().max(planner.today.get());
     let weekends = signal(model::is_weekend(anchor.get_untracked()));
     let hours = signal(WORKDAY);
+    let offices = zones::Controls::new();
     let duration = signal(length);
     let expanded = signal(false);
     let before = signal(0_i64);
@@ -474,10 +485,20 @@ fn panel(
             Search::Options { picked, .. } => picked.get(),
             _ => Vec::new(),
         };
+        let pair = match offices.read() {
+            Ok(value) => value,
+            Err(key) => return Answer::Invalid(key),
+        };
         let times = (0..WEEK)
             .map(|offset| model::add_days(day(), offset))
-            .filter(|date| weekends.get() || !model::is_weekend(*date))
+            .filter(|date| pair.is_some() || weekends.get() || !model::is_weekend(*date))
             .filter_map(|date| {
+                if let Some(pair) = &pair {
+                    return pair
+                        .overlaps(date)
+                        .into_iter()
+                        .find_map(|span| first_other(span, length, now, &busy, gaps, &picked));
+                }
                 // Resolve each boundary on its own date. A day can have 23
                 // or 25 hours, and a multi-day block may span either change.
                 let span = (model::at_minute(date, from)?, model::at_minute(date, to)?);
@@ -498,6 +519,10 @@ fn panel(
             return;
         }
         choose(Slot {
+            other: untracked(|| offices.read())
+                .ok()
+                .flatten()
+                .map(|pair| pair.zone()),
             when,
             gaps: (before.get_untracked(), after.get_untracked()),
         });
@@ -537,28 +562,36 @@ fn panel(
             duration_text,
             locked,
         ))
-        .child(choices(
-            "calendar.free.hours",
-            [
-                WORKDAY,
-                (9 * 60, 12 * 60),
-                (13 * 60, 18 * 60),
-                (18 * 60, 22 * 60),
-                ALL_HOURS,
-            ],
-            hours,
-            hours_text,
-            locked,
+        .child(offices.fields(locked))
+        .child(when(
+            move || !offices.enabled.get(),
+            move || {
+                view()
+                    .gap_2()
+                    .child(choices(
+                        "calendar.free.hours",
+                        [
+                            WORKDAY,
+                            (9 * 60, 12 * 60),
+                            (13 * 60, 18 * 60),
+                            (18 * 60, 22 * 60),
+                            ALL_HOURS,
+                        ],
+                        hours,
+                        hours_text,
+                        locked,
+                    ))
+                    .child(
+                        ui::switch_row(
+                            "calendar.free.weekends",
+                            None,
+                            move || weekends.get(),
+                            move |next| weekends.set(next),
+                        )
+                        .disabled(locked),
+                    )
+            },
         ))
-        .child(
-            ui::switch_row(
-                "calendar.free.weekends",
-                None,
-                move || weekends.get(),
-                move |next| weekends.set(next),
-            )
-            .disabled(locked),
-        )
         .child(
             ui::compact_disclosure_button(
                 tr("calendar.team.gap.title"),
@@ -602,6 +635,7 @@ fn panel(
             },
         ))
         .child(dynamic(move || match answer.get() {
+            Answer::Invalid(key) => ui::note(tr(key)).into_element(),
             Answer::Loading => ui::loading_banner("calendar.free.loading").into_element(),
             Answer::Failed => {
                 ui::retry_state("calendar.load_failed", move || source.refetch()).into_element()
@@ -621,8 +655,21 @@ fn panel(
                 // At most seven buttons, one for each day in this week.
                 .children(times.into_iter().filter_map(move |when| {
                     let date = local_date(when.start)?;
-                    let extra = clock_change(when);
-                    let announced = extra.clone();
+                    let local = clock_change(when);
+                    let other = offices
+                        .read()
+                        .ok()
+                        .flatten()
+                        .and_then(|pair| zones::time(&pair.zone(), when));
+                    let extra = match (local.as_deref(), other.as_deref()) {
+                        (Some(here), Some(there)) => Some(format!("{here}\n{there}")),
+                        _ => other.clone().or_else(|| local.clone()),
+                    };
+                    let announced = local.unwrap_or_else(|| when.text());
+                    let announced = other.map_or_else(
+                        || announced.clone(),
+                        |remote| format!("{announced}, {remote}"),
+                    );
                     let button = ui::button(Variant::Outline, move || {
                         nsh_core::t!(
                             "calendar.free.option",
@@ -635,7 +682,7 @@ fn panel(
                         Some(SharedString::from(nsh_core::t!(
                             "calendar.free.use",
                             day = model::day_title(date),
-                            hours = announced.clone().unwrap_or_else(|| when.text())
+                            hours = announced.clone()
                         )))
                     })
                     .disabled(locked)

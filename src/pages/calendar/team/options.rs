@@ -79,7 +79,7 @@ impl Selection {
     fn picker(self, planner: Planner) -> impl IntoElement {
         let picked = computed(move || {
             self.choices
-                .with(|choices| choices.iter().map(|choice| choice.slot).collect())
+                .with(|choices| choices.iter().map(|choice| choice.slot.clone()).collect())
         });
         ui::dialog_body()
             .gap_2()
@@ -90,7 +90,7 @@ impl Selection {
                 self.review,
                 move || self.busy.get() || self.count() >= MAX,
                 move |slot| {
-                    let Some(time) = meeting_time(slot.when) else {
+                    let Some(time) = option_time(&slot) else {
                         self.error.set(Some(STALE));
                         return;
                     };
@@ -207,7 +207,7 @@ async fn conflicts(
     let now = ui::now_seconds().ok_or(STALE)?;
     for choice in choices {
         let when = choice.slot.when;
-        if !choice.slot.upcoming(now) || meeting_time(when).as_ref() != Some(&choice.time) {
+        if !choice.slot.upcoming(now) || option_time(&choice.slot).as_ref() != Some(&choice.time) {
             stale.push(when.start);
         }
     }
@@ -285,6 +285,10 @@ fn form(planner: Planner, snapshot: Rc<Sources>) -> impl IntoElement {
                 .join("\n");
             let subject = nsh_core::t!("calendar.team.options.subject");
             let text = nsh_core::t!("calendar.team.options.text", times = times);
+            let text = time_note(
+                text,
+                choices.iter().any(|item| item.slot.other_time().is_some()),
+            );
             batch(|| {
                 planner.meeting_mail.set(None);
                 nav.open_work_draft(from, Vec::new(), subject, text, Vec::new());
