@@ -145,18 +145,20 @@ impl Edit {
     /// must name that version, not a newer edit that happens to look similar.
     async fn receipt(mut self, store: crate::store::Store) -> Self {
         if let Some(task) = self.after.task.as_mut()
-            && (task.status == TaskStatus::Done)
-                != self
-                    .before
-                    .task
-                    .as_ref()
-                    .is_some_and(|t| t.status == TaskStatus::Done)
+            && (task.status == TaskStatus::Done) != (self.effective.0 == TaskStatus::Done)
             && let Ok(saved) = store.message_record(self.id).await
             && let Some(event) = saved.task.as_ref().and_then(|t| t.activity.last())
         {
             // Never adopt unrelated changes. The engine's normal optimistic
             // check will refuse undo if the rest of the record changed.
-            task.track_completion(self.before.task.as_ref(), event.at);
+            let inherited = MailTask {
+                status: self.effective.0,
+                ..MailTask::default()
+            };
+            task.track_completion(
+                Some(self.before.task.as_ref().unwrap_or(&inherited)),
+                event.at,
+            );
         }
         self
     }
@@ -366,12 +368,14 @@ pub(super) async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Messag
         if state.stopped() {
             break;
         }
-        if !current.items.iter().any(|row| edit.matches(row)) {
+        let Some(row) = current.items.iter().find(|row| edit.matches(row)) else {
             continue;
-        }
+        };
+        // Recheck inherited follow-up flags and reply reminders at the
+        // actual write, even if another row took a long time to save.
         match state
             .store
-            .save_record(edit.id, edit.before.clone(), edit.after.clone())
+            .set_selected_task(row.clone(), edit.after.task.clone())
             .await
         {
             Ok(()) => saved.push(edit.receipt(state.store).await),

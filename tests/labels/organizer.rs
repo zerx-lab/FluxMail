@@ -3092,6 +3092,54 @@ fn reschedule_preserves_versions_and_rejects_a_stale_picker() {
 }
 
 #[test]
+fn reopening_a_server_completion_and_undoing_it_restores_the_implicit_flag() {
+    use fluxmail_proto::{FollowUp, MessageRecord, TaskStatus};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let who = account(&mut db, "ada@example.org", false);
+    let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+    let id = db
+        .insert_messages(inbox, vec![message(1, "Completed contract")])
+        .unwrap()
+        .added
+        .remove(0)
+        .id;
+    let flag = FollowUp {
+        due: None,
+        completed: Some(1000),
+    };
+    db.set_follow_ups(&[(id, Some(flag))]).unwrap();
+    drop(db);
+
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for("role:button[Filter messages]").unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[Completed]").unwrap();
+    let select = "id:organizer-rows >> label:Select Completed contract";
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    app.press("role:button[Reopen]").unwrap();
+    let undo = "role:button[Undo changes (1)]";
+    app.wait_for(undo).unwrap();
+    let db = SqliteStorage::open(&path).unwrap();
+    let task = db.message_record(id).unwrap().unwrap().task.unwrap();
+    assert_eq!(task.status, TaskStatus::Open);
+    assert!(matches!(task.activity.as_slice(), [event] if !event.done && event.at > 1000));
+
+    app.press(undo).unwrap();
+    app.wait_for(select).unwrap();
+    assert_eq!(
+        db.message_record(id).unwrap(),
+        Some(MessageRecord::default())
+    );
+    assert_eq!(db.summaries(&[id]).unwrap().remove(0).follow_up, Some(flag));
+}
+
+#[test]
 fn clearing_local_dates_skips_server_flags_without_a_local_task() {
     use fluxmail_proto::{FollowUp, MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();
@@ -3183,6 +3231,9 @@ fn undo_completion_from_an_empty_page_preserves_reminders() {
     app.press("role:button[Mark complete]").unwrap();
     app.wait_for_gone(ROWS, GONE).unwrap();
     assert!(db.next_task_reminder().unwrap().is_none());
+    // The last row disappears on the engine event. The batch still has
+    // to read the exact recorded transition before it can offer undo.
+    app.wait_for("role:button[Undo changes (2)]").unwrap();
     app.press("role:button[Undo changes (2)]").unwrap();
     app.wait_for("Follow-ups restored · 2.").unwrap();
     app.wait_for("id:organizer-rows >> text:Train receipt")

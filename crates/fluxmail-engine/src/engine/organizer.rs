@@ -29,6 +29,33 @@ fn same_task_source(current: &OrganizerItem, shown: &OrganizerItem) -> bool {
         && current.record == shown.record
 }
 
+/// When a follow-up becomes a local task, its previous state may come
+/// from a server flag. A pending or fired reply reminder takes precedence
+/// over the flag. Neither kind of reminder represents completed work.
+fn inherited_completion(
+    storage: &dyn crate::Storage,
+    id: MessageId,
+    selection: Option<&OrganizerItem>,
+) -> Result<bool, Error> {
+    if let Some(row) = selection {
+        // same_task_source checked both fields under this write lock.
+        return Ok(row.reminder.is_none()
+            && row
+                .message
+                .follow_up
+                .is_some_and(|flag| flag.completed.is_some()));
+    }
+    let message = storage
+        .summaries(&[id])?
+        .into_iter()
+        .next()
+        .ok_or(Error::MessageNotFound(id))?;
+    Ok(message
+        .follow_up
+        .is_some_and(|flag| flag.completed.is_some())
+        && storage.reminded_messages(&[id])?.is_empty())
+}
+
 impl Engine {
     pub(super) fn organizer(&self, mut query: OrganizerQuery) -> Result<OrganizerPage, Error> {
         query.limit = query.limit.min(Self::MAX_PAGE_SIZE);
@@ -245,7 +272,13 @@ impl Engine {
             // Older clients can reorder versions without a journal. Lacking
             // original positions, never infer a completion from a promotion.
             if !changed_versions || current.other_tasks.is_empty() {
-                task.track_completion(current.task.as_ref(), now);
+                let inherited = (current.task.is_none()
+                    && inherited_completion(&*storage, id, selection)?)
+                .then(|| MailTask {
+                    status: TaskStatus::Done,
+                    ..MailTask::default()
+                });
+                task.track_completion(current.task.as_ref().or(inherited.as_ref()), now);
             }
         }
         let record = &proposed;
@@ -521,6 +554,136 @@ mod tests {
     use super::*;
     use crate::testing::{Fixture, manual_sync};
     use fluxmail_proto::{Command, Expense, ExpenseStatus, MailboxRole, TaskStatus};
+
+    #[test]
+    fn review_probe_project_tag_should_not_backdate_server_task() {
+        use crate::Storage;
+        use fluxmail_proto::{FollowUp, ReplyReminder, TaskActivity, TaskFilter};
+        let fx = Fixture::new();
+        fx.clock.set(3_500_000);
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "Inbox", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Contract", 1).id;
+        fx.storage
+            .clone()
+            .set_follow_ups(&[(
+                id,
+                Some(FollowUp {
+                    due: None,
+                    completed: Some(1000),
+                }),
+            )])
+            .unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let row = fx
+            .storage
+            .organizer(&OrganizerQuery::selected_tasks(account, vec![id]))
+            .unwrap()
+            .items
+            .pop()
+            .unwrap();
+        assert!(row.record.task.is_none());
+        assert_eq!(
+            row.message.follow_up.as_ref().unwrap().completed,
+            Some(1000)
+        );
+        let task = MailTask {
+            status: TaskStatus::Done,
+            project: "Procurement".into(),
+            ..Default::default()
+        };
+        engine.set_selected_task(&row, Some(task)).unwrap();
+        let current = engine.message_record(id).unwrap().task.unwrap();
+        assert!(
+            !current.active_during(3_499_999, 3_500_001),
+            "Project-only edit has false completion: {:?}",
+            current.activity
+        );
+
+        assert!(current.activity.is_empty());
+        let report = || {
+            let mut query = OrganizerQuery::selected_tasks(account, vec![id]);
+            query.view = OrganizerView::TeamTasks {
+                filter: TaskFilter::Week {
+                    start: 3_499_999,
+                    end: 3_500_001,
+                },
+                project: Some("Procurement".into()),
+                person: None,
+            };
+            engine.organizer(query).unwrap().rows
+        };
+        assert_eq!(report(), 0);
+
+        // Undoing the first assignment returns to the implicit server flag.
+        let assigned = engine.message_record(id).unwrap();
+        engine
+            .set_message_record(id, &assigned, &row.record)
+            .unwrap();
+        let mut edited = assigned.clone();
+        edited.task.as_mut().unwrap().status = TaskStatus::Open;
+        engine.set_message_record(id, &row.record, &edited).unwrap();
+        let reopened = engine.message_record(id).unwrap();
+        assert_eq!(
+            reopened.task.as_ref().unwrap().activity,
+            [TaskActivity {
+                at: 3_500_000,
+                done: false
+            }]
+        );
+        assert_eq!(report(), 1);
+
+        // A local open task now wins over the original completed flag.
+        engine.set_message_record(id, &reopened, &assigned).unwrap();
+        let closed = engine.message_record(id).unwrap();
+        assert_eq!(
+            closed.task.as_ref().unwrap().activity,
+            [
+                TaskActivity {
+                    at: 3_500_000,
+                    done: false
+                },
+                TaskActivity {
+                    at: 3_500_000,
+                    done: true
+                },
+            ]
+        );
+        engine.set_message_record(id, &closed, &row.record).unwrap();
+
+        for fired in [false, true] {
+            fx.storage
+                .clone()
+                .put_reply_reminder(&ReplyReminder {
+                    message: id,
+                    account,
+                    due: 3_600_000,
+                    fired,
+                })
+                .unwrap();
+            // The original selection predates this reminder.
+            assert!(matches!(
+                engine.set_selected_task(&row, assigned.task.clone()),
+                Err(Error::RecordChanged)
+            ));
+            engine
+                .set_message_record(id, &row.record, &assigned)
+                .unwrap();
+            let completed = engine.message_record(id).unwrap();
+            assert_eq!(
+                completed.task.as_ref().unwrap().activity,
+                [TaskActivity {
+                    at: 3_500_000,
+                    done: true
+                }]
+            );
+            engine
+                .set_message_record(id, &completed, &row.record)
+                .unwrap();
+        }
+    }
 
     #[test]
     fn completion_and_reopening_use_engine_time_and_keep_unknown_history_unknown() {
