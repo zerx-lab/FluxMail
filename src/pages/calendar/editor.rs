@@ -1672,6 +1672,24 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 .into_element()
         }
     });
+    let series_zone = {
+        let event_zone = edit
+            .event()
+            .filter(|event| event.recurrence.is_some() && !is_local(&event.start))
+            .map(|event| {
+                zone_of(&event.start)
+                    .iana_name()
+                    .unwrap_or("UTC")
+                    .to_owned()
+            });
+        computed(move || {
+            if all_day.get() {
+                None
+            } else {
+                event_zone.clone()
+            }
+        })
+    };
     let first_day = {
         let edit = Rc::clone(&edit);
         computed(move || {
@@ -1852,7 +1870,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                     repeat,
                     count,
                     until,
-                    start,
+                    series_zone,
                     kept: kept_repeat,
                 };
                 controls.options(first_day, locked, edited, align)

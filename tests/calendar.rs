@@ -4593,6 +4593,51 @@ fn biweekly_meetings_validate_the_count_and_keep_it_through_a_series_edit() {
 }
 
 #[test]
+fn a_foreign_series_can_end_on_its_own_first_date_even_when_it_is_already_tomorrow_here() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    let evening = |hour: i64| EventTime {
+        zone: EventZone::Named("America/New_York".to_owned()),
+        ..at(7 * 24 + hour)
+    };
+    let original = db
+        .insert_calendar_event(&CalendarEvent {
+            start: evening(2),
+            end: evening(3),
+            ..series(own, "Late review", 0, "FREQ=WEEKLY;BYDAY=MO,TH")
+        })
+        .unwrap();
+    drop(db);
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "Asia/Shanghai");
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let call = "role:button[10:00 AM – 11:00 AM, Late review, Personal, Tuesday, Jan 8, 2030]";
+    edit(&mut app, call);
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("Weekdays and the end date use America/New_York. The preview shows local times.")
+        .unwrap();
+    press_option(&mut app, "label:End date");
+    let date = "role:button[2030-01-07]";
+    assert!(app.screen().enabled(date).unwrap());
+    app.press(date).unwrap();
+    app.wait_for("text:/^Tuesday, Jan 8, 2030, 10:00 AM/")
+        .unwrap();
+    save(&mut app);
+    drop(app);
+    let saved = database(dir.path())
+        .calendar_event(original.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.start, original.start);
+    assert_eq!(
+        saved.recurrence.as_deref(),
+        Some("FREQ=WEEKLY;BYDAY=MO,TH;UNTIL=20300108T045959Z")
+    );
+}
+
+#[test]
 fn selected_weekdays_preview_and_keep_the_last_day_through_a_series_edit() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());

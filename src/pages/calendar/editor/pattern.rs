@@ -159,7 +159,7 @@ pub(super) struct Controls {
     pub(super) repeat: Signal<Repeat>,
     pub(super) count: Signal<String>,
     pub(super) until: Signal<Option<i64>>,
-    pub(super) start: Signal<Option<i64>>,
+    pub(super) series_zone: Memo<Option<String>>,
     pub(super) kept: bool,
 }
 
@@ -308,6 +308,14 @@ impl Controls {
         view()
             .gap_3()
             .child(self.selector(day, locked, edited))
+            .child(dynamic(move || {
+                if !enabled() {
+                    return None;
+                }
+                self.series_zone
+                    .get()
+                    .map(|zone| ui::note(nsh_core::t!("calendar.pattern.zone", zone = zone)))
+            }))
             .child(when(
                 move || matches!(self.repeat.get(), Repeat::WeeklyOn(_)),
                 move || self.days(locked, edited),
@@ -358,7 +366,9 @@ impl Controls {
                         .clearable()
                         .date_only(|| true)
                         .past()
-                        .after(move || self.start.get())
+                        // Weekdays and UNTIL belong to the series, even
+                        // if the local clock already says tomorrow.
+                        .after(move || day.get().and_then(|d| model::at_hour(d, 12)))
                         .disabled(move || locked() || self.count.with(|s| !s.trim().is_empty()))
                         .on_edit(edited),
                     )
