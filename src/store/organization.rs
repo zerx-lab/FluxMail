@@ -4,11 +4,12 @@
 
 use std::collections::BTreeSet;
 
-use fluxmail_proto::{Account, AccountId, Draft, EmailAddress};
+use fluxmail_proto::{Account, AccountId, Draft, EmailAddress, ServerSettings};
 use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use super::{Message, Store, mailbox_scope::MailboxKey};
+use super::{Message, Store};
 
 const KEY: &str = "fluxmail.organization_domains";
 const MAX_DOMAINS: usize = 64;
@@ -77,12 +78,36 @@ fn recipient_domain(address: &str) -> Option<String> {
     domain_key(email.as_str().split_once('@')?.1)
 }
 
+/// Whose list this is. Editing an IMAP or POP3 server's host, port, security
+/// or username still opens the same address's mail, so only the address tells
+/// such accounts apart; a delegated Graph or JMAP mailbox has its own list.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Owner(AccountId, String);
+
+impl Owner {
+    fn of(account: &Account) -> Self {
+        let mailbox = match account.settings {
+            Some(ServerSettings::Imap(_) | ServerSettings::Pop3(_)) => {
+                format!("server:{:x}", Sha256::digest(account.address.as_str()))
+            }
+            _ => account.mailbox_fingerprint(),
+        };
+        Self(account.id, mailbox)
+    }
+
+    fn present(&self, accounts: &[Account]) -> bool {
+        accounts
+            .iter()
+            .any(|account| account.id == self.0 && Self::of(account) == *self)
+    }
+}
+
 /// What was checked, before a confirmation dialog or an async send. Also
 /// record the mailbox while reminders are off so a newly enabled reminder
 /// or a switch of delegated mailbox cannot be missed.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RecipientPolicy {
-    mailbox: MailboxKey,
+    mailbox: Owner,
     pub(crate) domains: Domains,
 }
 
@@ -136,7 +161,7 @@ impl RecipientPolicy {
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Book(Vec<(MailboxKey, Domains)>);
+pub(super) struct Book(Vec<(Owner, Domains)>);
 
 impl Book {
     pub(super) fn load() -> Self {
@@ -152,7 +177,7 @@ impl Book {
     }
 
     fn policy(&self, account: &Account) -> RecipientPolicy {
-        let mailbox = MailboxKey::of(account);
+        let mailbox = Owner::of(account);
         let domains = self
             .0
             .iter()
@@ -223,7 +248,10 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluxmail_proto::{Correspondent, GraphSettings, ServerSettings};
+    use fluxmail_proto::{
+        Auth, Correspondent, Endpoint, GraphSettings, ImapSettings, Pop3Retention, Pop3Settings,
+        Security,
+    };
 
     fn account(id: i64, delegated: &str) -> Account {
         Account {
@@ -316,6 +344,61 @@ mod tests {
         }
         restored.update(&on, Domains::default());
         assert!(restored.0.is_empty());
+    }
+
+    #[test]
+    fn editing_a_mail_server_keeps_its_domain_list() {
+        let endpoint = |host: &str, port, security| Endpoint {
+            host: host.into(),
+            port,
+            security,
+        };
+        let server = |incoming: Endpoint, username: &str| Account {
+            settings: Some(ServerSettings::Imap(ImapSettings {
+                incoming,
+                outgoing: endpoint("smtp.example.org", 465, Security::Tls),
+                username: username.into(),
+                auth: Auth::Password,
+                sieve: None,
+            })),
+            ..account(8, "sales@example.org")
+        };
+        let before = server(
+            endpoint("mail.example.org", 143, Security::StartTls),
+            "person",
+        );
+        let mut book = Book::default();
+        let off = book.policy(&before);
+        book.update(&off, Domains::parse("example.org").unwrap());
+        // A restart reads the list before it learns how the server is set now.
+        let restored: Book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        let on = restored.policy(&before);
+        let secured = server(endpoint("mail.example.org", 993, Security::Tls), "person");
+        let renamed = server(
+            endpoint("imap.example.net", 993, Security::Tls),
+            "person@example.org",
+        );
+        let downloading = Account {
+            settings: Some(ServerSettings::Pop3(Pop3Settings {
+                incoming: endpoint("pop.example.org", 995, Security::Tls),
+                outgoing: endpoint("smtp.example.org", 465, Security::Tls),
+                username: "person".into(),
+                auth: Auth::Password,
+                retention: Pop3Retention::Keep,
+                sieve: None,
+            })),
+            ..account(8, "sales@example.org")
+        };
+        for edited in [secured, renamed, downloading] {
+            assert!(on.mailbox.present(std::slice::from_ref(&edited)));
+            assert!(restored.policy(&edited) == on);
+        }
+        let other = Account {
+            address: EmailAddress::parse("other@example.org").unwrap(),
+            ..before
+        };
+        assert!(!on.mailbox.present(std::slice::from_ref(&other)));
+        assert_eq!(restored.policy(&other).domains.count(), 0);
     }
 
     #[test]
