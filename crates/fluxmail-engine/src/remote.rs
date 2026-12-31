@@ -143,6 +143,21 @@ pub trait MailSession: Send {
         count: u32,
     ) -> Result<Vec<Uid>, RemoteError>;
 
+    /// Like [Self::search_newest]. A session that pages the search checks
+    /// whether the caller is still waiting before sending another command.
+    /// The engine discards the answer once the caller stops waiting.
+    fn search_newest_while(
+        &mut self,
+        criteria: &SearchCriteria,
+        count: u32,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<Vec<Uid>, RemoteError> {
+        if !waiting() {
+            return Ok(Vec::new());
+        }
+        self.search_newest(criteria, count)
+    }
+
     /// The envelopes of the newest `count` messages of the selected mailbox
     /// that match `criteria`, uid ascending, in one round trip and without
     /// a uid list in either direction: the server saves the hits of a

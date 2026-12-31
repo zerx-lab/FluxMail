@@ -43,6 +43,25 @@ fn a_refused_lsub_or_namespace_costs_only_that_feature() {
 }
 
 #[test]
+fn abandoning_an_imap_search_skips_the_next_message_limit_window() {
+    let steps = vec![
+        expect(
+            "UID SEARCH ALL",
+            "* SEARCH 104\r\n<TAG> OK [MESSAGELIMIT 1 104] Partial\r\n",
+        ),
+        answered("UID SEARCH ALL", "* SEARCH 105\r\n"),
+    ];
+    after_login_with("MESSAGELIMIT=1", steps, |session| {
+        let criteria = fluxmail_proto::SearchCriteria::default();
+        let first = std::cell::Cell::new(true);
+        session
+            .search_newest_while(&criteria, 2, &|| first.replace(false))
+            .unwrap();
+        assert_eq!(session.search_newest(&criteria, 2).unwrap(), [105]);
+    });
+}
+
+#[test]
 fn a_message_limit_is_paged_through_from_the_highest_uid_down() {
     let fetch = |set: &str| format!("UID FETCH {set} {ENVELOPE_QUERY}");
     let steps = vec![
