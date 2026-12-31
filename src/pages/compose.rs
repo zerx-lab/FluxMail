@@ -1669,8 +1669,9 @@ fn compose_editor_body(
     let tab_title = session.title;
     let compose = session.compose;
     let quote = fields.quote;
-    let replies = replies::Replies::watch(store, compose, quote, session.reply_history);
     let cache = session.cache;
+    let owner = cache.map_or_else(Owner::current, |cache| cache.owner_of(compose.0));
+    let replies = replies::Replies::watch(store, compose, quote, session.reply_history, owner);
     let senders = sender_choices(store, prepared.senders);
     let sender = fields.sender;
     // The selected sender belongs to the writer's snapshot. Refreshing

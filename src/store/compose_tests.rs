@@ -35,6 +35,7 @@ use crate::{
 
 const ACCOUNT: AccountId = AccountId::new(1);
 const ORIGINAL: MessageId = MessageId::new(42);
+const OTHER_ORIGINAL: MessageId = MessageId::new(43);
 const ADA: &str = "ada@example.org";
 const GRACE: &str = "grace@example.org";
 const FINGERPRINT: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
@@ -310,16 +311,18 @@ impl Backend for Scripted {
                 Response::MessageBody(body)
             }
             Query::MessageSummary { id }
-                if id != ORIGINAL && self.fail_next_draft_lookup.take() =>
+                if !matches!(id, ORIGINAL | OTHER_ORIGINAL)
+                    && self.fail_next_draft_lookup.take() =>
             {
                 return Box::pin(ready(unavailable()));
             }
             Query::MessageSummary { id }
-                if id == ORIGINAL || self.drafts.borrow().contains(&id.get()) =>
+                if matches!(id, ORIGINAL | OTHER_ORIGINAL)
+                    || self.drafts.borrow().contains(&id.get()) =>
             {
                 let mut summary = security_tests::setup_message();
                 summary.id = id;
-                summary.flags.draft = id != ORIGINAL;
+                summary.flags.draft = !matches!(id, ORIGINAL | OTHER_ORIGINAL);
                 Response::MessageSummary(summary)
             }
             Query::EditableDraft { compose, .. } => {
@@ -476,6 +479,12 @@ impl Backend for Scripted {
                 self.tell(draft_told("send", &draft, replaces));
                 Ok(())
             }
+            Command::SendWithUndo {
+                draft, replaces, ..
+            } => {
+                self.tell(draft_told("hold", &draft, replaces));
+                Ok(())
+            }
             Command::SendLater {
                 draft,
                 replaces,
@@ -575,6 +584,10 @@ thread_local! {
 }
 
 fn composer(case: Case) -> impl IntoElement {
+    composer_in(case, false)
+}
+
+fn composer_in(case: Case, workbench: bool) -> impl IntoElement {
     let told = signal(Vec::new());
     let engine = Scripted::new(case, told);
     ENGINE.set(Some(Rc::clone(&engine)));
@@ -652,6 +665,19 @@ fn composer(case: Case) -> impl IntoElement {
     });
 
     let open = signal(true);
+    if workbench {
+        ui::provide_today();
+        pages::ensure_compose_cache(nav);
+        pages::provide_book();
+        pages::provide_label_dialogs();
+        pages::provide_export_dialog();
+        nav.open_compose(ComposeRequest::Reply(ORIGINAL, None));
+        on_host_event("another-draft", move |value| match value.as_str() {
+            Some("new") => nav.open_compose(ComposeRequest::New),
+            Some("reply") => nav.open_compose(ComposeRequest::Reply(OTHER_ORIGINAL, None)),
+            _ => panic!("unexpected draft"),
+        });
+    }
     if case.edits.is_some() {
         let asked = stored(false);
         effect(move || {
@@ -686,15 +712,25 @@ fn composer(case: Case) -> impl IntoElement {
                     told => format!("Told: {}", told.join(", ")),
                 })
             }))
-            .child(when(
-                move || open.get() && store.load() == Load::Ready && request().is_some(),
-                move || match untracked(request) {
-                    Some(request) => {
-                        pages::compose_standalone(request, move || open.set(false)).into_element()
-                    }
-                    None => view().into_element(),
-                },
-            ))
+            .child(if workbench {
+                when(
+                    move || store.load() == Load::Ready,
+                    pages::workbench_surface,
+                )
+                .into_element()
+            } else {
+                when(
+                    move || open.get() && store.load() == Load::Ready && request().is_some(),
+                    move || match untracked(request) {
+                        Some(request) => {
+                            pages::compose_standalone(request, move || open.set(false))
+                                .into_element()
+                        }
+                        None => view().into_element(),
+                    },
+                )
+                .into_element()
+            })
             .child(ui::notification_layer(store.notifications(), None))
     };
     if is_desktop() {
