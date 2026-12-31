@@ -67,7 +67,8 @@ pub(super) fn fixture(store: Store) {
     });
 }
 
-pub(super) fn before_page() {
+pub(super) fn before_page(query: &fluxmail_proto::OrganizerQuery) {
+    claims::before_page(query);
     if let Some(store) = SWITCH.take() {
         store.apply(Event::AccountUpdated(mailbox("second", "Ada")));
     }

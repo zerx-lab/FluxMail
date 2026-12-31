@@ -6,9 +6,13 @@ use fluxmail_proto::{
     Expense, Failure, FailureKind, OutboxId, OutboxItem, OutboxKind, OutboxState,
 };
 
+mod month;
+pub(super) use month::before_page;
+
 static CHECKED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn fixture(store: Store) {
+    month::fixture(store);
     on_host_event("verify-reimbursement-log", move |_| {
         store.run_operation(async move {
             verify(store).await;

@@ -1,10 +1,10 @@
 //! A month is independent of the checks on the visible 50-message page.
 //! Only a complete read of the same account, rechecked before use, may
 //! become a claim. Receipt dates here are the dates of the source mail.
-use std::{collections::HashSet, rc::Rc};
+use std::{cell::Cell, collections::HashSet, rc::Rc};
 
 use fluxmail_proto::{
-    AccountId, ExpenseFilter, ExpenseStatus, OrganizerItem, OrganizerQuery, OrganizerView,
+    AccountId, Event, ExpenseFilter, ExpenseStatus, OrganizerItem, OrganizerQuery, OrganizerView,
 };
 use nsh_core::prelude::*;
 
@@ -20,6 +20,7 @@ use crate::{
     ui::{self, ButtonSize, Variant},
 };
 
+const PAGE: u16 = 250;
 const LIMIT: usize = 10_000;
 const CHANGED: Message = Message::Label("organizer.matches.changed");
 const PARTIAL: Message = Message::Label("finance.month.incomplete");
@@ -67,7 +68,7 @@ impl Request {
             view: OrganizerView::Expenses(ExpenseFilter::All),
             text: String::new(),
             dated: Some(month.range),
-            limit: 250,
+            limit: u32::from(PAGE),
             after: None,
         };
         let mut seen = HashSet::new();
@@ -134,7 +135,7 @@ impl Request {
             raw,
             records,
         });
-        if report.raw.len() > 250 {
+        if report.paged() {
             report.check(store).await?;
         }
         Ok(report)
@@ -148,7 +149,53 @@ pub(super) struct Report {
     records: Vec<OrganizerItem>,
 }
 
+/// Mail list revisions are coalesced during a burst. Watch source edits
+/// separately so a second edit during the one retry cannot go unnoticed.
+/// A dropped resource must release its observer even if a page is in flight.
+struct PageWatch {
+    store: Store,
+    token: u64,
+    edited: Rc<Cell<bool>>,
+}
+
+impl PageWatch {
+    fn new(store: Store, report: &Report) -> Self {
+        let account = report.request.account;
+        let ids: HashSet<_> = report.raw.iter().map(|row| row.message.id).collect();
+        let edited = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&edited);
+        let token = store.subscribe_events(move |event| {
+            let touched = match event {
+                // A receipt outside this month can change the reviewed
+                // duplicate counts. This event carries no account or number.
+                Event::MessageRecordChanged { .. } => true,
+                Event::MessageRecordsImported { account: owner } => *owner == account,
+                Event::MessagesRemoved { ids: gone } => gone.iter().any(|id| ids.contains(id)),
+                _ => false,
+            };
+            if touched {
+                flag.set(true);
+            }
+        });
+        Self {
+            store,
+            token,
+            edited,
+        }
+    }
+}
+
+impl Drop for PageWatch {
+    fn drop(&mut self) {
+        self.store.unsubscribe_event(self.token);
+    }
+}
+
 impl Report {
+    fn paged(&self) -> bool {
+        self.raw.len() > usize::from(PAGE)
+    }
+
     pub(super) fn available(&self, store: Store) -> bool {
         self.request.available(store)
     }
@@ -170,6 +217,24 @@ impl Report {
     }
 
     pub(super) async fn check(&self, store: Store) -> Result<(), Message> {
+        if !self.paged() {
+            return self.compare(store).await;
+        }
+        let revision = untracked(|| store.mail_revision());
+        let watch = PageWatch::new(store, self);
+        self.compare(store).await?;
+        if watch.edited.replace(false) || untracked(|| store.mail_revision()) != revision {
+            // Page one can change while we await page two. Do one more
+            // comparison, without letting unrelated mail restart it again.
+            self.compare(store).await?;
+            if watch.edited.get() {
+                return Err(CHANGED);
+            }
+        }
+        Ok(())
+    }
+
+    async fn compare(&self, store: Store) -> Result<(), Message> {
         let fresh = self.request.read(store).await?;
         if self.raw.len() != fresh.len()
             || !self
