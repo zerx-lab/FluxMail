@@ -2437,6 +2437,7 @@
   "data.import.done": "Import finished. Messages: %{messages}",
   "data.import.partial": "Messages imported: %{messages}. The rest failed",
   "data.import.none": "None of the files you chose were imported.",
+  "data.import.left_out": "Messages left out because they could not be recognized as mail: %{messages}",
   "data.import.skipped": "Messages skipped because the folder has them already: %{messages}",
   "data.import.unconfirmed": "Messages imported that may be duplicates, because the ones already in the folder couldn’t be downloaded to compare: %{messages}",
   "data.import.again": "You can import again: messages already imported are skipped. Only those without a Message-ID come in twice.",

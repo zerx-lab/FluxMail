@@ -2584,6 +2584,7 @@
   "data.import.done": "导入完成，邮件：%{messages}",
   "data.import.partial": "已导入 %{messages} 封，其余失败",
   "data.import.none": "所选文件都没有导入。",
+  "data.import.left_out": "无法识别为邮件而没有导入：%{messages}",
   "data.import.skipped": "文件夹中已有而跳过的邮件：%{messages}",
   "data.import.unconfirmed": "已导入但无法确认是否重复的邮件（未能取回文件夹中已有邮件的原文来比较）：%{messages}",
   "data.import.again": "可以再次导入：已导入的邮件会跳过，只有缺少邮件标识（Message-ID）的邮件会重复。",

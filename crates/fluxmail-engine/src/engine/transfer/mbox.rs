@@ -137,8 +137,10 @@ fn is_status_header(line: &[u8]) -> bool {
         .any(|status| name.eq_ignore_ascii_case(status))
 }
 
-/// The messages of an mbox file, in order.
-pub(super) fn read(data: &[u8]) -> Result<Vec<Imported>, Error> {
+/// The messages of an mbox file, in order. The first one tells whether the
+/// file is mail at all; a later one that names no mail field is `None`, to be
+/// left out while the others come in.
+pub(super) fn read(data: &[u8]) -> Result<Vec<Option<Imported>>, Error> {
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let mut messages: Vec<Vec<u8>> = Vec::new();
     let mut current: Option<Vec<u8>> = None;
@@ -157,14 +159,19 @@ pub(super) fn read(data: &[u8]) -> Result<Vec<Imported>, Error> {
         after_blank = line.is_empty();
     }
     finish(&mut messages, current);
-    for raw in &messages {
-        check_message(raw)?;
-    }
-    Ok(messages.into_iter().map(imported).collect())
+    messages
+        .into_iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            if index == 0 {
+                check_message(&raw)?;
+            }
+            Ok(is_member(&raw)?.then(|| imported(raw)))
+        })
+        .collect()
 }
 
-/// A mislabeled document must not turn into an append to a mail server.
-pub(super) fn check_message(raw: &[u8]) -> Result<(), Error> {
+fn check_size(raw: &[u8]) -> Result<(), Error> {
     let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
     if size > super::MAX_IMPORT_MESSAGE {
         return Err(Error::TooLarge {
@@ -172,6 +179,18 @@ pub(super) fn check_message(raw: &[u8]) -> Result<(), Error> {
             limit: super::MAX_IMPORT_MESSAGE,
         });
     }
+    Ok(())
+}
+
+/// Whether `raw`, of an mbox file or a Maildir, is taken for a message.
+pub(super) fn is_member(raw: &[u8]) -> Result<bool, Error> {
+    check_size(raw)?;
+    Ok(MessageFormat::names_mail_field(raw))
+}
+
+/// A mislabeled document must not turn into an append to a mail server.
+fn check_message(raw: &[u8]) -> Result<(), Error> {
+    check_size(raw)?;
     if !MessageFormat::has_mail_headers(raw) {
         return Err(Error::InvalidTransfer(
             "no recognizable mail headers".to_owned(),

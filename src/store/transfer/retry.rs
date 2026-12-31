@@ -198,6 +198,7 @@ mod tests {
             mailbox: Some(mailbox),
             stored: count,
             skipped: 0,
+            left_out: 0,
             unconfirmed: 0,
             checks: (0..count)
                 .map(|position| ImportCheck {

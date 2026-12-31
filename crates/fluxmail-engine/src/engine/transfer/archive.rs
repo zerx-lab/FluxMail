@@ -74,11 +74,10 @@ impl Engine {
         let messages = found.into_iter().map(|found| {
             // Mail programs keep a Maildir's lines in LF.
             let raw = mbox::with_crlf(files.read(&found.path)?);
-            mbox::check_message(&raw)?;
-            Ok(mbox::Imported {
+            Ok(mbox::is_member(&raw)?.then(|| mbox::Imported {
                 raw,
                 flags: maildir::flags_of(&found.name, found.directory),
-            })
+            }))
         });
         self.import_stream(account, mailbox, placement, messages, tally)
     }

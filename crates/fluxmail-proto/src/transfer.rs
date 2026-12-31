@@ -21,33 +21,9 @@ impl MessageFormat {
     /// colon, non-UTF-8 values and header-only messages. Never inspect the
     /// body as text: MIME attachments may be binary.
     pub fn has_mail_headers(data: &[u8]) -> bool {
-        const FIELDS: &[&[u8]] = &[
-            b"From",
-            b"To",
-            b"Cc",
-            b"Bcc",
-            b"Sender",
-            b"Reply-To",
-            b"Subject",
-            b"Date",
-            b"Message-ID",
-            b"In-Reply-To",
-            b"References",
-            b"Received",
-            b"Return-Path",
-            b"Delivered-To",
-            b"Resent-From",
-            b"Resent-To",
-            b"MIME-Version",
-            b"Content-Type",
-        ];
         let mut recognized = false;
         let mut previous = false;
-        for line in data.split(|byte| *byte == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if line.is_empty() {
-                break;
-            }
+        for line in header_lines(data) {
             if line.contains(&0) {
                 return false;
             }
@@ -58,18 +34,61 @@ impl MessageFormat {
             {
                 continue;
             }
-            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            let Some(name) = field_name(line) else {
                 return false;
             };
-            let name = line.get(..colon).unwrap_or_default().trim_ascii_end();
             if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
                 return false;
             }
             previous = true;
-            recognized |= FIELDS.iter().any(|field| name.eq_ignore_ascii_case(field));
+            recognized |= is_mail_field(name);
         }
         recognized
     }
+
+    /// Whether the header block names a mail field, whatever else it holds.
+    /// Enough for a message of an mbox file or a Maildir that holds mail: a
+    /// broken header line, which mail does carry, must not keep it out.
+    pub fn names_mail_field(data: &[u8]) -> bool {
+        header_lines(data).filter_map(field_name).any(is_mail_field)
+    }
+}
+
+/// The lines of a message before its first blank one, without their ends.
+fn header_lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    data.split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .take_while(|line| !line.is_empty())
+}
+
+/// What stands before the colon of a header line.
+fn field_name(line: &[u8]) -> Option<&[u8]> {
+    let colon = line.iter().position(|byte| *byte == b':')?;
+    line.get(..colon).map(<[u8]>::trim_ascii_end)
+}
+
+fn is_mail_field(name: &[u8]) -> bool {
+    const FIELDS: &[&[u8]] = &[
+        b"From",
+        b"To",
+        b"Cc",
+        b"Bcc",
+        b"Sender",
+        b"Reply-To",
+        b"Subject",
+        b"Date",
+        b"Message-ID",
+        b"In-Reply-To",
+        b"References",
+        b"Received",
+        b"Return-Path",
+        b"Delivered-To",
+        b"Resent-From",
+        b"Resent-To",
+        b"MIME-Version",
+        b"Content-Type",
+    ];
+    FIELDS.iter().any(|field| name.eq_ignore_ascii_case(field))
 }
 
 /// The way a folder or an account is laid out as files.
@@ -321,6 +340,10 @@ pub struct ImportReport {
     /// Only an explicit retry can skip a message without a Message-ID,
     /// when it still has the same original in the same folder.
     pub skipped: u32,
+    /// Messages of an mbox file or a Maildir left out because none of their
+    /// header lines is a mail field.
+    #[serde(default)]
+    pub left_out: u32,
     /// Messages among the [`stored`](Self::stored) that may be in the folder
     /// twice now: it holds one with the same Message-ID, whose content could
     /// not be fetched from the server to compare.
@@ -594,6 +617,22 @@ mod tests {
         ] {
             assert!(!MessageFormat::has_mail_headers(file));
         }
+        // A member of an archive needs one mail field among its lines.
+        for member in [
+            &b"Subject: Hi\r\nlost its indent\r\n\r\n"[..],
+            b">From ada Mon Jan 1 01:02:03 2024\nDate : today\n",
+            b"X Bad: 1\nX-Nul: \0\nFrom: a@example.org\n\nbody",
+        ] {
+            assert!(!MessageFormat::has_mail_headers(member));
+            assert!(MessageFormat::names_mail_field(member));
+        }
+        for file in [
+            &b"Just some notes\n\nSubject: text"[..],
+            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+            b"  Subject: folded from nothing\n",
+        ] {
+            assert!(!MessageFormat::names_mail_field(file));
+        }
         assert!(MessageFormat::is_mbox_separator(
             b"From - Sat Dec  7 08:59:31 2024"
         ));
@@ -665,6 +704,7 @@ mod tests {
             local_inbox: Some(MailboxId::new(4)),
             stored: 20,
             skipped: 3,
+            left_out: 1,
             unconfirmed: 2,
             checks: vec![ImportCheck {
                 position: 3,

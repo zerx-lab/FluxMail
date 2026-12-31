@@ -79,6 +79,7 @@ struct Tally {
     resume: retry::Resume,
     stored: u32,
     skipped: u32,
+    left_out: u32,
     unconfirmed: u32,
     /// Requests for a message to compare with that got no answer, since the
     /// last one that got one.
@@ -141,7 +142,7 @@ impl Engine {
         let (account, placement) = import_target(&*self.shared.lock()?, mailbox)?;
         let files = match format {
             MessageFormat::Mbox => mbox::read(data)?,
-            MessageFormat::Eml => vec![mbox::read_eml(data)?],
+            MessageFormat::Eml => vec![Some(mbox::read_eml(data)?)],
         };
         if files.is_empty() {
             return Err(Error::InvalidTransfer(
@@ -149,7 +150,7 @@ impl Engine {
             ));
         }
         // Refuse the whole file before any of it is stored.
-        for file in &files {
+        for file in files.iter().flatten() {
             let size = u64::try_from(file.raw.len()).unwrap_or(u64::MAX);
             if size > MAX_IMPORT_MESSAGE {
                 return Err(Error::TooLarge {
@@ -169,7 +170,8 @@ impl Engine {
     }
 
     /// Answers an import as [`Event::MailImported`] says: a failure is the
-    /// answer only when no message was stored or skipped before it.
+    /// answer only when no message was stored or skipped before it, and so
+    /// is finding no message among what was read.
     fn conclude_import(
         &self,
         account: AccountId,
@@ -180,6 +182,7 @@ impl Engine {
             resume,
             stored,
             skipped,
+            left_out,
             unconfirmed,
             ..
         }: Tally,
@@ -187,6 +190,11 @@ impl Engine {
     ) -> Result<(), Error> {
         let failure = match done {
             Err(error) if stored == 0 && skipped == 0 => return Err(error),
+            Ok(()) if stored == 0 && skipped == 0 && left_out > 0 => {
+                return Err(Error::InvalidTransfer(
+                    "no recognizable mail headers".to_owned(),
+                ));
+            }
             done => done.err().map(Failure::from),
         };
         self.shared
@@ -198,6 +206,7 @@ impl Engine {
                 mailbox,
                 stored,
                 skipped,
+                left_out,
                 unconfirmed,
                 checks: resume.for_report(failure.is_some()),
                 failure,
@@ -212,7 +221,7 @@ impl Engine {
         account: AccountId,
         mailbox: MailboxId,
         placement: Placement,
-        files: impl Iterator<Item = Result<mbox::Imported, Error>>,
+        files: impl Iterator<Item = Result<Option<mbox::Imported>, Error>>,
         tally: &mut Tally,
     ) -> Result<(), Error> {
         let pending = placement != Placement::Local;
@@ -234,7 +243,7 @@ impl Engine {
         account: AccountId,
         mailbox: MailboxId,
         pending: bool,
-        files: impl Iterator<Item = Result<mbox::Imported, Error>>,
+        files: impl Iterator<Item = Result<Option<mbox::Imported>, Error>>,
         tally: &mut Tally,
     ) -> Result<(), Error> {
         let now = self.shared.clock.now();
@@ -246,7 +255,10 @@ impl Engine {
                 let Some(file) = rest.next() else {
                     break;
                 };
-                let file = file?;
+                let Some(file) = file? else {
+                    add(&mut tally.left_out, 1);
+                    continue;
+                };
                 bytes = bytes.saturating_add(file.raw.len());
                 let mut prepared = prepare(file.raw, file.flags, now, pending);
                 tally.resume.number(&mut prepared);

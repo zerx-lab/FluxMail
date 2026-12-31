@@ -127,6 +127,8 @@ pub(crate) enum TransferOutcome {
         messages: u32,
         /// Messages the folder had already.
         skipped: u32,
+        /// Messages of the files that were not recognised as mail.
+        left_out: u32,
         /// Messages that came in though the folder may have them already.
         unconfirmed: u32,
         /// Whether the server gets the messages at the next sync.
@@ -1142,12 +1144,14 @@ impl Store {
                 }
             };
             let (mut messages, mut skipped, mut unconfirmed) = (0_u32, 0_u32, 0_u32);
+            let mut left_out = 0_u32;
             let mut failed = Vec::new();
             for (name, result) in ended {
                 let (stored, reason) = match result {
                     Ok(report) => {
                         messages = messages.saturating_add(report.stored);
                         skipped = skipped.saturating_add(report.skipped);
+                        left_out = left_out.saturating_add(report.left_out);
                         unconfirmed = unconfirmed.saturating_add(report.unconfirmed);
                         let reason = report.failure.as_ref().map(message::failure);
                         (report.stored, reason)
@@ -1183,6 +1187,7 @@ impl Store {
             Ok(Some(TransferOutcome::Imported {
                 messages,
                 skipped,
+                left_out,
                 unconfirmed,
                 local_inbox,
                 uploads: account.is_some_and(|account| self.keeps_mail_on_server(account)),

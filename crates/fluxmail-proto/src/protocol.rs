@@ -6443,6 +6443,7 @@ mod tests {
             mailbox: Some(mailbox),
             stored: 2,
             skipped: 1,
+            left_out: 1,
             unconfirmed: 1,
             checks: Vec::new(),
             failure: None,

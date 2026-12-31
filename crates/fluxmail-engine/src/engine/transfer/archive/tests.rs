@@ -12,10 +12,10 @@ use super::super::acceptance::{
 };
 use crate::engine::rig::{Rig, server};
 use crate::testing::{Call, FakeFiles, Fixture, MemoryStorage, imap_settings, unseen};
-use crate::{Engine, FileEntry, FileError, FileErrorKind, FileWriter, Files, Storage};
+use crate::{Engine, FileEntry, FileError, FileErrorKind, FileWriter, Files, Services, Storage};
 
 /// A file system that reads `left` more files, then fails until it is set
-/// again.
+/// again. A file that holds `interrupted` cannot be read either.
 #[derive(Clone)]
 struct FailingReads {
     files: FakeFiles,
@@ -48,8 +48,22 @@ impl Files for FailingReads {
         *left = left
             .checked_sub(1)
             .ok_or_else(|| FileError::new(FileErrorKind::Io, "the disk is gone"))?;
-        self.files.read(path)
+        let data = self.files.read(path)?;
+        if data == b"interrupted" {
+            return Err(FileError::new(FileErrorKind::Io, "a bad sector"));
+        }
+        Ok(data)
     }
+}
+
+/// The fixture's services, with no file readable that holds `interrupted`.
+fn interrupting(fx: &Fixture) -> Services {
+    let mut services = fx.services();
+    services.files = Box::new(FailingReads {
+        files: fx.files.clone(),
+        left: Arc::new(Mutex::new(usize::MAX)),
+    });
+    services
 }
 
 fn with_id(id: &str, subject: &str) -> String {
@@ -172,7 +186,7 @@ fn a_pop3_tree_retry_pins_the_created_inbox_even_when_it_has_no_message_ids() {
     let (account, archive) = local_archive(&fx, "ada@example.com");
     fx.files.put("box/cur/one", PLAIN);
     fx.files.put("box/.Kept/cur/two", b"interrupted");
-    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let engine = Engine::new(interrupting(&fx), crate::testing::manual_sync(50));
     let run = |request, mailbox, checks| {
         engine.execute(Command::ImportMailTracked {
             request: Bytes(vec![request; ImportReport::REQUEST_BYTES]),
@@ -280,7 +294,7 @@ fn a_tracked_retry_reports_its_own_request_and_checks_only_the_prior_copies() {
         fx.files.put(&format!("box/cur/{index:02}"), PLAIN);
     }
     fx.files.put("box/cur/20", b"interrupted");
-    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let engine = Engine::new(interrupting(&fx), crate::testing::manual_sync(50));
     let run = |id, checks| {
         let request = Bytes(vec![id; ImportReport::REQUEST_BYTES]);
         let mut reports = imports(&engine, || {
@@ -357,6 +371,7 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
             mailbox: Some(mailbox),
             stored: 30,
             skipped: 20,
+            left_out: 0,
             unconfirmed: 0,
             checks: Vec::new(),
             failure: None,
@@ -390,7 +405,7 @@ fn a_retry_checks_the_exact_original_at_each_position_without_collapsing_equal_m
         fx.files.put(&format!("box/cur/{index:02}"), PLAIN);
     }
     fx.files.put("box/cur/20", b"interrupted");
-    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let engine = Engine::new(interrupting(&fx), crate::testing::manual_sync(50));
     let initial = imports(&engine, || {
         engine
             .execute(Command::ImportMaildir {
@@ -950,12 +965,15 @@ fn mislabeled_files_cannot_queue_an_upload_or_create_an_empty_message() {
     for (format, bytes) in [
         (MessageFormat::Eml, &b"%PDF-1.7\nBinary"[..]),
         (MessageFormat::Eml, b"{\"format\":1}"),
-        (MessageFormat::Mbox, b"From - Mon Dec  1 00:00:00 2025\nSubject: Good\n\nBody\n\nFrom - Mon Dec  1 00:01:00 2025\nplain text\n"),
+        (
+            MessageFormat::Mbox,
+            b"From - Mon Dec  1 00:00:00 2025\nplain text\n",
+        ),
     ] {
         assert!(import(&rig.engine, mailbox, format, bytes).is_err());
     }
-    rig.fx.files.put("box/cur/1.M1:2,S", PLAIN);
-    rig.fx.files.put("box/cur/2.M2:2,S", b"not a message");
+    rig.fx.files.put("box/cur/1.M1:2,S", b"not a message");
+    rig.fx.files.put("box/cur/2.M2:2,S", b"nor is this");
     assert!(
         rig.engine
             .execute(Command::ImportMaildir {
@@ -966,6 +984,48 @@ fn mislabeled_files_cannot_queue_an_upload_or_create_an_empty_message() {
     );
     assert!(rig.messages(mailbox).is_empty());
     assert!(pending_kinds(&rig.engine).is_empty());
+}
+
+/// A header line that lost its indent, as some mail carries.
+const BROKEN_HEADER: &str = "Subject: Broken\r\nlost its indent\r\n\r\nHello\r\n";
+
+#[test]
+fn a_broken_header_does_not_keep_an_archive_out_and_what_is_no_mail_is_counted() {
+    let fx = Fixture::new();
+    let (_, mailbox) = local_archive(&fx, "ada@example.com");
+    fx.files.put("box/cur/1", BROKEN_HEADER.as_bytes());
+    fx.files.put("box/cur/2", b"not a message");
+    fx.files.put("box/cur/3", PLAIN);
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+
+    let reports = imports(&engine, || {
+        engine
+            .execute(Command::ImportMaildir {
+                mailbox,
+                path: "box".to_owned(),
+            })
+            .unwrap();
+    });
+    let [report] = reports.as_slice() else {
+        panic!("one report expected: {reports:?}");
+    };
+    assert_eq!((report.stored, report.left_out), (2, 1));
+    assert!(report.failure.is_none());
+
+    let separator = "From - Mon Dec  1 00:00:00 2025\r\n";
+    let file = format!(
+        "{separator}{}\r\n{separator}{BROKEN_HEADER}\r\n{separator}plain text\r\n",
+        with_id("first@x", "First")
+    );
+    let reports = imports(&engine, || {
+        import(&engine, mailbox, MessageFormat::Mbox, file.as_bytes()).unwrap();
+    });
+    let [report] = reports.as_slice() else {
+        panic!("one report expected: {reports:?}");
+    };
+    assert_eq!(report.left_out, 1);
+    assert_eq!(report.stored + report.skipped, 2);
+    assert!(report.failure.is_none());
 }
 
 #[test]
