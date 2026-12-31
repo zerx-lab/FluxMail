@@ -780,6 +780,7 @@ mod tests {
             accepted,
             partial: false,
             undelivered: Vec::new(),
+            meeting_notice: None,
             invitation_reply: Some(InvitationReply {
                 message,
                 uid: "same@example.org".to_owned(),

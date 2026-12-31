@@ -6054,6 +6054,7 @@ impl Storage for MemoryStorage {
                 accepted: accepted(new.kind, &new.phase, &copies, false),
                 partial: false,
                 undelivered: undelivered(&copies, &OutboxState::Queued),
+                meeting_notice: meeting.and_then(crate::InvitationProof::notice),
                 invitation_reply: dispatch.as_ref().map(|reply| reply.choice.clone()),
             },
             dispatch,

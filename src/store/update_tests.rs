@@ -146,6 +146,7 @@ fn held_send() -> OutboxItem {
             cancellation_requested: false,
         }),
         scheduled: None,
+        meeting_notice: None,
         invitation_reply: None,
         accepted: false,
         partial: false,

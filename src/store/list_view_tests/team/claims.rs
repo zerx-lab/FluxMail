@@ -69,6 +69,7 @@ async fn verify(store: Store) {
             accepted: false,
             partial: false,
             invitation_reply: None,
+            meeting_notice: None,
             undelivered: Vec::new(),
         };
         store.apply(Event::OutboxChanged(vec![item.clone()]));

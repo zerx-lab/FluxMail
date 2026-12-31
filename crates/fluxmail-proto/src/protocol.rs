@@ -3305,6 +3305,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_formal_meeting_changes_add_a_notice_to_the_outbox() {
+        let mut item = outbox_item();
+        let legacy = serde_json::to_value(&item).unwrap();
+        assert!(legacy.get("meeting_notice").is_none());
+        assert_eq!(serde_json::from_value::<OutboxItem>(legacy).unwrap(), item);
+        for notice in [crate::MeetingNotice::Update, crate::MeetingNotice::Cancel] {
+            item.meeting_notice = Some(notice);
+            let json = serde_json::to_value(&item).unwrap();
+            assert_eq!(serde_json::from_value::<OutboxItem>(json).unwrap(), item);
+        }
+    }
+
     fn outbox_item() -> OutboxItem {
         OutboxItem {
             id: OutboxId::new(5),
@@ -3330,6 +3343,7 @@ mod tests {
             }),
             accepted: true,
             partial: true,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: vec![
                 crate::BlindCopy {

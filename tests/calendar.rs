@@ -5930,6 +5930,11 @@ fn a_meeting_update_reviews_the_original_list_and_queues_only_the_final_choice()
     assert_eq!(update.start.unwrap().seconds, NEW_YEAR + 15 * HOUR + 1800);
     assert_eq!(update.end.unwrap().seconds, NEW_YEAR + 16 * HOUR + 1800);
     assert_eq!(update.location.as_deref(), Some("Studio"));
+    let mut outbox = start(dir.path(), 1200.0, 800.0);
+    outbox.wait_for("role:button[Outbox]").unwrap();
+    outbox.press("role:button[Outbox]").unwrap();
+    outbox.wait_for("Meeting update · Launch review").unwrap();
+    drop(outbox);
     let mut again = start(dir.path(), 1200.0, 800.0);
     open_meeting_card(&mut again);
     again.wait_for("text:/A change is in the Outbox/").unwrap();
@@ -5967,6 +5972,80 @@ fn phone_cancellation_requires_confirmation_and_keeps_the_meeting_while_offline(
     );
     assert_eq!(cancel.start, Some(original.start));
     assert_eq!(cancel.end, Some(original.end));
+}
+
+#[test]
+fn a_cancellation_that_may_have_arrived_has_no_retry_and_explains_removal() {
+    use fluxmail_proto::{Failure, FailureKind, OutboxState};
+
+    let dir = tempdir().unwrap();
+    let original = meeting_submission::sent_meeting(dir.path(), true);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    open_organizer(&mut app);
+    press_option(&mut app, CANCEL_MEETING);
+    let send = "role:button[Send cancellation]";
+    app.wait_for(send).unwrap();
+    press_option(&mut app, send);
+    app.wait_for_gone(send, TIMEOUT).unwrap();
+    drop(app);
+
+    let mut db = database(dir.path());
+    let rows = db.outbox(None).unwrap();
+    let [row] = rows.as_slice() else {
+        panic!("expected one cancellation")
+    };
+    let id = row.item.id;
+    db.set_outbox_progress(
+        id,
+        Some(&OutboxState::Failed(Failure::new(
+            FailureKind::Unconfirmed,
+            "no answer",
+        ))),
+        Some(&fluxmail_engine::OutboxPhase::Submitting),
+    )
+    .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.answer_dialogs_myself();
+    app.wait_for("role:button[More mailbox actions]").unwrap();
+    app.press("role:button[More mailbox actions]").unwrap();
+    app.press("role:menuitem[Outbox…]").unwrap();
+    app.wait_for("Meeting cancellation · Launch review")
+        .unwrap();
+    app.wait_for("Sending not confirmed").unwrap();
+    app.wait_for("text:/Guests may already have this notice/")
+        .unwrap();
+    assert!(!has(&app, "role:button[Retry]"));
+    assert!(!has(&app, "role:button[Edit]"));
+    let remove = "role:button[Remove…]";
+    app.wait_for(remove).unwrap();
+    choose_reply(
+        &mut app,
+        remove,
+        "Remove “Meeting cancellation · Launch review” from the outbox?",
+        "no longer be able to update or cancel",
+        "Cancel",
+    );
+    assert!(database(dir.path()).outbox_entry(id).unwrap().is_some());
+    app.wait_until("ready to review removal again", TIMEOUT, |screen| {
+        screen.enabled(remove) == Ok(true)
+    })
+    .unwrap();
+    choose_reply(
+        &mut app,
+        remove,
+        "Remove “Meeting cancellation · Launch review” from the outbox?",
+        "won’t recall it",
+        "Remove from outbox",
+    );
+    app.wait_for_gone(remove, TIMEOUT).unwrap();
+    drop(app);
+    let db = database(dir.path());
+    assert!(db.outbox_entry(id).unwrap().is_none());
+    assert_eq!(db.calendar_event(original.id).unwrap(), Some(original));
 }
 
 #[test]

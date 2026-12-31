@@ -97,7 +97,9 @@ fn answer_lost(entry: &OutboxEntry) -> bool {
 /// Whether someone may have the message although no server said so. While a
 /// worker has the entry, the answer is still awaited.
 fn unconfirmed(entry: &OutboxEntry) -> bool {
-    entry.uncertain || entry.item.state != OutboxState::Working && answer_lost(entry)
+    entry.uncertain
+        || entry.item.unconfirmed_meeting()
+        || entry.item.state != OutboxState::Working && answer_lost(entry)
 }
 
 /// Whether the engine made the entry itself: it confirms a receipt, answers

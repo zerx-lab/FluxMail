@@ -462,6 +462,7 @@ mod tests {
             scheduled: None,
             accepted: false,
             partial: false,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: Vec::new(),
         };

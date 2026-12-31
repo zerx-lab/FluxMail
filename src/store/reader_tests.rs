@@ -513,6 +513,7 @@ fn an_open_invitation_follows_only_its_own_version_until_the_server_accepts() {
         accepted: false,
         partial: false,
         undelivered: Vec::new(),
+        meeting_notice: None,
         invitation_reply: Some(InvitationReply {
             message: FIRST,
             uid: "review@example.org".to_owned(),
