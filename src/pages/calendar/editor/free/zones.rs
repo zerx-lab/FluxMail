@@ -134,7 +134,10 @@ impl Controls {
                         .child(ui::note(move || {
                             nsh_core::t!(
                                 "calendar.offices.help",
-                                zone = ui::local_zone().iana_name().unwrap_or("UTC")
+                                zone = model::zone_label(
+                                    &ui::local_zone(),
+                                    ui::now_seconds().unwrap_or_default()
+                                )
                             )
                         }))
                         .child(self.local.controls(true, locked))
@@ -344,7 +347,7 @@ pub(super) fn time(zone: &TimeZone, when: When) -> Option<String> {
     };
     Some(nsh_core::t!(
         "calendar.offices.line",
-        zone = zone.iana_name()?,
+        zone = model::zone_label(zone, when.start),
         start = clock(when.start)?,
         end = clock(when.end)?
     ))

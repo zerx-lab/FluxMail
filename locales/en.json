@@ -608,6 +608,7 @@
   "calendar.zone.clock": "%{zone} · %{time}",
   "calendar.zone.date": "%{date}, %{time}",
   "calendar.zone.offset": "%{time} (UTC%{offset})",
+  "calendar.zone.fixed": "UTC%{offset}",
   "calendar.schedule.open": "Import or update a schedule…",
   "calendar.schedule.title": "Schedule source",
   "calendar.schedule.help": "Name this schedule, then choose an .ics file. Reuse the same name for future versions, even when the filename changes. Other sources stay separate.",

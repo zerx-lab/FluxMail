@@ -35,7 +35,6 @@ const TASK_HEIGHT: Points = px(80.0);
 pub(super) struct State {
     pub(super) open: Signal<bool>,
     selected: Signal<Option<Target>>,
-    now: Signal<Option<i64>>,
 }
 
 impl State {
@@ -43,24 +42,12 @@ impl State {
         Self {
             open: signal(false),
             selected: signal(None),
-            now: signal(None),
-        }
-    }
-
-    pub(super) fn tick(self) {
-        // Waking an hour later can give the same local minute during an
-        // autumn clock change. Keep the actual instant, not the wall time.
-        let next = ui::now_seconds();
-        let minute = |instant: i64| instant.div_euclid(60);
-        if next.map(minute) != self.now.get_untracked().map(minute) {
-            self.now.set(next);
         }
     }
 
     pub(super) fn close(self) {
         self.open.set(false);
         self.selected.set(None);
-        self.now.set(None);
     }
 }
 
@@ -71,7 +58,7 @@ pub(super) fn toggle(planner: Planner) {
         if planner.daily.open.get_untracked() {
             planner.daily.close();
         } else {
-            planner.daily.tick();
+            planner.tick();
             planner.daily.open.set(true);
         }
     });

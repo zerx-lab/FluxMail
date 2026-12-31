@@ -6775,6 +6775,69 @@ fn reserve_two_options(dir: &Path) -> CalendarId {
 }
 
 #[test]
+fn an_open_series_drops_an_underway_start_and_expired_reservation_in_the_second_local_hour() {
+    let dir = tempdir().unwrap();
+    let calendar = reserve_two_options(dir.path());
+    // New York has two 01:30s. A 01:45 EDT meeting is still running
+    // at the second 01:30, but its temporary reservation has expired.
+    let first = NEW_YEAR + 306 * DAY + 5 * HOUR + 1800;
+    let start = first + 900;
+    {
+        let mut db = database(dir.path());
+        let prior = db.calendar_holds(NEW_YEAR).unwrap().pop().unwrap();
+        let mut expiring = prior.clone();
+        expiring.expires = first + 1200;
+        for (slot, time) in expiring.slots.iter_mut().zip([start, start + DAY]) {
+            slot.start = time;
+            slot.end = time + 1800;
+        }
+        assert!(
+            db.change_calendar_hold(NEW_YEAR, Some(&prior), Some(&expiring))
+                .unwrap()
+        );
+        db.insert_calendar_event(&CalendarEvent {
+            start: EventTime {
+                seconds: start,
+                ..at(0)
+            },
+            end: EventTime {
+                seconds: start + 2 * HOUR,
+                ..at(0)
+            },
+            ..series(calendar, "Fall review", 0, "FREQ=DAILY;COUNT=2")
+        })
+        .unwrap();
+    }
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "America/New_York");
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(first.unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    edit(&mut app, "role:button[/, Fall review, /] >> nth=0");
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    let underway = "text:Sunday, Nov 3, 2030, 1:45 AM (UTC-04:00)";
+    let upcoming = "text:Monday, Nov 4, 2030, 12:45 AM (UTC-05:00)";
+    let overlap = "Conflicts with a time reserved in Offer times by email.";
+    app.wait_for(underway).unwrap();
+    app.wait_for(upcoming).unwrap();
+    app.wait_for(overlap).unwrap();
+    app.fast_forward(Duration::from_secs(3600)).unwrap();
+    assert!(
+        database(dir.path())
+            .calendar_holds(first + HOUR)
+            .unwrap()
+            .is_empty()
+    );
+    app.wait_for_gone(underway, TIMEOUT).unwrap();
+    app.wait_for_gone(overlap, TIMEOUT).unwrap();
+    app.wait_for(upcoming).unwrap();
+    assert!(!has(&app, underway));
+    assert!(!has(&app, overlap));
+    assert!(has(&app, SAVE));
+}
+
+#[test]
 fn review_probe_open_invitation_drops_expired_conflicts() {
     let dir = tempdir().unwrap();
     let calendar = reserve_two_options(dir.path());
@@ -6937,6 +7000,57 @@ fn london_can_offer_an_overnight_hour_to_shanghai_with_both_dates_in_the_draft()
         "{text}"
     );
     assert!(text.contains("Wednesday, Jan 2, 2030, 7:30 AM (UTC+08:00) – Wednesday, Jan 2, 2030, 8:30 AM (UTC+08:00)"), "{text}");
+}
+
+#[test]
+fn an_android_offset_zone_labels_both_overnight_dates_without_claiming_the_local_clock_is_utc() {
+    for (offset, hours, london) in [
+        ("+05:30", "18:15-18:45", "Tuesday, Jan 1, 2030, 6:15 PM"),
+        ("-03:30", "03:15-03:45", "Wednesday, Jan 2, 2030, 3:15 AM"),
+    ] {
+        let dir = tempdir().unwrap();
+        offer_calendar(dir.path(), false);
+        let cfg = config(dir.path(), 1200.0, 800.0, &format!("GMT{offset}"));
+        let mut app = offering_times(cfg, true);
+        press_option(&mut app, "role:switch[Compare working hours]");
+        app.clear("label:Your hours").unwrap();
+        app.type_text("label:Your hours", "00:00-02:00,22:00-24:00")
+            .unwrap();
+        app.clear("label:Their hours").unwrap();
+        app.type_text("label:Their hours", hours).unwrap();
+        app.wait_for("role:button[/^Use .*Europe.London/]").unwrap();
+        let screen = app.screen().texts().join(" ");
+        assert!(
+            screen.contains(&format!("Your time zone is UTC{offset}.")),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("Times are in UTC{offset}.")),
+            "{screen}"
+        );
+        let local = format!(
+            "UTC{offset} · Tuesday, Jan 1, 2030, 11:45 PM (UTC{offset}) – Wednesday, Jan 2, 2030, 12:15 AM (UTC{offset})"
+        );
+        assert!(screen.contains(&local), "{screen}");
+        press_option(
+            &mut app,
+            "role:button[/^Use UTC.*Tuesday, Jan 1, 2030, 11:45 PM.*Wednesday, Jan 2, 2030, 12:15 AM.*Europe.London/]",
+        );
+        press_option(
+            &mut app,
+            "role:button[/^Use UTC.*Wednesday, Jan 2, 2030, 11:45 PM.*Thursday, Jan 3, 2030, 12:15 AM.*Europe.London/]",
+        );
+        press_option(&mut app, "role:button[Review (2/5)]");
+        let draft = save_times(app, dir.path(), true, "ada@example.org").replace(" \r\n", " ");
+        let first = format!(
+            "1. UTC{offset} · Tuesday, Jan 1, 2030, 11:45 PM – Wednesday, Jan 2, 2030, 12:15 AM (UTC{offset})"
+        );
+        assert!(draft.contains(&first), "{draft}");
+        assert!(
+            draft.contains(&format!("Europe/London · {london} (UTC+00:00)")),
+            "{draft}"
+        );
+    }
 }
 
 #[test]

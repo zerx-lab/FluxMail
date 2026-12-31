@@ -661,7 +661,7 @@ fn panel(
                 .child(ui::note(move || {
                     nsh_core::t!(
                         "calendar.free.scope",
-                        zone = ui::local_zone().iana_name().unwrap_or("UTC")
+                        zone = model::zone_label(&ui::local_zone(), planner.now())
                     )
                 }))
                 // At most seven buttons, one for each day in this week.

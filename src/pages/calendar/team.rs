@@ -188,7 +188,7 @@ fn option_time(slot: &super::editor::free::Slot) -> Option<String> {
     };
     Some(nsh_core::t!(
         "calendar.offices.both",
-        zone = ui::local_zone().iana_name().unwrap_or("UTC"),
+        zone = model::zone_label(&ui::local_zone(), slot.when.start),
         local = local,
         other = other
     ))
