@@ -119,14 +119,17 @@ impl RemoteContent {
             ..
         } = self;
         let sender = self.sender_address.get();
+        // Read where they show: the sender's check ending must not rebuild
+        // the mark, which would close its open menu.
+        let (suspicious, can_allow_sender) = (self.suspicious, self.can_allow_sender);
         styled::remote_content_mark(
-            self.suspicious.get(),
+            move || suspicious.get(),
             blocked.remote,
             blocked.can_load,
             blocked.trackers,
             blocked.hidden_images,
             move || loading.get(),
-            self.can_allow_sender.get(),
+            move || can_allow_sender.get(),
             blocked.can_inspect,
             move || inspecting.set(true),
             move || {

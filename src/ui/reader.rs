@@ -739,13 +739,13 @@ pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl I
     reason = "the mark combines the risk, blocked counts, loading state, sender capability, and three action callbacks"
 )]
 pub(crate) fn remote_content_mark(
-    suspicious: bool,
+    suspicious: impl Fn() -> bool + Copy + 'static,
     blocked: u32,
     can_load: bool,
     trackers: u32,
     hidden_images: u32,
     loading: impl Fn() -> bool + Copy + 'static,
-    can_allow_sender: bool,
+    can_allow_sender: impl Fn() -> bool + 'static,
     can_inspect: bool,
     on_inspect: impl Fn() + 'static,
     on_load_once: impl Fn() + 'static,
@@ -753,7 +753,7 @@ pub(crate) fn remote_content_mark(
 ) -> impl IntoElement {
     let reduced = reduce_motion();
     let risk = move || {
-        let color = if suspicious {
+        let color = if suspicious() {
             Some(theme().destructive)
         } else if blocked == 0 {
             theme().color("success")
@@ -807,7 +807,7 @@ pub(crate) fn remote_content_mark(
             label.push_str(&hidden_blocked());
         }
         // The color alone must not carry the warning.
-        if suspicious {
+        if suspicious() {
             label.push_str(" · ");
             label.push_str(&nsh_core::t!("mail.reader.trust.suspicious_label"));
         }
@@ -840,7 +840,7 @@ pub(crate) fn remote_content_mark(
             let loading = loading();
             let glyph = if loading {
                 Icon::Loader
-            } else if suspicious {
+            } else if suspicious() {
                 Icon::ShieldAlert
             } else if blocked > 0 {
                 Icon::Image
@@ -873,7 +873,7 @@ pub(crate) fn remote_content_mark(
                     .into_element(),
             );
         }
-        if can_load && can_allow_sender {
+        if can_load && can_allow_sender() {
             let allow = Rc::clone(&on_always_allow);
             rows.push(
                 menu_item(
