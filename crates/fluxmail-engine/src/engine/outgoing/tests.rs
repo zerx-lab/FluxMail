@@ -4037,6 +4037,91 @@ fn sent_evidence_distinguishes_empty_local_and_synced_folders_from_unknown_histo
 }
 
 #[test]
+fn an_archive_while_the_sent_copy_is_in_flight_marks_the_surviving_original_answered() {
+    let (fixture, owner, smtp) = setup();
+    let sender = fixture.configured_account("other@example.org").id;
+    fixture.server.offer(|features| features.objectid = true);
+    fixture
+        .server
+        .add_mailbox("Archive", Some(MailboxRole::Archive));
+    let raw = b"From: Bob <bob@example.org>\r\nMessage-ID: <issue@example.org>\r\nSubject: Help\r\n\r\nquestion";
+    let inbox = fixture.server.deliver_raw("INBOX", raw, unseen());
+    let archive = fixture.server.deliver_raw("Archive", raw, unseen());
+    fixture.server.set_object_ids("INBOX", inbox, "E1", None);
+    fixture
+        .server
+        .set_object_ids("Archive", archive, "E1", None);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    await_both_inboxes(&engine, &events, [owner, sender]);
+    let at = |account, role, uid| {
+        let mailbox = fixture
+            .storage
+            .mailboxes(Some(account))
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.mailbox.role == role)
+            .unwrap()
+            .mailbox;
+        fixture
+            .storage
+            .refs_in(mailbox.id, uid..=uid)
+            .unwrap()
+            .first()
+            .unwrap()
+            .id
+    };
+    let original = at(owner, MailboxRole::Inbox, inbox);
+    let held = at(owner, MailboxRole::Archive, archive);
+    let foreign = at(sender, MailboxRole::Archive, archive);
+    let (release, reached) = fixture.server.hold_next_append();
+    queue(
+        &engine,
+        Draft {
+            reply_of: Some(original),
+            bcc: vec![],
+            ..draft(sender)
+        },
+    );
+    reached.recv().unwrap();
+    // An independent client archives it while the second account is still
+    // filing the sent copy and its worker holds the original queue snapshot.
+    fixture.server.expunge("INBOX", inbox);
+    engine
+        .execute(Command::Sync {
+            account: Some(owner),
+        })
+        .unwrap();
+    until(
+        &events,
+        |event| matches!(event, Event::MessagesRemoved { ids } if ids.contains(&original)),
+    );
+    let queued = fixture.storage.outbox(Some(sender)).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(queued.first().unwrap().reply_of, Some(held));
+    until(
+        &events,
+        |event| matches!(event, Event::MessageSent { account, .. } if *account == sender),
+    );
+    let answered = |id| {
+        fixture
+            .storage
+            .message_location(id)
+            .unwrap()
+            .unwrap()
+            .flags
+            .answered
+    };
+    assert!(answered(held));
+    assert!(!answered(foreign));
+    assert_eq!(
+        fixture.storage.sent_elsewhere(held).unwrap(),
+        [queued.first().unwrap().item.id]
+    );
+    assert!(fixture.storage.sent_elsewhere(foreign).unwrap().is_empty());
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+}
+
+#[test]
 fn prior_review_cannot_queue_a_duplicate_after_another_account_files_the_reply() {
     let (fixture, account, smtp) = setup();
     let second = fixture.configured_account("other@example.org").id;
