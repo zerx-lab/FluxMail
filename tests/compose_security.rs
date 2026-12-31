@@ -1536,6 +1536,29 @@ fn review_probe_skipped_personal_copy_after_an_earlier_file_failed() {
     assert!(!app.screen().matches(skip).unwrap());
     assert!(!app.screen().matches("role:button[Send 1]").unwrap());
     assert_eq!(queued(dir.path()), 0);
+
+    // Editing an unrelated cell rebuilds the column mapping. It must
+    // not clear the conflict or allow sending by disabling the column.
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(PASTE).unwrap();
+    app.clear(PASTE).unwrap();
+    app.type_text(
+        PASTE,
+        concat!(
+            "Email,Name,Shift,Attachment filename\n",
+            "joe@example.org,Joe,day,joe.txt\n",
+            "grace@example.org,Grace, night,grace.txt",
+        ),
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for(choose).unwrap();
+    app.press("label:Individual attachment").unwrap();
+    app.press("role:menuitemradio[Don’t use]").unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for(blocked).unwrap();
+    assert!(!app.screen().matches(skip).unwrap());
+    assert_eq!(queued(dir.path()), 0);
 }
 
 #[test]
