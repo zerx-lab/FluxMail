@@ -116,6 +116,34 @@ fn timed_search() -> Rig {
 }
 
 #[test]
+fn a_discarded_search_never_starts_local_or_server_work() {
+    let rig = seeded();
+    let abandon = Abandon::default();
+    abandon.abandon();
+    for query in [
+        Query::Search(Search {
+            remote: false,
+            ..request(&rig)
+        }),
+        Query::Search(request(&rig)),
+        Query::SearchChecked {
+            search: request(&rig),
+            address: address(),
+            settings: settings(),
+        },
+    ] {
+        assert!(matches!(
+            rig.engine.query_unless(query, &abandon),
+            Err(Error::SearchStopped)
+        ));
+    }
+    assert!(!rig.fx.server.calls().iter().any(searched));
+    let result = checked(&rig, request(&rig), address(), settings());
+    assert_eq!(subjects(&result), ["stored 2", "stored 1", "stored 0"]);
+    assert!(rig.fx.server.calls().iter().any(searched));
+}
+
+#[test]
 fn a_checked_search_that_times_out_behind_sync_never_sends_its_terms() {
     let rig = timed_search();
     let release = rig.fx.server.hold_next_list();

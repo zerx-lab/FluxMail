@@ -121,7 +121,8 @@ impl Engine {
 
     /// [`query`](Self::query) for a caller that may stop waiting: after
     /// `abandon` is given up, an attachment whose download has not begun is
-    /// not fetched, an export of mail ends, and the query fails.
+    /// not fetched, an export of mail ends, and a search skips any further
+    /// pages. In each case the query fails.
     pub fn query_unless(&self, query: Query, abandon: &Abandon) -> Result<Response, Error> {
         match query {
             Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
@@ -310,13 +311,13 @@ impl Engine {
                 check()?;
                 Ok(Response::IndexedAttachment(bytes))
             }
-            Query::Search(search) => self.search(search, None).map(Response::Search),
+            Query::Search(search) => self.search(search, None, abandon).map(Response::Search),
             Query::SearchChecked {
                 search,
                 address,
                 settings,
             } => self
-                .search(search, Some((address, settings)))
+                .search(search, Some((address, settings)), abandon)
                 .map(Response::SearchChecked),
             Query::Correspondence(request) => {
                 self.correspondence(request).map(Response::Correspondence)

@@ -539,7 +539,9 @@ impl Engine {
         &self,
         search: Search,
         approved: Option<(EmailAddress, ServerSettings)>,
+        abandon: &Abandon,
     ) -> Result<SearchResult, Error> {
+        searching(abandon)?;
         let target = if let Some((address, settings)) = approved {
             let SearchScope::Account(account) = search.scope else {
                 return Err(Error::InvalidSearch(
@@ -586,8 +588,11 @@ impl Engine {
         let criteria = search.criteria.resolve_relative(self.shared.clock.now());
         let (mut hits, servers) = {
             let storage = self.shared.lock()?;
+            // The search box can change while this request waits behind another scan.
+            searching(abandon)?;
             // One more than the page tells whether another page follows.
             let hits = storage.search(search.scope, &criteria, after, limit.saturating_add(1))?;
+            searching(abandon)?;
             let approved = match &target {
                 Some(target) if asks_servers => target.current(&self.shared, &*storage)?,
                 _ => asks_servers,
@@ -635,6 +640,7 @@ impl Engine {
                 criteria: &criteria,
                 after,
                 limit,
+                abandon,
             };
             match self.server_hits(
                 account,
@@ -704,6 +710,7 @@ impl Engine {
     ) -> Result<ServerHits, Error> {
         let mut limit = page.limit;
         loop {
+            searching(page.abandon)?;
             let request = Request::Search {
                 mailboxes: mailboxes.to_vec(),
                 criteria: narrowed.clone(),
@@ -711,6 +718,7 @@ impl Engine {
                 limit,
             };
             let (mut hits, snippets) = self.shared.ask(account, request).and_then(Reply::hits)?;
+            searching(page.abandon)?;
             // A server that filled its page may hold more.
             let full = hits.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
             let oldest = hits.iter().map(|hit| (hit.date, hit.id)).min();
@@ -853,9 +861,18 @@ impl Engine {
 struct SearchPage<'a> {
     scope: SearchScope,
     criteria: &'a SearchCriteria,
+    abandon: &'a Abandon,
     /// The last message of the page before.
     after: Option<(i64, MessageId)>,
     limit: u32,
+}
+
+fn searching(abandon: &Abandon) -> Result<(), Error> {
+    if abandon.is_abandoned() {
+        Err(Error::SearchStopped)
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether a search of `scope` goes across folders, and lists one of the
