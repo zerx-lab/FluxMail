@@ -778,10 +778,12 @@ fn returning_a_held_send_survives_a_lost_answer_and_cannot_be_retried() {
     drop(engine);
 
     let (engine, events) = start_jmap(&fixture, &jmap);
-    until(
-        &events,
-        |event| matches!(event, Event::OutboxChanged(items) if items.iter().any(|item| item.id == id && item.state == OutboxState::Returned)),
-    );
+    until(&events, |event| {
+        event
+            .outbox_items()
+            .iter()
+            .any(|item| item.id == id && item.state == OutboxState::Returned)
+    });
     settled(&engine, account);
     assert!(engine.execute(Command::RetryOutgoing { id }).is_err());
     fixture.clock.set(UNTIL + 100);
