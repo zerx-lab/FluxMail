@@ -56,7 +56,7 @@ async fn read(center: Center) -> Result<Rc<Review>, Message> {
             .name,
             origin: format!(
                 "{} · {} · {}",
-                crate::pages::records::date_text(mail.date),
+                ui::message_date(mail.date).unwrap_or_default(),
                 center.store.folder_account_address(mail.account),
                 clean_invisible_text(&mail.subject)
             ),

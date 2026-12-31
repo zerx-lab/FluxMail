@@ -1212,6 +1212,7 @@ fn comparing_document_versions_swaps_the_baseline_and_keeps_selection_on_phone()
         click(&mut app, "role:button[Organize selected files]");
         click(&mut app, "role:menuitem[Compare document versions]");
         app.wait_for("Added 1 · Removed 1").unwrap();
+        app.wait_for("text:/Nov 14, 2023 (10|22):13/").unwrap();
         app.wait_for("Removed · Paragraph 2").unwrap();
         app.wait_for("Added · Paragraph 2").unwrap();
         app.wait_for("Pay in 30 days").unwrap();
