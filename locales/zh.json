@@ -637,6 +637,8 @@
   "calendar.schedule.same_list": "沿用系列参与人名单",
   "calendar.schedule.list_changes": "仅调整以下人员，保留系列中的其他参与人",
   "calendar.schedule.instances": "%{exceptions} 个例外 · 排除 %{skipped} 个日期",
+  "calendar.schedule.status": "排班状态",
+  "calendar.schedule.confirmed": "已确认",
   "calendar.schedule.cancelled": "已取消",
   "calendar.schedule.restored": "不再排除 · %{date}",
   "calendar.schedule.skipped": "排除 · %{date}",

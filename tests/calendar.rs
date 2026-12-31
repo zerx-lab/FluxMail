@@ -7694,6 +7694,78 @@ fn a_reissued_shift_displays_both_changed_seconds_without_turning_floating_times
 }
 
 #[test]
+fn reissued_shifts_distinguish_a_tentative_schedule_from_a_confirmed_one() {
+    let dir = tempdir().unwrap();
+    let file = |status: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:on-call@office\r\n\
+             SUMMARY:On call\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             STATUS:{status}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let mut app = review_reissued_schedule(dir.path(), &file("TENTATIVE"), &file("CONFIRMED"));
+    let before = stored(dir.path()).pop().unwrap();
+    assert_eq!(before.status, EventStatus::Tentative);
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("In the file").unwrap();
+    assert!(old.contains("Shift status: Tentative"), "{shown}");
+    assert!(incoming.contains("Shift status: Confirmed"), "{shown}");
+    assert!(!app.screen().enabled("role:button[Apply (0)]").unwrap());
+    press_option(&mut app, "role:button[Cancel]");
+    app.set_environment("setLocale(zh-Hans-CN)", |environment| {
+        environment.locale = Locale::parse("zh-Hans-CN").unwrap();
+        environment.locale_settings.languages = Languages::parse(["zh-Hans-CN"]).unwrap();
+    })
+    .unwrap();
+    app.on_open_dialog(vec![dir.path().join("weekly.ics")])
+        .unwrap();
+    app.wait_for("role:button[Personal 的操作]").unwrap();
+    app.press("role:button[Personal 的操作]").unwrap();
+    app.press("导入 .ics 文件…").unwrap();
+    app.wait_for("role:switch[应用这项变更]").unwrap();
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("文件中的日程").unwrap();
+    assert!(old.contains("排班状态：暂定"), "{shown}");
+    assert!(incoming.contains("排班状态：已确认"), "{shown}");
+    press_option(&mut app, "role:switch[应用这项变更]");
+    press_option(&mut app, "role:button[应用（1）]");
+    app.wait_for("排班表已更新，已应用 1 项").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.status, EventStatus::Confirmed);
+}
+
+#[test]
+fn reissued_shifts_distinguish_the_same_words_in_a_location_and_a_description() {
+    let dir = tempdir().unwrap();
+    let file = |field: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:on-call@office\r\n\
+             SUMMARY:On call\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             {field}:Floor 2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let mut app = review_reissued_schedule(dir.path(), &file("LOCATION"), &file("DESCRIPTION"));
+    let before = stored(dir.path()).pop().unwrap();
+    assert_eq!(before.location.as_deref(), Some("Floor 2"));
+    assert!(before.description.is_none());
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("In the file").unwrap();
+    assert!(old.contains("Location: Floor 2"), "{shown}");
+    assert!(incoming.contains("Description: Floor 2"), "{shown}");
+    assert!(!incoming.contains("Location: Floor 2"));
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.id, before.id);
+    assert!(after.location.is_none());
+    assert_eq!(after.description.as_deref(), Some("Floor 2"));
+}
+
+#[test]
 fn reissued_weekly_shifts_distinguish_the_time_zone_even_when_the_first_offsets_match() {
     let file = |zone: &str, suffix: &str| {
         format!(

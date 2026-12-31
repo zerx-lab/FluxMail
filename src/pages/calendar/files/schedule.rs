@@ -10,8 +10,8 @@ use crate::{
     ui::{self, ButtonSize, Icon, Variant},
 };
 use fluxmail_proto::{
-    Bytes, Calendar, CalendarEvent, CalendarSchedule, EventTime, EventZone, Participant,
-    ScheduleSource,
+    Bytes, Calendar, CalendarEvent, CalendarSchedule, EventStatus, EventTime, EventZone,
+    Participant, ScheduleSource,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -321,13 +321,39 @@ fn roster(people: &[Participant]) -> String {
         .join("\n")
 }
 
-fn describe(event: &CalendarEvent) -> String {
+fn field_value(field: &'static str, value: &str) -> String {
+    let value = if value.is_empty() {
+        nsh_core::t!("calendar.schedule.cleared")
+    } else {
+        value.to_owned()
+    };
+    nsh_core::t!(
+        "calendar.field_value",
+        field = nsh_core::t!(field),
+        value = value
+    )
+}
+
+fn describe(event: &CalendarEvent, show_status: bool) -> String {
     let mut lines = vec![event.summary.clone(), range(&event.start, &event.end)];
-    if let Some(location) = &event.location {
-        lines.push(location.clone());
+    if show_status {
+        let status = match event.status {
+            EventStatus::Tentative => "mail.reader.invitation.tentative",
+            EventStatus::Confirmed => "calendar.schedule.confirmed",
+            EventStatus::Cancelled => "calendar.schedule.cancelled",
+        };
+        lines.push(field_value(
+            "calendar.schedule.status",
+            &nsh_core::t!(status),
+        ));
     }
-    if let Some(description) = &event.description {
-        lines.push(description.clone());
+    for (field, value) in [
+        ("mail.reader.invitation.location", &event.location),
+        ("calendar.field.description", &event.description),
+    ] {
+        if let Some(value) = value {
+            lines.push(field_value(field, value));
+        }
     }
     if let Some(rule) = &event.recurrence {
         lines.push(rule.clone());
@@ -456,6 +482,10 @@ fn review(control: Control, state: Rc<Review>) -> impl IntoElement {
                     let position = index.get();
                     let row = plan.plan.entries.get(position)?;
                     let old = row.previous.as_deref();
+                    // The ordinary confirmed state is implicit unless one side
+                    // of the comparison is tentative or cancelled.
+                    let show_status = row.incoming.status != EventStatus::Confirmed
+                        || old.is_some_and(|event| event.status != EventStatus::Confirmed);
                     let title = if old.is_some() {
                         "calendar.schedule.accept"
                     } else {
@@ -488,11 +518,11 @@ fn review(control: Control, state: Rc<Review>) -> impl IntoElement {
                                 view()
                                     .gap_1()
                                     .child(ui::caption(tr("calendar.schedule.before")))
-                                    .child(ui::note(describe(event)))
+                                    .child(ui::note(describe(event, show_status)))
                                     .child(ui::row_divider())
                             }))
                             .child(ui::caption(tr("calendar.schedule.after")))
-                            .child(ui::note(describe(&row.incoming)))
+                            .child(ui::note(describe(&row.incoming, show_status)))
                             .into_element(),
                     )
                 }))

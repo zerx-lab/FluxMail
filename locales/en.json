@@ -637,6 +637,8 @@
   "calendar.schedule.same_list": "Same participants as the series",
   "calendar.schedule.list_changes": "Changes only · other series participants stay",
   "calendar.schedule.instances": "%{exceptions} exceptions · %{skipped} excluded dates",
+  "calendar.schedule.status": "Shift status",
+  "calendar.schedule.confirmed": "Confirmed",
   "calendar.schedule.cancelled": "Cancelled",
   "calendar.schedule.restored": "No longer excluded · %{date}",
   "calendar.schedule.skipped": "Excluded · %{date}",

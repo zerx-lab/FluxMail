@@ -1,6 +1,6 @@
 //! Match by the original occurrence, including moved shifts. Keep only
 //! indexes in the pager so even a large file formats one page at a time.
-use super::{Icon, Review, range, roster, stamp, ui};
+use super::{Icon, Review, field_value, range, roster, stamp, ui};
 use fluxmail_proto::{EventOverride, EventTime, EventZone, ScheduleChange};
 use nsh_core::prelude::*;
 use std::{collections::BTreeMap, rc::Rc};
@@ -84,16 +84,7 @@ fn exception(change: Option<&EventOverride>, compare_people: bool) -> String {
         ("calendar.field.description", &item.description),
     ] {
         if let Some(value) = value {
-            let value = if value.is_empty() {
-                nsh_core::t!("calendar.schedule.cleared")
-            } else {
-                value.clone()
-            };
-            lines.push(nsh_core::t!(
-                "calendar.field_value",
-                field = nsh_core::t!(field),
-                value = value
-            ));
+            lines.push(field_value(field, value));
         }
     }
     if let Some(free) = item.transparent {
