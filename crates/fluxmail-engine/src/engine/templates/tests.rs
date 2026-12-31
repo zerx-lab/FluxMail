@@ -630,6 +630,116 @@ fn a_worker_can_finish_the_first_merge_row_before_the_next_row_fails() {
 }
 
 #[test]
+fn default_jmap_evidence_keeps_batch_history_and_confirmation_in_the_actual_mailbox() {
+    use crate::testing::{Fixture, manual_sync, open_jmap_mailbox};
+    let fx = Fixture::new();
+    let engine = crate::Engine::new(fx.services(), manual_sync(50));
+    let mut db = fx.storage.clone();
+    let id = fx.account("ada@example.org").id;
+    let template = db.insert_template("Training", &greeting()).unwrap().id;
+    let original = open_jmap_mailbox(&mut db, id, None, Some("A"));
+    let request = Command::SendMerge {
+        receipt: None,
+        request: MergeRequest {
+            template,
+            checked_attachments: Vec::new(),
+            account: id,
+            identity: None,
+            expected_sender: Some(original.address.to_string()),
+            expected_mailbox: Some(original.mailbox_fingerprint()),
+            compose: ComposeId(100),
+            rows: vec![row("ann@example.org", &[])],
+        },
+    };
+    engine.execute(request.clone()).unwrap();
+    let history = || engine.merge_history(id, None).unwrap();
+    let batch = history().unwrap().batch;
+    db.finish_outbox(batch, fluxmail_proto::MergeStatus::Sent)
+        .unwrap();
+    let confirm = Command::ConfirmMergeDelivery {
+        account: id,
+        id: batch,
+        previous: None,
+        confirmed: true,
+    };
+    open_jmap_mailbox(&mut db, id, Some("B"), Some("B"));
+    assert!(history().is_none());
+    let current = open_jmap_mailbox(&mut db, id, None, Some("C"));
+    assert_eq!(
+        original.mailbox_fingerprint(),
+        current.mailbox_fingerprint()
+    );
+    assert!(
+        history().is_none(),
+        "the new default exposed A's recipients"
+    );
+    assert!(engine.execute(confirm.clone()).is_err());
+    engine.execute(request.clone()).unwrap();
+    let other = history().unwrap();
+    assert!(!other.has_older);
+    assert_ne!(batch, other.batch);
+    db.finish_outbox(other.batch, fluxmail_proto::MergeStatus::Sent)
+        .unwrap();
+
+    open_jmap_mailbox(&mut db, id, Some("A"), None);
+    assert_eq!(history().unwrap().batch, batch);
+    engine.execute(confirm.clone()).unwrap();
+    open_jmap_mailbox(&mut db, id, None, None);
+    assert!(engine.merge_history(id, None).is_err());
+    assert!(engine.execute(request).is_err());
+    assert!(db.outbox(None).unwrap().is_empty());
+    open_jmap_mailbox(&mut db, id, None, Some("A"));
+    let back = history().unwrap();
+    assert_eq!(back.batch, batch);
+    assert!(back.rows.first().unwrap().confirmed_at.is_some());
+}
+
+#[test]
+fn default_jmap_evidence_cannot_split_one_batch_across_two_default_mailboxes() {
+    use crate::testing::{Fixture, manual_sync, open_jmap_mailbox};
+    let fx = Fixture::new();
+    let engine = crate::Engine::new(fx.services(), manual_sync(50));
+    let mut db = fx.storage.clone();
+    let account = fx.account("ada@example.org").id;
+    let template = db.insert_template("Training", &greeting()).unwrap().id;
+    let reviewed = open_jmap_mailbox(&mut db, account, None, Some("A"));
+    let drafts = [100, 101].into_iter().map(|number| {
+        let mut draft = engine
+            .template_draft(&TemplateRequest {
+                template,
+                account,
+                compose: ComposeId(number),
+                identity: None,
+                values: BTreeMap::new(),
+            })
+            .unwrap();
+        draft.expected_mailbox = Some(reviewed.mailbox_fingerprint());
+        if number == 101 {
+            // A running worker finished the first item. There is now
+            // nothing in the outbox to prevent an explicit switch.
+            let first = db.outbox(None).unwrap().first().unwrap().item.id;
+            db.finish_outbox(first, fluxmail_proto::MergeStatus::Sent)
+                .unwrap();
+            open_jmap_mailbox(&mut db, account, Some("B"), Some("B"));
+            open_jmap_mailbox(&mut db, account, None, Some("C"));
+        }
+        draft
+    });
+    let mut queued = Vec::new();
+    assert!(matches!(
+        engine.send_all(account, drafts, None, &mut queued),
+        Err(Error::OutgoingServerChanged)
+    ));
+    assert_eq!(queued.len(), 1);
+    assert!(db.outbox(None).unwrap().is_empty());
+    assert!(engine.merge_history(account, None).unwrap().is_none());
+    open_jmap_mailbox(&mut db, account, Some("A"), Some("A"));
+    let back = engine.merge_history(account, None).unwrap().unwrap();
+    assert_eq!(Some(&back.batch), queued.first());
+    assert_eq!(back.rows.len(), 1);
+}
+
+#[test]
 fn a_mail_merge_keeps_the_reviewed_mailbox_on_each_row() {
     let (rig, _) = Rig::sending(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();

@@ -29,7 +29,9 @@ impl Engine {
     ) -> Result<Option<fluxmail_proto::MergeHistory>, Error> {
         use fluxmail_proto::{FailureKind, MergeStatus, OutboxState};
         let storage = self.shared.lock()?;
-        let mailbox = configured(&*storage, account)?.mailbox_fingerprint();
+        let owner = configured(&*storage, account)?;
+        let mailbox = crate::driver::jmap::evidence_key(&*storage, &owner)?
+            .ok_or(Error::RecordMailboxUnknown)?;
         let Some(mut history) = storage.merge_history(account, &mailbox, before)? else {
             return Ok(None);
         };
@@ -63,7 +65,9 @@ impl Engine {
         confirmed: bool,
     ) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
-        let mailbox = configured(&*storage, account)?.mailbox_fingerprint();
+        let owner = configured(&*storage, account)?;
+        let mailbox = crate::driver::jmap::evidence_key(&*storage, &owner)?
+            .ok_or(Error::RecordMailboxUnknown)?;
         let now = confirmed.then(|| self.shared.clock.now());
         if !storage.confirm_merge(account, &mailbox, id, previous, now)? {
             return Err(invalid("this batch or its confirmation has changed"));

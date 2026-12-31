@@ -1,6 +1,6 @@
 //! JMAP accounts, including their account-wide EventSource stream.
 
-use fluxmail_proto::{AccountId, Event, JmapAccount, JmapSettings, ServerSettings};
+use fluxmail_proto::{Account, AccountId, Event, JmapAccount, JmapSettings, ServerSettings};
 
 use super::credentials;
 use super::store::StoreDriver;
@@ -99,17 +99,50 @@ pub(crate) fn selected(
     let Some(name) = storage.opened_mailbox(account)? else {
         return Ok(None);
     };
-    let id = name
-        .strip_prefix(&mailbox_name(settings, ""))
-        .filter(|id| {
-            !id.is_empty()
-                && settings
-                    .account_id
-                    .as_deref()
-                    .is_none_or(|expected| expected == *id)
-        })
-        .ok_or_else(mismatch)?;
+    let id = opened_id(settings, &name).ok_or_else(mismatch)?;
     Ok(Some(id.to_owned()))
+}
+
+fn opened_id<'a>(settings: &JmapSettings, name: &'a str) -> Option<&'a str> {
+    name.strip_prefix(&mailbox_name(settings, "")).filter(|id| {
+        !id.is_empty()
+            && settings
+                .account_id
+                .as_deref()
+                .is_none_or(|expected| expected == *id)
+    })
+}
+
+/// Scope durable evidence (merge reports and reservations) to the mailbox
+/// itself. The default setting can later refer to another mailbox. Use the
+/// same key as choosing this mailbox explicitly, never an unresolved default.
+/// Storage implementations can call this inside their existing transaction.
+pub fn mailbox_evidence_key(account: &Account, opened: Option<&str>) -> Option<String> {
+    let Some(ServerSettings::Jmap(settings)) = &account.settings else {
+        return Some(account.mailbox_fingerprint());
+    };
+    if let Some(id) = &settings.account_id {
+        return (!id.is_empty()).then(|| account.mailbox_fingerprint());
+    }
+    let id = opened_id(settings, opened?)?;
+    let mut bound = account.clone();
+    if let Some(ServerSettings::Jmap(settings)) = &mut bound.settings {
+        settings.account_id = Some(id.to_owned());
+    }
+    Some(bound.mailbox_fingerprint())
+}
+
+pub(crate) fn evidence_key(
+    storage: &dyn Storage,
+    account: &Account,
+) -> Result<Option<String>, Error> {
+    let opened = match &account.settings {
+        Some(ServerSettings::Jmap(s)) if s.account_id.is_none() => {
+            storage.opened_mailbox(account.id)?
+        }
+        _ => None,
+    };
+    Ok(mailbox_evidence_key(account, opened.as_deref()))
 }
 
 fn current(

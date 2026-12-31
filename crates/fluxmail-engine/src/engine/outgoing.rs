@@ -44,6 +44,7 @@ const MDN_SENT: &str = "$MDNSent";
 enum DraftCheck<'a> {
     Merge {
         first: Option<OutboxId>,
+        mailbox: &'a str,
         contacts: Option<&'a mut super::contacts::MergeCheck>,
     },
     Reply(&'a fluxmail_proto::ReplyActivity),
@@ -463,6 +464,13 @@ impl Engine {
         mut check: Option<super::contacts::MergeCheck>,
         queued: &mut Vec<OutboxId>,
     ) -> Result<(), Error> {
+        // A worker can deliver the first row before the next is built.
+        // The rest of this batch still belongs to that same mailbox.
+        let mailbox = {
+            let storage = self.shared.lock()?;
+            let owner = configured(&*storage, account)?;
+            driver::jmap::evidence_key(&*storage, &owner)?.ok_or(Error::RecordMailboxUnknown)?
+        };
         let result = drafts.into_iter().try_for_each(|draft| {
             let id = self.store_draft(
                 draft,
@@ -472,6 +480,7 @@ impl Engine {
                 None,
                 Some(DraftCheck::Merge {
                     first: queued.first().copied(),
+                    mailbox: &mailbox,
                     contacts: check.as_mut(),
                 }),
             )?;
@@ -650,8 +659,8 @@ impl Engine {
                     && matches!(account.settings, Some(ServerSettings::Imap(_)))
                     && known.is_none_or(|features| features.burl_imap),
                 match &check {
-                    Some(DraftCheck::Merge { first, .. }) => {
-                        Some((*first, account.mailbox_fingerprint()))
+                    Some(DraftCheck::Merge { first, mailbox, .. }) => {
+                        Some((*first, (*mailbox).to_owned()))
                     }
                     _ => None,
                 },
@@ -1560,7 +1569,12 @@ fn store_copies<'a>(
         *address = compose::wire_address(address).into_owned();
     }
     let mut storage = shared.lock()?;
-    configured(&*storage, account)?;
+    let owner = configured(&*storage, account)?;
+    if let Some(batch) = &merge
+        && driver::jmap::evidence_key(&*storage, &owner)?.as_ref() != Some(&batch.mailbox)
+    {
+        return Err(Error::OutgoingServerChanged);
+    }
     // Another editor may have queued a replacement while this one encoded
     // attachments. Check again under the lock that covers insertion.
     check_available_draft(&*storage, account, new.replaces)?;
