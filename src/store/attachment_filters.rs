@@ -40,6 +40,14 @@ pub(crate) struct Preset {
 pub(super) struct Book(Vec<(Scope, Preset)>);
 
 impl Book {
+    pub(super) fn presets(&self, scope: &Scope) -> Vec<Preset> {
+        self.0
+            .iter()
+            .filter(|(owner, _)| owner == scope)
+            .map(|(_, preset)| preset.clone())
+            .collect()
+    }
+
     pub(super) fn load() -> Self {
         Storage::get_item(KEY)
             .and_then(|json| serde_json::from_str(&json).ok())
@@ -101,13 +109,7 @@ impl Store {
         if !self.filter_available(scope) {
             return Vec::new();
         }
-        self.attachment_filters.with(|book| {
-            book.0
-                .iter()
-                .filter(|(owner, _)| owner == scope)
-                .map(|(_, preset)| preset.clone())
-                .collect()
-        })
+        self.attachment_filters.with(|book| book.presets(scope))
     }
 
     pub(crate) fn change_attachment_filter(

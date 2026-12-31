@@ -74,6 +74,14 @@ impl Preset {
 pub(in crate::store) struct Book(Vec<(MailboxKey, Preset)>);
 
 impl Book {
+    pub(in crate::store) fn presets(&self, scope: &MailboxKey) -> Vec<Preset> {
+        self.0
+            .iter()
+            .filter(|(owner, preset)| owner == scope && preset.valid())
+            .map(|(_, preset)| preset.clone())
+            .collect()
+    }
+
     pub(in crate::store) fn load() -> Self {
         Storage::get_item(KEY)
             .and_then(|json| serde_json::from_str(&json).ok())
@@ -138,13 +146,7 @@ impl Store {
         {
             return Vec::new();
         }
-        self.task_views.with(|book| {
-            book.0
-                .iter()
-                .filter(|(owner, preset)| owner == scope && preset.valid())
-                .map(|(_, preset)| preset.clone())
-                .collect()
-        })
+        self.task_views.with(|book| book.presets(scope))
     }
 
     pub(crate) fn change_task_view(

@@ -69,6 +69,18 @@ fn line(value: &str) -> bool {
 }
 
 impl Archive {
+    /// Previous releases recorded the configured server default only.
+    /// Its views stay separate until their owner chooses a destination.
+    fn previous_default(store: Store, key: &tasks::MailboxKey, target: Target) -> Self {
+        let files = files::Scope::Account(key.clone());
+        Self {
+            fluxmail_views: 1,
+            target,
+            tasks: store.task_views.with(|book| book.presets(key)),
+            attachments: store.attachment_filters.with(|book| book.presets(&files)),
+        }
+    }
+
     fn valid(&self) -> bool {
         if self.fluxmail_views != 1
             || self.tasks.len() > tasks::LIMIT
@@ -165,6 +177,17 @@ fn matches_account(account: &Account, target: &TransferMailbox) -> bool {
 }
 
 impl Store {
+    pub(crate) fn has_unbound_views(self, account: &Account) -> bool {
+        if !super::mailbox_scope::needs_default(account) {
+            return false;
+        }
+        let key = tasks::MailboxKey::of(account);
+        self.task_views.with(|book| !book.presets(&key).is_empty())
+            || self
+                .attachment_filters
+                .with(|book| !book.presets(&files::Scope::Account(key)).is_empty())
+    }
+
     /// Local only. In particular, an unavailable JMAP default cannot be
     /// guessed from a matching email address or a server login.
     pub(crate) async fn transfer_mailbox(self, id: AccountId) -> Result<TransferMailbox, Message> {
@@ -277,6 +300,7 @@ impl Scope {
 pub(crate) struct Review {
     scope: Scope,
     local: Archive,
+    previous_default: Option<tasks::MailboxKey>,
     pub importing: bool,
     pub choices: Vec<Choice>,
 }
@@ -299,6 +323,7 @@ impl Review {
         Ok(Self {
             scope,
             local,
+            previous_default: None,
             importing: false,
             choices,
         })
@@ -312,9 +337,43 @@ impl Review {
         Ok(Self {
             scope,
             local,
+            previous_default: None,
             importing: true,
             choices,
         })
+    }
+
+    pub(crate) async fn recover(store: Store, id: AccountId) -> Result<Self, Message> {
+        let account = store
+            .accounts()
+            .into_iter()
+            .find(|account| account.id == id && store.has_unbound_views(account))
+            .ok_or(CHANGED)?;
+        let previous = tasks::MailboxKey::of(&account);
+        let target = Target::Mailbox(store.transfer_mailbox(id).await?);
+        let scope = Scope::capture(store, Some(id))?;
+        if scope.filters == files::Scope::Account(previous.clone())
+            || store.configured_key(id).as_ref() != Some(&previous)
+        {
+            return Err(CHANGED);
+        }
+        let incoming = Archive::previous_default(store, &previous, target.clone());
+        if !incoming.valid() {
+            return Err(INVALID);
+        }
+        let local = scope.snapshot(store, target);
+        let choices = incoming.choices(Some(&local));
+        Ok(Self {
+            scope,
+            local,
+            previous_default: Some(previous),
+            importing: true,
+            choices,
+        })
+    }
+
+    pub(crate) fn recovering(&self) -> bool {
+        self.previous_default.is_some()
     }
 
     pub(crate) fn target(&self) -> &Target {
@@ -324,6 +383,11 @@ impl Review {
     pub(crate) fn current(&self, store: Store) -> bool {
         self.scope.present(store)
             && self.scope.snapshot(store, self.local.target.clone()) == self.local
+            && self.previous_default.as_ref().is_none_or(|key| {
+                Archive::previous_default(store, key, self.local.target.clone())
+                    .choices(Some(&self.local))
+                    == self.choices
+            })
     }
 
     /// Re-read the actual opened mailbox after the confirmation dialog or
@@ -411,6 +475,11 @@ impl Review {
                     tasks
                         .change(key, old, Some(preset.clone()))
                         .map_err(Message::Label)?;
+                    if let Some(previous) = &self.previous_default {
+                        tasks
+                            .change(previous, Some(preset), None)
+                            .map_err(Message::Label)?;
+                    }
                 }
                 View::Attachment(preset) => {
                     let old = match &row.previous {
@@ -426,6 +495,16 @@ impl Review {
                             Some(preset.filters.clone()),
                         )
                         .map_err(Message::Label)?;
+                    if let Some(previous) = &self.previous_default {
+                        files
+                            .apply(
+                                &files::Scope::Account(previous.clone()),
+                                preset.name.clone(),
+                                Some(&preset.filters),
+                                None,
+                            )
+                            .map_err(Message::Label)?;
+                    }
                 }
             }
         }
