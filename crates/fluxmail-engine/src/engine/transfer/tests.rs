@@ -112,6 +112,29 @@ fn from_lines_are_quoted_one_level_deeper_and_read_back_exactly() {
 }
 
 #[test]
+fn every_exported_message_comes_back_apart_whatever_its_headers() {
+    let normal: &[u8] = b"Subject: Normal\r\n\r\nHello\r\n";
+    let custom: &[u8] = b"X-Note: nothing known\r\n\r\nOnly custom headers\r\n";
+    let bare: &[u8] = b"\r\nNo headers at all\r\n";
+    for odd in [custom, bare] {
+        for originals in [[normal, odd, normal], [odd, normal, normal]] {
+            let file: Vec<u8> = originals
+                .iter()
+                .flat_map(|raw| exported(Some("a@example.org"), raw))
+                .collect();
+
+            let read: Vec<Vec<u8>> = mbox::read(&file)
+                .unwrap()
+                .into_iter()
+                .map(|message| message.raw)
+                .collect();
+
+            assert_eq!(read, originals.map(|raw| [UNFLAGGED, raw].concat()));
+        }
+    }
+}
+
+#[test]
 fn an_mboxo_file_reads_alike() {
     // mboxo quotes only the lines that are `From `, and a writer that does
     // not quote at all leaves a line that is no separator where it is.

@@ -399,14 +399,13 @@ fn count_mbox(data: &[u8]) -> Result<u32, Message> {
         rest = rest.get(line.len()..).unwrap_or_default();
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if after_blank && MessageFormat::is_mbox_separator(line) {
-            // As the engine reads it: a `From ` line with no mail field after
-            // it belongs to a body, and the first one must have one.
-            if MessageFormat::names_mail_field(rest) {
-                messages = messages.saturating_add(1);
-            } else if messages == 0 {
-                return Err(Message::Label("data.import.not_mbox"));
-            }
+        // As the engine reads it: a `From ` line no message follows belongs
+        // to a body.
+        if after_blank
+            && MessageFormat::is_mbox_separator(line)
+            && MessageFormat::starts_mbox_message(rest)
+        {
+            messages = messages.saturating_add(1);
         } else if messages == 0 && !line.is_empty() {
             return Err(Message::Label("data.import.not_mbox"));
         }
@@ -582,6 +581,9 @@ mod archive_tests {
     fn an_mbox_counts_its_messages_as_the_engine_reads_them() {
         let file = b"From - Mon Dec  1 00:00:00 2025\nSubject: One\nlost its indent\n\nbody\n\nFrom - Mon Dec  1 00:01:00 2025\nunquoted, so still the first body\n\nFrom - Mon Dec  1 00:02:00 2025\nSubject: Two\n\nbody\n";
         assert!(matches!(count_mbox(file), Ok(2)));
+        // The status headers of an export are evidence enough.
+        let exported = b"From - Mon Dec  1 00:00:00 2025\nStatus: O\nX-Note: 1\n\nbody\n";
+        assert!(matches!(count_mbox(exported), Ok(1)));
         assert!(matches!(
             count_mbox(b"From - Mon Dec  1 00:00:00 2025\nplain notes\n"),
             Err(Message::Label("data.import.not_mbox"))

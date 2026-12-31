@@ -1,9 +1,34 @@
 //! The picker and the engine must agree about unescaped From lines in old
 //! archives. A clock alone can just as easily belong to a body paragraph.
 
+use super::header_lines;
 use crate::MessageFormat;
 
 impl MessageFormat {
+    /// Whether `rest`, what follows a separator line, is a message: a mail
+    /// field stands in its header block, or one of the status headers right
+    /// after the line, where mail programs (FluxMail too) put them. Else the
+    /// line is one of a body, which some writers do not quote.
+    pub fn starts_mbox_message(rest: &[u8]) -> bool {
+        header_lines(rest)
+            .next()
+            .is_some_and(Self::is_status_header)
+            || Self::names_mail_field(rest)
+    }
+
+    /// Whether the header line starts `Status`, `X-Status` or
+    /// `X-Mozilla-Status`, which keep a message's flags in an mbox file.
+    pub fn is_status_header(line: &[u8]) -> bool {
+        let name = line
+            .iter()
+            .position(|byte| *byte == b':')
+            .and_then(|colon| line.get(..colon))
+            .unwrap_or_default()
+            .trim_ascii();
+        [&b"Status"[..], b"X-Status", b"X-Mozilla-Status"]
+            .iter()
+            .any(|status| name.eq_ignore_ascii_case(status))
+    }
     /// A sender followed by an envelope date. Recognize the customary
     /// asctime form, mail-style dates and numeric dates, without decoding
     /// the sender as UTF-8 or searching arbitrary prose for a timestamp.

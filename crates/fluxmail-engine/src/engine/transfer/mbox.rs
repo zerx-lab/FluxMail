@@ -81,7 +81,7 @@ fn lines_without_status(text: &[u8]) -> impl Iterator<Item = &[u8]> {
                 in_headers = false;
                 dropped = false;
             } else if !line.starts_with(b" ") && !line.starts_with(b"\t") {
-                dropped = is_status_header(line);
+                dropped = MessageFormat::is_status_header(line);
             }
             // The rest of a header goes where its first line went.
         }
@@ -123,23 +123,9 @@ fn write_status(out: &mut Vec<u8>, flags: MessageFlags) {
     out.extend_from_slice(format!("X-Mozilla-Status: {bits:04X}\n").as_bytes());
 }
 
-/// Whether the header line starts one of the headers [`write_status`]
-/// writes.
-fn is_status_header(line: &[u8]) -> bool {
-    let name = line
-        .iter()
-        .position(|byte| *byte == b':')
-        .and_then(|colon| line.get(..colon))
-        .unwrap_or_default()
-        .trim_ascii();
-    [&b"Status"[..], b"X-Status", b"X-Mozilla-Status"]
-        .iter()
-        .any(|status| name.eq_ignore_ascii_case(status))
-}
-
-/// The messages of an mbox file, in order. The first one tells whether the
-/// file is mail at all. A later `From ` line starts a message only when a
-/// mail field follows it: some writers leave such a line of a body unquoted.
+/// The messages of an mbox file, in order. A `From ` line starts one only
+/// when a message [follows it](MessageFormat::starts_mbox_message); the file
+/// is mail only when it opens with such a line.
 pub(super) fn read(data: &[u8]) -> Result<Vec<Imported>, Error> {
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let mut messages: Vec<Vec<u8>> = Vec::new();
@@ -151,25 +137,20 @@ pub(super) fn read(data: &[u8]) -> Result<Vec<Imported>, Error> {
         let line = without_eol(line);
         if after_blank
             && MessageFormat::is_mbox_separator(line)
-            && (current.is_none() || MessageFormat::names_mail_field(rest))
+            && MessageFormat::starts_mbox_message(rest)
         {
             finish(&mut messages, current.replace(Vec::new()));
         } else if let Some(message) = current.as_mut() {
             push_line(message, unquote(line));
         } else if !line.is_empty() {
             return Err(Error::InvalidTransfer(
-                "the file is not an mbox: it does not start with a `From ` line".to_owned(),
+                "the file is not an mbox: it does not start with a `From ` line and a message"
+                    .to_owned(),
             ));
         }
         after_blank = line.is_empty();
     }
     finish(&mut messages, current);
-    if messages
-        .first()
-        .is_some_and(|first| !MessageFormat::names_mail_field(first))
-    {
-        return Err(unrecognized());
-    }
     for raw in &messages {
         check_size(raw)?;
     }
@@ -197,13 +178,11 @@ pub(super) fn is_member(raw: &[u8]) -> Result<bool, Error> {
 fn check_message(raw: &[u8]) -> Result<(), Error> {
     check_size(raw)?;
     if !MessageFormat::has_mail_headers(raw) {
-        return Err(unrecognized());
+        return Err(Error::InvalidTransfer(
+            "no recognizable mail headers".to_owned(),
+        ));
     }
     Ok(())
-}
-
-fn unrecognized() -> Error {
-    Error::InvalidTransfer("no recognizable mail headers".to_owned())
 }
 
 /// The one message of an eml file.
