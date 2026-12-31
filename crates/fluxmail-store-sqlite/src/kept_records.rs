@@ -29,6 +29,7 @@ struct Name {
 
 /// A message something was just kept of.
 pub(crate) struct Dropped {
+    id: i64,
     name: Name,
     remote_id: Option<String>,
     email_id: Option<String>,
@@ -48,7 +49,7 @@ pub(crate) fn keep(
     let rows = query(
         db,
         &format!(
-            "SELECT a.id AS account_id, a.opened_mailbox, l.link, {} AS sender, m.date,
+            "SELECT m.id AS id, a.id AS account_id, a.opened_mailbox, l.link, {} AS sender, m.date,
                     r.record, u.requested_at, m.remote_id, m.email_id, m.draft
              FROM messages AS m
              JOIN mailboxes AS b ON b.id = m.mailbox_id
@@ -95,6 +96,7 @@ pub(crate) fn keep(
 
 fn dropped(row: &QueryResult) -> Result<Dropped, StorageError> {
     Ok(Dropped {
+        id: column(row, "id")?,
         name: Name {
             account: column(row, "account_id")?,
             link: column(row, "link")?,
@@ -161,7 +163,9 @@ fn claim(
 /// Gives what was just kept to a copy of the message that is stored already,
 /// adding that one to `changed`. A copy the server numbers otherwise may be
 /// another message with the same headers: it is left to take the record only
-/// when it arrives. Returns whether a task reminder came back.
+/// when it arrives. So is, when the server identifies neither, one that was
+/// stored before the dropped message or is in trash, junk or drafts: that is
+/// likelier an older duplicate. Returns whether a task reminder came back.
 pub(crate) fn claim_stored(
     db: &impl ConnectionTrait,
     kept: &[Dropped],
@@ -174,6 +178,8 @@ pub(crate) fn claim_stored(
          WHERE l.account_id = ?1 AND l.link = ?2 AND l.kind = {OWN}
            AND m.date = ?3 AND {} = ?4 AND m.pending = 0 AND b.local = 0 AND m.draft = ?5
            AND m.remote_id IS ?6 AND (?6 IS NOT NULL OR m.email_id IS ?7)
+           AND (coalesce(?6, ?7) IS NOT NULL
+                OR m.id > ?8 AND b.role NOT IN ('trash', 'junk', 'drafts'))
          ORDER BY b.role IN ('trash', 'junk', 'drafts'), b.role = 'all', m.id
          LIMIT 1",
         key_sql("m.sender_address")
@@ -192,6 +198,7 @@ pub(crate) fn claim_stored(
                 dropped.draft.into(),
                 dropped.remote_id.clone().into(),
                 dropped.email_id.clone().into(),
+                dropped.id.into(),
             ],
         )?;
         let Some(row) = rows.first() else {

@@ -19,6 +19,7 @@ impl KeptRecord {
 
 /// A message something was just kept of.
 pub(super) struct Dropped {
+    id: MessageId,
     name: MessageName,
     remote_id: Option<String>,
     email_id: Option<String>,
@@ -47,6 +48,7 @@ impl StorageData {
                 unsubscribe_requested_at: message.unsubscribe_requested_at,
             });
             dropped.push(Dropped {
+                id: message.summary.id,
                 name,
                 remote_id: message.remote_id.clone(),
                 email_id: message.email_id.clone(),
@@ -113,9 +115,12 @@ impl StorageData {
     }
 
     /// Gives what was just kept to a stored copy of the message that the
-    /// server does not number otherwise, adding that one to `changed`.
+    /// server does not number otherwise, adding that one to `changed`. When
+    /// the server identifies neither, only a copy stored later and outside
+    /// trash, junk and drafts takes it.
     pub(super) fn claim_stored(&mut self, kept: &[Dropped], changed: &mut BTreeSet<MessageId>) {
         for dropped in kept {
+            let identified = dropped.remote_id.is_some() || dropped.email_id.is_some();
             let copy = self
                 .messages
                 .iter()
@@ -127,6 +132,7 @@ impl StorageData {
                         && copy.name().as_ref() == Some(&dropped.name)
                 })
                 .filter_map(|copy| self.preference(copy))
+                .filter(|&(hidden, _, id)| identified || !hidden && id > dropped.id)
                 .min();
             if let Some((_, _, id)) = copy
                 && self.claim_records(&dropped.name, id)

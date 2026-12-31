@@ -418,6 +418,28 @@ fn a_record_moves_to_the_copy_stored_before_its_removal() {
 }
 
 #[test]
+fn another_delivery_of_the_same_headers_leaves_the_record_to_the_new_copy() {
+    // Stored before the message, and stored after it but thrown away.
+    for (role, older) in [(MailboxRole::Sent, true), (MailboxRole::Trash, false)] {
+        let mut db = empty_storage();
+        let who = account(&mut db);
+        let inbox = folder(&mut db, who, MailboxRole::Inbox);
+        let other = folder(&mut db, who, role);
+        let all = folder(&mut db, who, MailboxRole::All);
+        let first = older.then(|| insert(&mut db, other, plain(1)));
+        let source = insert(&mut db, inbox, plain(1));
+        let duplicate = first.unwrap_or_else(|| insert(&mut db, other, plain(1)));
+        let saved = record("Call", 5000);
+        db.set_message_record(source, &saved).unwrap();
+
+        assert!(db.remove_synced_copies(&[source]).unwrap().is_empty());
+        assert_eq!(held_record(&db, duplicate), MessageRecord::default());
+        let arrived = insert(&mut db, all, plain(1));
+        assert_eq!(held_record(&db, arrived), saved);
+    }
+}
+
+#[test]
 fn a_renumbered_renamed_or_removed_folder_keeps_the_records() {
     let mut db = empty_storage();
     let who = account(&mut db);
