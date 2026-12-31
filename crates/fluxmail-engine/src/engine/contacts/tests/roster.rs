@@ -118,8 +118,11 @@ fn staff_moves_require_individual_approval_and_a_current_local_group_preview() {
     assert_eq!(first.outcomes, [Action::Mismatch; 2]);
     assert_eq!(first.work_changes.len(), 1);
     assert_eq!(
-        first.work_changes.get(&0).unwrap().current.department,
-        "Research"
+        first
+            .work_changes
+            .get(&0)
+            .map(|row| row.current.department.as_str()),
+        Some("Research")
     );
     let approve = |plan: &ContactRosterReview, replace_rows| {
         rig.engine.execute(Command::ImportContactRoster {
@@ -148,7 +151,12 @@ fn staff_moves_require_individual_approval_and_a_current_local_group_preview() {
         Err(Error::ContactImportConflict)
     ));
     let updated = review(&rig, &rows);
-    assert_eq!(updated.work_changes.get(&0).unwrap().groups, ["Old team"]);
+    assert!(
+        updated
+            .work_changes
+            .get(&0)
+            .is_some_and(|row| row.groups == ["Old team"])
+    );
     let mut current = state_of(&rig, id).unwrap();
     current.contact.fields.notes = "private".into();
     rig.fx.storage.clone().update_contact(&current).unwrap();
