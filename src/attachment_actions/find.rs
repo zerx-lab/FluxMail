@@ -1,6 +1,6 @@
 //! On-demand search of the same bounded text we can preview. No content
-//! index or preview-cache file is written. Each file is dropped before the
-//! next one is read and the caller keeps at most one plain-text excerpt.
+//! index or preview-cache file is written. One message is read at a time
+//! and the caller keeps at most one plain-text excerpt per file.
 use super::{AttachmentActions, AttachmentData};
 use crate::{
     attachment_preview::{
@@ -10,7 +10,10 @@ use crate::{
     mail_security::clean_invisible_text,
     store::Message,
 };
-use fluxmail_proto::{Attachment, AttachmentAction, AttachmentRef, LocalAttachmentPreview};
+use fluxmail_proto::{
+    ArchivedId, Attachment, AttachmentAction, AttachmentRef, Bytes, LocalAttachmentPreview,
+    MessageId,
+};
 use nsh_core::element::blocking;
 use std::sync::Arc;
 
@@ -25,27 +28,63 @@ pub(crate) enum TextMatch {
 }
 
 impl AttachmentActions {
+    pub(crate) async fn local_text_sources<'a>(
+        self,
+        message: MessageId,
+        generation: u64,
+        files: impl Iterator<Item = &'a Attachment>,
+        remaining: &mut u64,
+    ) -> Result<Vec<Result<Bytes, TextMatch>>, Message> {
+        let mut parts = Vec::new();
+        let skipped: Vec<_> = files
+            .map(|file| {
+                if ArchivedId::of(message).is_some() {
+                    Some(TextMatch::NotLocal)
+                } else if *remaining == 0 || file.size > LocalAttachmentPreview::MAX_BYTES {
+                    Some(TextMatch::Limit)
+                } else if file.part.0.starts_with("secure:") {
+                    Some(TextMatch::Protected)
+                } else {
+                    parts.push(file.part.clone());
+                    None
+                }
+            })
+            .collect();
+        let mut reads = self
+            .store
+            .local_attachment_previews(message, generation, parts, *remaining)
+            .await?
+            .into_iter();
+        let mut sources = Vec::with_capacity(skipped.len());
+        for skip in skipped {
+            if let Some(reason) = skip {
+                sources.push(Err(reason));
+                continue;
+            }
+            let read = reads.next().ok_or(Message::MailOperation)?;
+            let unavailable = if *remaining == 0 {
+                TextMatch::Limit
+            } else {
+                TextMatch::NotLocal
+            };
+            *remaining = remaining
+                .checked_sub(read.inspected)
+                .ok_or(Message::MailOperation)?;
+            sources.push(read.data.ok_or(unavailable));
+        }
+        Ok(sources)
+    }
+
     pub(crate) async fn find_local_text(
         self,
         source: AttachmentRef,
         attachment: Attachment,
         term: &str,
-        remaining: &mut u64,
+        bytes: Bytes,
     ) -> Result<TextMatch, Message> {
-        if *remaining == 0 || attachment.size > LocalAttachmentPreview::MAX_BYTES {
-            return Ok(TextMatch::Limit);
-        }
         if source.part != attachment.part || source.part.0.starts_with("secure:") {
             return Ok(TextMatch::Protected);
         }
-        let read = self
-            .store
-            .local_attachment_preview(source.clone(), *remaining)
-            .await?;
-        *remaining = remaining.saturating_sub(read.inspected);
-        let Some(bytes) = read.data else {
-            return Ok(TextMatch::NotLocal);
-        };
         if !u64::try_from(bytes.0.len()).is_ok_and(|size| size <= LocalAttachmentPreview::MAX_BYTES)
         {
             return Ok(TextMatch::Limit);

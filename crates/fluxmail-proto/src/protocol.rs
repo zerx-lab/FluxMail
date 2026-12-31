@@ -123,6 +123,14 @@ pub enum Query {
         source: crate::AttachmentRef,
         remaining: u64,
     },
+    /// Selected siblings only, in request order. One entry per distinct
+    /// part, with no remote fallback or writes to the attachment cache.
+    LocalAttachmentPreviews {
+        message: MessageId,
+        generation: u64,
+        parts: Vec<PartId>,
+        remaining: u64,
+    },
     /// Up to `limit` messages of `scope`, newest first, older than `before`
     /// when given (the last message of the previous page).
     Messages {
@@ -908,6 +916,7 @@ pub enum Response {
     LocalMessageFiles(Option<crate::AttachmentMatch>),
     CompareAttachments(crate::AttachmentComparison),
     LocalAttachmentPreview(crate::LocalAttachmentPreview),
+    LocalAttachmentPreviews(Vec<crate::LocalAttachmentPreview>),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<ThreadNode>),
     ThreadPage(crate::CorrespondencePage),
@@ -5201,6 +5210,19 @@ mod tests {
             source: source.clone(),
             remaining: crate::LocalAttachmentPreview::BATCH_BYTES,
         });
+        round_trip(&Query::LocalAttachmentPreviews {
+            message: source.message,
+            generation: source.generation,
+            parts: vec![source.part.clone(), PartId("2.2".into())],
+            remaining: crate::LocalAttachmentPreview::BATCH_BYTES,
+        });
+        round_trip(&Response::LocalAttachmentPreviews(vec![
+            crate::LocalAttachmentPreview {
+                data: Some(Bytes(vec![0, 128, 255])),
+                inspected: 512,
+            },
+            crate::LocalAttachmentPreview::default(),
+        ]));
         for data in [None, Some(Bytes(vec![0, 128, 255]))] {
             round_trip(&Response::LocalAttachmentPreview(
                 crate::LocalAttachmentPreview {

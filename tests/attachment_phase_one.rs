@@ -808,6 +808,33 @@ fn find_local_text_narrows_a_selection_without_using_file_names_or_changing_hist
 }
 
 #[test]
+fn find_local_text_reaches_the_last_selected_sibling_in_a_large_message() {
+    let dir = tempdir().unwrap();
+    let padding = "x".repeat(3 * 1024 * 1024);
+    let mut files = vec![("padding.bin", padding.as_str())];
+    files.extend([("report.txt", "first"); 31]);
+    files.push(("final.txt", "last reference 365"));
+    seed(dir.path(), "ada@example.org", false, &files);
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("padding.bin").unwrap();
+    app.type_text(SEARCH, "type:txt").unwrap();
+    app.wait_for_gone("padding.bin", GONE).unwrap();
+    click(&mut app, "id:attachment-select-all");
+    app.wait_for("32 selected").unwrap();
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Find in selected files…]");
+    app.type_text("label:Text to find", "reference").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Matches 1 · Searched 32 · Couldn’t check 0")
+        .unwrap();
+    app.wait_for("id:attachment-find-rows >> text:/last reference 365/")
+        .unwrap();
+    click(&mut app, "role:button[Select matches only]");
+    app.wait_for("1 selected").unwrap();
+}
+
+#[test]
 fn find_local_text_on_a_phone_keeps_selection_when_the_user_goes_back() {
     let dir = tempdir().unwrap();
     seed(

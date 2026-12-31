@@ -52,11 +52,11 @@ pub struct AttachmentComparison {
 /// One explicitly selected part for a local search. Never opens a server
 /// connection, decrypts protected mail or adds a file to recent history.
 /// No payload if stale, unavailable or over the read budget.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalAttachmentPreview {
     pub data: Option<crate::Bytes>,
-    /// Includes reading the MIME source even if decoding failed. Subtract
-    /// this from the batch allowance before asking about the next file.
+    /// The first part read from a MIME source pays for it even if decoding
+    /// fails. Later siblings sharing that read have zero additional cost.
     pub inspected: u64,
 }
 

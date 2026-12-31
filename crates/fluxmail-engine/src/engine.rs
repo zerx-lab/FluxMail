@@ -210,6 +210,14 @@ impl Engine {
             Query::LocalAttachmentPreview { source, remaining } => self
                 .local_attachment_preview(&source, remaining)
                 .map(Response::LocalAttachmentPreview),
+            Query::LocalAttachmentPreviews {
+                message,
+                generation,
+                parts,
+                remaining,
+            } => self
+                .local_attachment_previews(message, generation, parts, remaining)
+                .map(Response::LocalAttachmentPreviews),
             Query::LocalMessageFiles { account, message } => self
                 .local_message_files(account, message)
                 .map(Response::LocalMessageFiles),

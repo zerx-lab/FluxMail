@@ -46,16 +46,27 @@ impl AttachmentSaves {
 }
 
 impl Store {
-    pub(crate) async fn local_attachment_preview(
+    pub(crate) async fn local_attachment_previews(
         self,
-        source: fluxmail_proto::AttachmentRef,
+        message: MessageId,
+        generation: u64,
+        parts: Vec<PartId>,
         remaining: u64,
-    ) -> Result<fluxmail_proto::LocalAttachmentPreview, super::Message> {
+    ) -> Result<Vec<fluxmail_proto::LocalAttachmentPreview>, super::Message> {
+        let count = parts.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         match self
-            .request(Query::LocalAttachmentPreview { source, remaining })
+            .request(Query::LocalAttachmentPreviews {
+                message,
+                generation,
+                parts,
+                remaining,
+            })
             .await?
         {
-            Response::LocalAttachmentPreview(preview) => Ok(preview),
+            Response::LocalAttachmentPreviews(reads) if reads.len() == count => Ok(reads),
             _ => Err(super::Message::MailOperation),
         }
     }
