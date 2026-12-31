@@ -159,7 +159,8 @@ pub(crate) fn restore(
     }
     write(db, |txn| {
         let mut changed = BTreeSet::new();
-        for (parked, id) in back {
+        // Latest first: what was set meanwhile wins over an older row.
+        for (parked, id) in back.into_iter().rev() {
             let message = id.get();
             let values = || vec![parked.into(), message.into()];
             if let Some((record, requested_at)) = private.remove(&parked) {

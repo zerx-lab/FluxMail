@@ -72,19 +72,27 @@ impl<P: Copy + Ord> ParkedMatches<P> {
         );
     }
 
-    /// A target can receive at most one row, even if it is the only
-    /// known label for several parked copies.
+    /// A target takes every row of its original, which was parked again each
+    /// time the mailbox closed before it was restored. Of weaker matches it
+    /// takes one row at most, even if it is the only known label for several
+    /// parked copies.
     #[must_use]
     pub fn resolve(self) -> BTreeMap<P, MessageId> {
-        let mut sources = BTreeMap::new();
+        let mut back = BTreeMap::new();
+        let mut rivals = BTreeMap::new();
         for (parked, (strength, target)) in self.targets {
             if let Some(id) = target {
-                choose(&mut sources, id, strength, Some(parked));
+                if strength == Strength::Original {
+                    back.insert(parked, id);
+                }
+                choose(&mut rivals, id, strength, Some(parked));
             }
         }
-        sources
-            .into_iter()
-            .filter_map(|(id, (_, parked))| Some((parked?, id)))
-            .collect()
+        back.extend(
+            rivals
+                .into_iter()
+                .filter_map(|(id, (_, parked))| Some((parked?, id))),
+        );
+        back
     }
 }

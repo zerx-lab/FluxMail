@@ -68,6 +68,34 @@ fn another_protocol_parks_what_the_jmap_mailbox_held_and_forgets_its_name() {
 }
 
 #[test]
+fn a_message_parked_again_before_its_round_ended_gets_every_row_back() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "own").unwrap();
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let first = insert(&mut db, inbox, item(1, "first"));
+    db.set_message_record(first, &follow("Before", 5000))
+        .unwrap();
+    db.set_snoozed(&[first], Some(4500)).unwrap();
+    reopen(&mut db, who);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let meanwhile = insert(&mut db, inbox, item(1, "first"));
+    // Edited before a complete round gave the first row back.
+    db.set_message_record(meanwhile, &follow("Meanwhile", 7000))
+        .unwrap();
+    reopen(&mut db, who);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let back = insert(&mut db, inbox, item(1, "first"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [back]);
+    let mut record = follow("Meanwhile", 7000);
+    record.other_tasks = vec![follow("Before", 5000).task.unwrap()];
+    assert_eq!(db.message_record(back).unwrap(), Some(record));
+    assert_eq!(row(&db, back).snoozed_until, Some(4500));
+    assert_eq!(db.next_task_reminder().unwrap(), Some((back, 7000)));
+    assert!(db.restore_parked(who).unwrap().is_empty());
+}
+
+#[test]
 fn parked_records_follow_the_server_id_even_if_a_resend_kept_the_folder() {
     let mut db = empty_storage();
     let who = account(&mut db);
