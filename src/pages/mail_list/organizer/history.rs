@@ -157,15 +157,19 @@ impl Panel {
         };
         let rows = computed(move || {
             if self.current() {
-                store.claim_batches(self.account).map(|mut batches| {
-                    if matches!(self.page.get(), Page::Line(_) | Page::Supplement) {
-                        // A send update must not erase a typed payment or
-                        // silently replace the selected sending identity.
-                        for batch in &mut batches {
-                            batch.deliveries.clear();
-                        }
+                store.claim_batches(self.account).map(|batches| {
+                    let total = batches.len();
+                    let index = self.batch.get().min(total.saturating_sub(1));
+                    let mut current = batches.get(index).cloned();
+                    // A send update must not erase a typed payment or
+                    // silently replace the selected sending identity.
+                    if matches!(self.page.get(), Page::Line(_) | Page::Supplement)
+                        && let Some(batch) = &mut current
+                        && !batch.deliveries.is_empty()
+                    {
+                        Rc::make_mut(batch).deliveries.clear();
                     }
-                    Rc::new(batches)
+                    (current, index, total)
                 })
             } else {
                 Err(Message::Label("finance.history.changed"))
@@ -189,7 +193,7 @@ impl Panel {
                         .map(|e| view().px_5().child(ui::inline_error(move || e.text())))
                 }))
                 .child(dynamic(move || {
-                    let batches = match rows.get() {
+                    let (current, index, total) = match rows.get() {
                         Ok(rows) => rows,
                         Err(error) => {
                             return ui::dialog_body()
@@ -197,17 +201,16 @@ impl Panel {
                                 .into_element();
                         }
                     };
-                    let index = self.batch.get().min(batches.len().saturating_sub(1));
-                    let Some(current) = batches.get(index) else {
+                    let Some(current) = current else {
                         return ui::dialog_body()
                             .child(ui::note(tr("finance.history.empty")))
                             .into_element();
                     };
                     let page = self.page.get();
                     untracked(|| {
-                        let held = stored(Rc::new(current.clone()));
+                        let held = stored(current);
                         match page {
-                            Page::List => self.list(held, index, batches.len()).into_element(),
+                            Page::List => self.list(held, index, total).into_element(),
                             Page::Line(i) => self.detail(held, i).into_element(),
                             Page::Deliveries => self.delivery(held).into_element(),
                             Page::Supplement => self.supplement(held).into_element(),

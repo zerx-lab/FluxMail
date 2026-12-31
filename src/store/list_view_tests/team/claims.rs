@@ -6,6 +6,7 @@ use fluxmail_proto::{
     Expense, Failure, FailureKind, OutboxId, OutboxItem, OutboxKind, OutboxState,
 };
 
+mod capacity;
 mod month;
 pub(super) use month::before_page;
 
@@ -25,6 +26,7 @@ pub(super) fn fixture(store: Store) {
             );
         });
     });
+    capacity::fixture(store);
     month::fixture(store);
     on_host_event("verify-reimbursement-log", move |_| {
         store.run_operation(async move {

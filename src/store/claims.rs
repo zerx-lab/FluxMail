@@ -1,22 +1,23 @@
 //! Device-only reimbursement register. Each batch is opt-in and tied to
 //! the reviewed mailbox. No body, blind recipient, private note or copy
 //! of an attachment is written to preferences.
+mod history;
+
 use fluxmail_proto::{
     AccountId, ComposeId, Draft, Event, Expense, ExpenseStatus, FailureKind, MessageId, OutboxId,
     OutboxItem, OutboxKind, OutboxState,
 };
-use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
 };
 
 use super::{ComposeSender, Message, Store, mailbox_scope::MailboxKey};
 
-const KEY: &str = "fluxmail.expense_history.v1";
-const LIMIT: usize = 4 * 1024 * 1024;
 const FAILURE: Message = Message::Label("finance.history.error");
 const CHANGED: Message = Message::Label("finance.history.changed");
 
@@ -184,23 +185,26 @@ pub(super) struct Monitor {
     verified: HashMap<(AccountId, OutboxId), Verified>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Book(Vec<Batch>);
+/// Defer decoding until history is opened or an outbox item needs it.
+pub(super) type Register = OnceCell<Option<Book>>;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Book {
+    batches: Vec<Rc<Batch>>,
+    files: Rc<HashMap<String, history::Part>>,
+}
+
 impl Book {
-    pub(super) fn load() -> Option<Self> {
-        match Storage::get_item(KEY) {
-            Some(json) => serde_json::from_str(&json).ok(),
-            None => Some(Self::default()),
-        }
+    fn current(register: &Register) -> Option<&Self> {
+        register.get_or_init(Self::load).as_ref()
     }
 
-    fn save(self, store: Store) -> Result<(), Message> {
-        let json = serde_json::to_string(&self).map_err(|_| FAILURE)?;
-        if json.len() > LIMIT {
-            return Err(Message::Label("finance.history.full"));
-        }
-        Storage::set_item(KEY, json).map_err(|_| FAILURE)?;
-        store.claims.set(Some(self));
+    fn save(mut self, store: Store) -> Result<(), Message> {
+        self.files = store.claims.with_untracked(|register| {
+            let old = Self::current(register).ok_or(FAILURE)?;
+            self.persist(old).map(Rc::new)
+        })?;
+        store.claims.set(OnceCell::from(Some(self)));
         Ok(())
     }
 
@@ -227,10 +231,11 @@ impl Book {
                 && a.subject == item.subject
         });
         if let Some(attempt) = attempt
-            && let Some(batch) = book.to_mut().0.iter_mut().find(|b| {
+            && let Some(batch) = book.to_mut().batches.iter_mut().find(|b| {
                 b.id == attempt.track.id && &b.scope == scope && b.account == item.account
             })
         {
+            let batch = Rc::make_mut(batch);
             batch.deliveries.push(Delivery {
                 outbox: item.id,
                 queued: item.queued_at,
@@ -255,7 +260,7 @@ impl Book {
             return;
         }
         for (i, batch) in book
-            .0
+            .batches
             .iter()
             .enumerate()
             .rev()
@@ -286,9 +291,9 @@ impl Book {
             if stage != row.stage
                 && let Some(line) = book
                     .to_mut()
-                    .0
+                    .batches
                     .get_mut(i)
-                    .and_then(|batch| batch.deliveries.get_mut(j))
+                    .and_then(|batch| Rc::make_mut(batch).deliveries.get_mut(j))
             {
                 line.stage = stage;
             }
@@ -298,12 +303,17 @@ impl Book {
 }
 
 impl Store {
-    pub(crate) fn claim_batches(self, account: AccountId) -> Result<Vec<Batch>, Message> {
+    fn claim_book(self) -> Option<Book> {
+        self.claims
+            .with_untracked(|entry| Book::current(entry).cloned())
+    }
+
+    pub(crate) fn claim_batches(self, account: AccountId) -> Result<Vec<Rc<Batch>>, Message> {
         let scope = self.task_scope(account).ok_or(CHANGED)?;
         self.claims.with(|book| {
-            let book = book.as_ref().ok_or(FAILURE)?;
+            let book = Book::current(book).ok_or(FAILURE)?;
             Ok(book
-                .0
+                .batches
                 .iter()
                 .rev()
                 .filter(|b| b.account == account && b.scope == scope)
@@ -329,7 +339,7 @@ impl Store {
         {
             return Err(CHANGED);
         }
-        let mut book = self.claims.get_untracked().ok_or(FAILURE)?;
+        let mut book = self.claim_book().ok_or(FAILURE)?;
         let batch = Batch {
             id: uuid::Uuid::new_v4().to_string(),
             account,
@@ -339,7 +349,7 @@ impl Store {
             deliveries: Vec::new(),
         };
         let track = batch.track(false);
-        book.0.push(batch);
+        book.batches.push(Rc::new(batch));
         book.save(self)?;
         Ok(track)
     }
@@ -349,28 +359,28 @@ impl Store {
         prior: &Batch,
         change: impl FnOnce(&mut Vec<Line>) -> Result<(), Message>,
     ) -> Result<(), Message> {
-        let mut book = self.claims.get_untracked().ok_or(FAILURE)?;
+        let mut book = self.claim_book().ok_or(FAILURE)?;
         if self.task_scope(prior.account).as_ref() != Some(&prior.scope) {
             return Err(CHANGED);
         }
         let latest = book
-            .0
+            .batches
             .iter_mut()
             .find(|b| b.id == prior.id && b.scope == prior.scope && b.lines == prior.lines)
             .ok_or(CHANGED)?;
-        change(&mut latest.lines)?;
+        change(&mut Rc::make_mut(latest).lines)?;
         book.save(self)
     }
 
     pub(crate) fn remove_claim(self, prior: &Batch) -> Result<(), Message> {
-        let mut book = self.claims.get_untracked().ok_or(FAILURE)?;
+        let mut book = self.claim_book().ok_or(FAILURE)?;
         if self.task_scope(prior.account).as_ref() != Some(&prior.scope) {
             return Err(CHANGED);
         }
-        let Some(index) = book.0.iter().position(|b| b == prior) else {
+        let Some(index) = book.batches.iter().position(|b| b.as_ref() == prior) else {
             return Err(CHANGED);
         };
-        book.0.remove(index);
+        book.batches.remove(index);
         book.save(self)?;
         self.claim_monitor.with(|watch| {
             watch.verified.retain(|_, item| item.batch != prior.id);
@@ -429,13 +439,11 @@ impl Store {
         match event {
             Event::AccountRemoved { id } => {
                 self.retire_claims(*id);
-                {
-                    if let Some(mut book) = self.claims.get_untracked() {
-                        let before = book.0.len();
-                        book.0.retain(|b| b.account != *id);
-                        if before != book.0.len() {
-                            self.save_observation(book);
-                        }
+                if let Some(mut book) = self.claim_book() {
+                    let before = book.batches.len();
+                    book.batches.retain(|b| b.account != *id);
+                    if before != book.batches.len() {
+                        self.save_observation(book);
                     }
                 }
             }
@@ -446,11 +454,11 @@ impl Store {
                 else {
                     return;
                 };
-                let Some(mut book) = self.claims.get_untracked() else {
+                let Some(mut book) = self.claim_book() else {
                     return;
                 };
                 let Some(row) = book
-                    .0
+                    .batches
                     .iter_mut()
                     .find(|b| {
                         b.account == *account
@@ -458,7 +466,7 @@ impl Store {
                             && self.task_scope(*account).as_ref() == Some(&b.scope)
                     })
                     .and_then(|b| {
-                        b.deliveries.iter_mut().rev().find(|d| {
+                        Rc::make_mut(b).deliveries.iter_mut().rev().find(|d| {
                             d.outbox == *id && d.stage.active() && d.signature == verified.signature
                         })
                     })
@@ -482,11 +490,11 @@ impl Store {
             return;
         }
         let changed = self.claims.with_untracked(|book| {
-            let source = book.as_ref().filter(|b| !b.0.is_empty())?;
+            let source = Book::current(book).filter(|b| !b.batches.is_empty())?;
             // A long claim register may contain thousands of invoices.
             // Unrelated jobs and unchanged progress must not copy or save it.
             let pending: HashSet<_> = source
-                .0
+                .batches
                 .iter()
                 .flat_map(|batch| {
                     batch
@@ -524,9 +532,9 @@ impl Store {
     }
 
     fn save_observation(self, book: Book) {
-        if book.save(self).is_err() {
+        if let Err(issue) = book.save(self) {
             self.notifications
-                .push("finance.history.title", None, FAILURE);
+                .push("finance.history.title", None, issue);
         }
     }
 }
