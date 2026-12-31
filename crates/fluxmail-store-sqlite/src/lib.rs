@@ -1133,8 +1133,11 @@ impl Storage for SqliteStorage {
         pending: bool,
     ) -> Result<Relocated, StorageError> {
         let ids = ids.to_vec();
-        self.worker
-            .run(move |db| relocate::move_messages(db, &ids, to, pending))
+        let (done, alarm) = self
+            .worker
+            .run(move |db| relocate::move_messages(db, &ids, to, pending))?;
+        self.restored_alarm |= alarm;
+        Ok(done)
     }
 
     fn copy_messages(
@@ -1150,7 +1153,9 @@ impl Storage for SqliteStorage {
 
     fn relocate_messages(&mut self, moves: &[Relocation]) -> Result<Relocated, StorageError> {
         let moves = moves.to_vec();
-        self.worker.run(move |db| relocate::relocate(db, &moves))
+        let (done, alarm) = self.worker.run(move |db| relocate::relocate(db, &moves))?;
+        self.restored_alarm |= alarm;
+        Ok(done)
     }
 
     // Bodies and parts

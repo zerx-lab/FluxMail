@@ -439,6 +439,46 @@ fn another_delivery_of_the_same_headers_leaves_the_record_to_the_new_copy() {
     }
 }
 
+/// Moves `message` to `to` by the person's move, or by the server's answer
+/// to one.
+fn put(db: &mut impl Storage, message: MessageId, to: MailboxId, settled: bool) -> Relocated {
+    if settled {
+        db.relocate_messages(&[Relocation {
+            id: message,
+            mailbox: to,
+            uid: None,
+            remote_id: None,
+        }])
+        .unwrap()
+    } else {
+        db.move_messages(&[message], to, false).unwrap()
+    }
+}
+
+#[test]
+fn a_record_returns_when_its_trashed_copy_is_moved_back() {
+    for settled in [false, true] {
+        let mut db = empty_storage();
+        let who = account(&mut db);
+        let inbox = folder(&mut db, who, MailboxRole::Inbox);
+        let trash = folder(&mut db, who, MailboxRole::Trash);
+        let junk = folder(&mut db, who, MailboxRole::Junk);
+        let source = insert(&mut db, inbox, plain(1));
+        let saved = record("Call", 5000);
+        db.set_message_record(source, &saved).unwrap();
+        // Trash is read before the folder the message left.
+        let copy = insert(&mut db, trash, plain(1));
+        assert!(db.remove_synced_copies(&[source]).unwrap().is_empty());
+
+        assert!(put(&mut db, copy, junk, settled).marked.is_empty());
+        let changed = put(&mut db, copy, inbox, settled);
+
+        assert_eq!(ids(&changed.marked), [copy]);
+        assert_eq!(held_record(&db, copy), saved);
+        assert!(db.take_restored_alarm());
+    }
+}
+
 #[test]
 fn a_renumbered_renamed_or_removed_folder_keeps_the_records() {
     let mut db = empty_storage();

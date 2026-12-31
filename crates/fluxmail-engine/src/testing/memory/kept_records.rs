@@ -2,7 +2,7 @@
 //! implementation keeps them.
 
 use super::{AccountId, BTreeSet, MailboxRole, MessageId, MessageName, StorageData, StoredMessage};
-use fluxmail_proto::{MessageRecord, SubscriptionKey};
+use fluxmail_proto::{MailboxId, MessageRecord, SubscriptionKey};
 
 pub(super) struct KeptRecord {
     pub(super) name: MessageName,
@@ -15,6 +15,14 @@ impl KeptRecord {
     pub(super) fn account(&self) -> AccountId {
         self.name.account
     }
+}
+
+/// Whether folders of `role` hold what was set aside.
+fn hides(role: MailboxRole) -> bool {
+    matches!(
+        role,
+        MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts
+    )
 }
 
 /// A message something was just kept of.
@@ -101,17 +109,39 @@ impl StorageData {
         !kept.is_empty()
     }
 
+    /// Gives message `id`, which just left mailbox `from`, what is kept under
+    /// its name when that brought it out of trash, junk or drafts into another
+    /// folder of the server, adding it to `changed`.
+    pub(super) fn claim_restored(
+        &mut self,
+        from: MailboxId,
+        id: MessageId,
+        changed: &mut BTreeSet<MessageId>,
+    ) {
+        if !self
+            .mailbox(from)
+            .is_some_and(|from| hides(from.mailbox.role))
+        {
+            return;
+        }
+        let name = self.location(id).and_then(|(message, _)| {
+            let shown = self.preference(message).is_some_and(|(hidden, ..)| !hidden);
+            shown.then(|| message.name()).flatten()
+        });
+        if let Some(name) = name
+            && self.claim_records(&name, id)
+        {
+            changed.insert(id);
+        }
+    }
+
     /// How much a copy is preferred to take over local work: one outside
     /// trash, junk and drafts, then outside All Mail, then the oldest.
     /// `None` in a local folder.
     pub(super) fn preference(&self, copy: &StoredMessage) -> Option<(bool, bool, MessageId)> {
         let folder = self.mailbox(copy.summary.mailbox)?;
         let role = folder.mailbox.role;
-        let hidden = matches!(
-            role,
-            MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts
-        );
-        (!folder.local).then_some((hidden, role == MailboxRole::All, copy.summary.id))
+        (!folder.local).then_some((hides(role), role == MailboxRole::All, copy.summary.id))
     }
 
     /// Gives what was just kept to a stored copy of the message that the

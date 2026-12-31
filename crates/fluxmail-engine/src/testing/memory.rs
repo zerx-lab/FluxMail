@@ -3843,6 +3843,7 @@ impl Storage for MemoryStorage {
                 && let Some(holder) = data.holder_of_remote(to, remote, id)
             {
                 done.relinked |= data.yield_to(id, holder, &mut marked);
+                data.claim_restored(from, holder, &mut marked);
                 done.dropped.push(id);
                 continue;
             }
@@ -3857,6 +3858,7 @@ impl Storage for MemoryStorage {
                 message.uid = uid;
                 message.pending = pending;
                 moved.push(id);
+                data.claim_restored(from, id, &mut marked);
             }
         }
         data.show_screening();
@@ -3984,6 +3986,7 @@ impl Storage for MemoryStorage {
                     Some(holder) => {
                         data.arrived(holder, id);
                         done.relinked |= data.yield_to(id, holder, &mut marked);
+                        data.claim_restored(from, holder, &mut marked);
                     }
                     None => data.drop_messages(&[id]),
                 }
@@ -4030,6 +4033,7 @@ impl Storage for MemoryStorage {
             if message.generation != generation {
                 data.forget_usage(id);
             }
+            data.claim_restored(from, id, &mut marked);
             moved.push(id);
         }
         data.show_screening();

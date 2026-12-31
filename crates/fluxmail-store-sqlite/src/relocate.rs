@@ -313,19 +313,20 @@ pub(crate) fn move_messages(
     ids: &[MessageId],
     to: MailboxId,
     pending: bool,
-) -> Result<Relocated, StorageError> {
+) -> Result<(Relocated, bool), StorageError> {
     if ids.is_empty() {
-        return Ok(Relocated::default());
+        return Ok(Default::default());
     }
     write(db, |txn| {
         let Some(account) = account_of(txn, to)? else {
-            return Ok(Relocated::default());
+            return Ok(Default::default());
         };
         let (mut top, mut bottom) = (None, None);
         let mut moved = Vec::with_capacity(ids.len());
         let mut dropped = Vec::new();
         let mut marked = BTreeSet::new();
         let (mut meetings, mut relinked) = (None, false);
+        let mut alarm = false;
         for &id in ids {
             let Some(from) = source(txn, id)? else {
                 continue;
@@ -338,6 +339,7 @@ pub(crate) fn move_messages(
                 && let Some(holder) = holder_of_remote(txn, to, remote, Some(id.get()))?
             {
                 relinked |= yield_to(txn, id, holder, &mut marked, &mut meetings)?;
+                alarm |= kept_records::claim_restored(txn, from.mailbox, holder, &mut marked)?;
                 dropped.push(id);
                 continue;
             }
@@ -351,14 +353,16 @@ pub(crate) fn move_messages(
                 "UPDATE messages SET mailbox_id = ?, uid = ?, pending = ? WHERE id = ?",
                 vec![to.get().into(), uid.into(), pending.into(), id.get().into()],
             )?;
+            alarm |= kept_records::claim_restored(txn, from.mailbox, id.get(), &mut marked)?;
             moved.push(id.get());
         }
-        Ok(Relocated {
+        let done = Relocated {
             moved: summaries_in_order(txn, &moved)?,
             dropped,
             marked: marked_summaries(txn, marked)?,
             relinked,
-        })
+        };
+        Ok((done, alarm))
     })
 }
 
@@ -463,15 +467,16 @@ fn copy_attachments(db: &impl ConnectionTrait, from: i64, to: i64) -> Result<(),
 pub(crate) fn relocate(
     db: &DatabaseConnection,
     moves: &[Relocation],
-) -> Result<Relocated, StorageError> {
+) -> Result<(Relocated, bool), StorageError> {
     if moves.is_empty() {
-        return Ok(Relocated::default());
+        return Ok(Default::default());
     }
     write(db, |txn| {
         let mut moved = Vec::with_capacity(moves.len());
         let mut dropped = Vec::new();
         let mut marked = BTreeSet::new();
         let (mut meetings, mut relinked) = (None, false);
+        let mut alarm = false;
         for relocation in moves {
             let id = relocation.id;
             let Some(from) = source(txn, id)? else {
@@ -511,6 +516,7 @@ pub(crate) fn relocate(
                     vec![id.get().into(), holder.into()],
                 )?;
                 relinked |= yield_to(txn, id, holder, &mut marked, &mut meetings)?;
+                alarm |= kept_records::claim_restored(txn, from.mailbox, holder, &mut marked)?;
                 dropped.push(id);
                 continue;
             }
@@ -537,13 +543,15 @@ pub(crate) fn relocate(
                     ],
                 )?;
             }
+            alarm |= kept_records::claim_restored(txn, from.mailbox, id.get(), &mut marked)?;
             moved.push(id.get());
         }
-        Ok(Relocated {
+        let done = Relocated {
             moved: summaries_in_order(txn, &moved)?,
             dropped,
             marked: marked_summaries(txn, marked)?,
             relinked,
-        })
+        };
+        Ok((done, alarm))
     })
 }

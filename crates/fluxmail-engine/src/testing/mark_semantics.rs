@@ -12,7 +12,7 @@ use fluxmail_proto::{
 };
 
 use super::empty_storage;
-use super::engine::{MailboxRecord, NewMessage, Relocation, Storage, ThreadLinks, Uid};
+use super::engine::{MailboxRecord, NewMessage, Relocated, Relocation, Storage, ThreadLinks, Uid};
 
 const EVE: &str = "eve@example.org";
 

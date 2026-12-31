@@ -19,6 +19,9 @@ use crate::organizer;
 /// How many rows no message has claimed are kept: the newest.
 pub(crate) const KEPT: i64 = 10_000;
 
+/// The roles of folders that hold what was set aside, as SQL.
+const HIDDEN: &str = "'trash', 'junk', 'drafts'";
+
 /// Which message a kept row is of.
 struct Name {
     account: i64,
@@ -178,9 +181,8 @@ pub(crate) fn claim_stored(
          WHERE l.account_id = ?1 AND l.link = ?2 AND l.kind = {OWN}
            AND m.date = ?3 AND {} = ?4 AND m.pending = 0 AND b.local = 0 AND m.draft = ?5
            AND m.remote_id IS ?6 AND (?6 IS NOT NULL OR m.email_id IS ?7)
-           AND (coalesce(?6, ?7) IS NOT NULL
-                OR m.id > ?8 AND b.role NOT IN ('trash', 'junk', 'drafts'))
-         ORDER BY b.role IN ('trash', 'junk', 'drafts'), b.role = 'all', m.id
+           AND (coalesce(?6, ?7) IS NOT NULL OR m.id > ?8 AND b.role NOT IN ({HIDDEN}))
+         ORDER BY b.role IN ({HIDDEN}), b.role = 'all', m.id
          LIMIT 1",
         key_sql("m.sender_address")
     );
@@ -210,6 +212,47 @@ pub(crate) fn claim_stored(
             alarm |= came;
         }
     }
+    Ok(alarm)
+}
+
+/// Gives message `id`, which just left mailbox `from`, what is kept under its
+/// name when that brought it out of trash, junk or drafts into another folder
+/// of the server: `claim_stored` passes over copies there, and a move inserts
+/// nothing. Adds it to `changed`; returns whether a task reminder came back.
+pub(crate) fn claim_restored(
+    db: &impl ConnectionTrait,
+    from: i64,
+    id: i64,
+    changed: &mut BTreeSet<i64>,
+) -> Result<bool, StorageError> {
+    let rows = query(
+        db,
+        &format!(
+            "SELECT t.account_id AS account_id, l.link, {} AS sender, m.date
+             FROM messages AS m
+             JOIN mailboxes AS t ON t.id = m.mailbox_id
+             JOIN mailboxes AS f ON f.id = ?2
+             JOIN message_links AS l ON l.message_id = m.id AND l.kind = {OWN}
+             WHERE m.id = ?1 AND f.role IN ({HIDDEN})
+               AND t.local = 0 AND t.role NOT IN ({HIDDEN})
+               AND EXISTS (SELECT 1 FROM kept_records WHERE account_id = t.account_id)",
+            key_sql("m.sender_address")
+        ),
+        vec![id.into(), from.into()],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let name = Name {
+        account: column(row, "account_id")?,
+        link: column(row, "link")?,
+        sender: column(row, "sender")?,
+        date: column(row, "date")?,
+    };
+    let Some(alarm) = claim(db, &name, MessageId::new(id))? else {
+        return Ok(false);
+    };
+    changed.insert(id);
     Ok(alarm)
 }
 
