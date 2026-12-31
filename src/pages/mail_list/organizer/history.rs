@@ -188,6 +188,27 @@ impl Panel {
                     ui::caption(move || store.folder_account_address(self.account)).truncate(),
                 ))
                 .child(dynamic(move || {
+                    store.claim_history_unsaved().then(|| {
+                        view()
+                            .px_5()
+                            .gap_2()
+                            .child(ui::inline_error(tr("finance.history.unsaved")))
+                            .child(
+                                ui::sized_button(
+                                    Variant::Outline,
+                                    ButtonSize::Sm,
+                                    tr("finance.history.retry"),
+                                )
+                                .disabled(self.busy)
+                                .on_press(move || {
+                                    if let Err(issue) = store.retry_claim_history() {
+                                        store.report("finance.history.title", issue);
+                                    }
+                                }),
+                            )
+                    })
+                }))
+                .child(dynamic(move || {
                     self.error
                         .get()
                         .map(|e| view().px_5().child(ui::inline_error(move || e.text())))

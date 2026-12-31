@@ -1186,6 +1186,8 @@
   "finance.history.save": "Save a local batch",
   "finance.history.hint": "When opening a draft, keep the invoices, original links and sending updates on this device. Excludes notes. No change to receipt status.",
   "finance.history.error": "Couldn’t read or save local claim history.",
+  "finance.history.unsaved": "Some claim history updates are only in memory. Save them before quitting.",
+  "finance.history.retry": "Retry saving history",
   "finance.history.full": "Claim history is full. Remove an old batch or select fewer invoices.",
   "finance.history.changed": "The batch or mailbox changed. Reopen claim history.",
   "finance.history.invalid": "Enter a positive amount up to the outstanding balance. Up to 100 payments per invoice.",
