@@ -232,9 +232,6 @@ impl Drop for Running<'_> {
 /// The messages that go into one file or directory.
 struct Selection {
     held: Vec<MessageId>,
-    /// The folder `held` was listed in: a message that has left it since is
-    /// not written. `None` for messages picked one by one.
-    mailbox: Option<MailboxId>,
     /// Whether the filter has yet to be applied to `held`.
     unfiltered: bool,
     server: Option<ServerMail>,
@@ -315,7 +312,6 @@ impl Export<'_> {
                 .copied()
                 .filter(|id| seen.insert(*id))
                 .collect(),
-            mailbox: None,
             unfiltered: true,
             server: None,
         };
@@ -439,7 +435,6 @@ impl Export<'_> {
         }
         Ok(Selection {
             held,
-            mailbox: Some(mailbox),
             unfiltered: false,
             server: (!ids.is_empty()).then_some(ServerMail {
                 account: stored.mailbox.account,
@@ -583,10 +578,10 @@ impl Export<'_> {
     }
 
     /// Hands `visit` every message of the selection with its text, a page at
-    /// a time. A message deleted or moved out of its folder meanwhile is
-    /// counted as skipped, and one whose text cannot be had now (it is not
-    /// here and not to be fetched, its server refuses it, or a move has yet
-    /// to place it) as unreadable.
+    /// a time. A message moved to another folder meanwhile is written where it
+    /// was listed. One deleted meanwhile is counted as skipped, and one whose
+    /// text cannot be had now (it is not here and not to be fetched, its
+    /// server refuses it, or a move has yet to place it) as unreadable.
     fn each(&mut self, selection: &Selection, visit: &mut Visit<'_>) -> Result<(), Error> {
         for ids in selection.held.chunks(PAGE) {
             let page = self.running.engine.shared.lock()?.summaries(ids)?;
@@ -595,14 +590,7 @@ impl Export<'_> {
             self.running.advance(gone)?;
             for summary in &page {
                 self.running.check()?;
-                if selection
-                    .mailbox
-                    .is_some_and(|mailbox| mailbox != summary.mailbox)
-                {
-                    add(&mut self.report.skipped, 1);
-                } else {
-                    self.held(summary, selection.unfiltered, visit)?;
-                }
+                self.held(summary, selection.unfiltered, visit)?;
                 self.running.advance(1)?;
             }
         }

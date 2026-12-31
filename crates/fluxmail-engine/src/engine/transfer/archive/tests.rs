@@ -1222,13 +1222,13 @@ fn mail_deleted_during_an_export_does_not_end_it() {
 }
 
 #[test]
-fn an_account_export_never_loses_or_repeats_a_move_between_two_folders_silently() {
-    for (format, move_first, expected) in [
-        (ArchiveFormat::Mbox, false, (1, 1)),
-        (ArchiveFormat::Maildir, false, (1, 1)),
+fn an_account_export_writes_a_moved_message_once_where_it_was_listed() {
+    for (format, move_first) in [
+        (ArchiveFormat::Mbox, false),
+        (ArchiveFormat::Maildir, false),
         // The first original has already been read when its Maildir file
         // opens. It must not turn up again in the second folder.
-        (ArchiveFormat::Maildir, true, (2, 0)),
+        (ArchiveFormat::Maildir, true),
     ] {
         let fx = Fixture::new();
         let account = fx.account("ada@example.com").id;
@@ -1269,8 +1269,25 @@ fn an_account_export_never_loses_or_repeats_a_move_between_two_folders_silently(
                 })
                 .unwrap(),
         );
-        assert_eq!((done.messages, done.skipped), expected, "{format:?}");
+        assert_eq!((done.messages, done.skipped), (2, 0), "{format:?}");
         assert_eq!(done.unreadable, 0);
+        let (archived, inboxed): (Vec<_>, Vec<_>) = fx
+            .files
+            .paths()
+            .into_iter()
+            .partition(|path| path.contains("Archive"));
+        for (paths, here, elsewhere) in [
+            (inboxed, "Subject: Plain", "Subject: Quoting"),
+            (archived, "Subject: Quoting", "Subject: Plain"),
+        ] {
+            let text: String = paths
+                .iter()
+                .filter_map(|path| fx.files.file(path))
+                .map(|data| String::from_utf8_lossy(&data).into_owned())
+                .collect();
+            assert_eq!(text.matches(here).count(), 1, "{format:?}: {text}");
+            assert!(!text.contains(elsewhere), "{format:?}: {text}");
+        }
         assert_eq!(
             fx.storage.listing(archive).len(),
             if move_first { 2 } else { 0 }
