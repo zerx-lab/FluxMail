@@ -18,6 +18,7 @@ impl Issue {
     fn message(self) -> String {
         match self {
             Self::Size => tr("office.paste.large")(),
+            Self::Capacity(1) => tr("office.paste.limit_one")(),
             Self::Capacity(count) => nsh_core::t!("office.paste.limit", count = count),
             Self::Invalid(line) => nsh_core::t!("office.paste.invalid", line = line),
             Self::Duplicate(line) => nsh_core::t!("office.paste.repeat", line = line),
@@ -148,7 +149,11 @@ impl Editor {
                     let done = items.iter().filter(|step| step.done).count();
                     Some(
                         ui::caption(move || {
-                            nsh_core::t!("office.paste.count", count = count, done = done)
+                            if count == 1 {
+                                nsh_core::t!("office.paste.count_one", done = done)
+                            } else {
+                                nsh_core::t!("office.paste.count", count = count, done = done)
+                            }
                         })
                         .into_element(),
                     )

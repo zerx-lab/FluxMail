@@ -372,11 +372,12 @@ impl Batch {
         }
         self.rows.with(|rows| {
             let accounts: HashSet<_> = rows.iter().map(|row| row.account).collect();
-            nsh_core::t!(
-                "mail.offline.selection",
-                count = rows.len(),
-                accounts = accounts.len()
-            )
+            let key = if accounts.len() == 1 {
+                "mail.offline.selection_one"
+            } else {
+                "mail.offline.selection"
+            };
+            nsh_core::t!(key, count = rows.len(), accounts = accounts.len())
         })
     }
 

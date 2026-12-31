@@ -632,10 +632,13 @@ fn form(
     } else {
         let header = header
             .child(mail.then(|| ui::note(tr("calendar.team.scope"))))
-            .child(
-                (invalid > 0)
-                    .then(|| ui::note(nsh_core::t!("calendar.team.invalid", count = invalid))),
-            )
+            .child((invalid > 0).then(|| {
+                ui::note(if invalid == 1 {
+                    nsh_core::t!("calendar.team.invalid_one")
+                } else {
+                    nsh_core::t!("calendar.team.invalid", count = invalid)
+                })
+            }))
             .child(
                 view()
                     .flex_row()

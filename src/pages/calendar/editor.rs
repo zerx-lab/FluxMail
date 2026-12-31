@@ -283,6 +283,8 @@ pub(super) fn repeat_text(event: &CalendarEvent) -> String {
         );
     if fields.count.is_empty() {
         name
+    } else if fields.count.trim() == "1" {
+        nsh_core::t!("calendar.repeat.finite_one", repeat = name)
     } else {
         nsh_core::t!(
             "calendar.repeat.finite",

@@ -167,6 +167,31 @@ fn a_cancelled_follow_up_drops_staged_actions_and_removal_can_be_undone() {
 }
 
 #[test]
+fn pasting_counts_a_single_action_in_the_singular() {
+    let dir = tempdir().unwrap();
+    let steps = (1..MailTask::MAX_STEPS)
+        .map(|number| action(&format!("Step {number}"), false))
+        .collect();
+    setup(dir.path(), steps);
+    let mut app = desktop(dir.path());
+    edit_task(&mut app);
+    let open = "role:button[Add list…]";
+    let paste = "role:button[Paste from clipboard]";
+    app.set_clipboard(Some("Draft".into()));
+    press(&mut app, open);
+    press(&mut app, paste);
+    app.wait_for("1 action, 0 completed. Review it after adding.")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(paste, GONE).unwrap();
+    app.set_clipboard(Some("One\nTwo".into()));
+    press(&mut app, open);
+    press(&mut app, paste);
+    app.wait_for("text:/You can add 1 more action to this follow-up/")
+        .unwrap();
+}
+
+#[test]
 fn paste_actions_reads_once_and_preserves_existing_work_until_the_follow_up_is_saved() {
     let dir = tempdir().unwrap();
     let id = setup(dir.path(), vec![action("Hold", false)]);

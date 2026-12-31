@@ -3425,6 +3425,23 @@ fn open_weekly_invitation(dir: &Path) -> Headless {
     open_repeating_invitation(dir, "RRULE:FREQ=WEEKLY;COUNT=3")
 }
 
+#[test]
+fn a_series_of_one_and_one_unreadable_participant_are_counted_in_the_singular() {
+    let dir = tempdir().unwrap();
+    let mut app = open_repeating_invitation(
+        dir.path(),
+        "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=1\r\nATTENDEE:mailto:room@",
+    );
+    app.press("role:tab[Calendar]").unwrap();
+    let meeting = "role:button[/, Planning session, /]";
+    app.wait_for(meeting).unwrap();
+    app.press(meeting).unwrap();
+    app.wait_for("text:/Every week · 1 occurrence$/").unwrap();
+    app.press("role:button[Email participants]").unwrap();
+    app.wait_for("Skipped 1 entry without a valid email address.")
+        .unwrap();
+}
+
 fn open_moved_support_meeting(dir: &Path) -> (Headless, CalendarEvent) {
     use fluxmail_proto::{GmailSettings, ServerSettings};
 
@@ -4160,6 +4177,7 @@ fn calendar_file_preview_can_be_cancelled_and_a_second_import_keeps_the_original
         app.answer_dialog(DialogAnswer::Press(action.to_owned()))
             .unwrap();
     }
+    app.wait_for("Imported 1 event").unwrap();
     app.wait_for(REVIEW).unwrap();
     app.press(REVIEW).unwrap();
     app.wait_for("role:button[Delete]").unwrap();

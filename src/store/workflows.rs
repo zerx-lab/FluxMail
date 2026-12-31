@@ -322,7 +322,12 @@ impl Store {
             if let Some(error) = first {
                 self.report_for(
                     "workflow.failed",
-                    nsh_core::t!("workflow.failed_count", count = failed).into(),
+                    if failed == 1 {
+                        nsh_core::t!("workflow.failed_count_one")
+                    } else {
+                        nsh_core::t!("workflow.failed_count", count = failed)
+                    }
+                    .into(),
                     error,
                 );
             }

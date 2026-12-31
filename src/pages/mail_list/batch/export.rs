@@ -76,15 +76,18 @@ async fn save(
     }
     let title = nsh_core::t!("mail.mbox.title", count = ids.len());
     if accounts > 1 || missing > 0 {
-        let mut review = vec![nsh_core::t!(
-            "mail.mbox.review",
-            accounts = accounts,
-            local = local
-        )];
+        let key = if accounts == 1 {
+            "mail.mbox.review_one"
+        } else {
+            "mail.mbox.review"
+        };
+        let mut review = vec![nsh_core::t!(key, accounts = accounts, local = local)];
         if missing > 0 {
-            let key = match source {
-                ArchiveSource::LocalOnly => "mail.mbox.skip",
-                ArchiveSource::FetchMissing => "mail.mbox.fetch",
+            let key = match (source, missing) {
+                (ArchiveSource::LocalOnly, 1) => "mail.mbox.skip_one",
+                (ArchiveSource::LocalOnly, _) => "mail.mbox.skip",
+                (ArchiveSource::FetchMissing, 1) => "mail.mbox.fetch_one",
+                (ArchiveSource::FetchMissing, _) => "mail.mbox.fetch",
             };
             review.push(nsh_core::t!(key, count = missing));
         }

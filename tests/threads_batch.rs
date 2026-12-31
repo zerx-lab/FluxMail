@@ -1283,12 +1283,11 @@ fn selected_mbox_can_leave_out_a_missing_original_after_confirmation() {
         review.title.as_deref(),
         Some("Export selected messages (2)")
     );
+    let message = review.message.as_deref().unwrap();
+    assert!(message.contains("from 1 account."), "{message}");
     assert!(
-        review
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("skip 1 missing")
+        message.contains("skip 1 missing original without"),
+        "{message}"
     );
     assert!(!target.exists());
     app.answer_dialog(DialogAnswer::Press("Export".to_owned()))
@@ -1299,6 +1298,19 @@ fn selected_mbox_can_leave_out_a_missing_original_after_confirmation() {
     assert!(saved.contains("The only local copy."));
     assert!(!saved.contains(SECOND));
     app.wait_for("text:2 selected").unwrap();
+    choose(&mut app, "Export selected messages");
+    app.press("role:menuitem[Download missing originals and export…]")
+        .unwrap();
+    app.wait_until("download preview", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let review = app.pending_dialog().unwrap();
+    let message = review.message.as_deref().unwrap();
+    assert!(
+        message.contains("download the remaining original."),
+        "{message}"
+    );
 }
 
 #[test]
@@ -1311,6 +1323,7 @@ fn offline_reading_checks_the_exact_selection_and_never_downloads_local_copies()
     choose(&mut app, "Offline reading…");
     app.wait_for("These messages and attachments are ready offline.")
         .unwrap();
+    app.wait_for("Selected messages · 2 in 1 account").unwrap();
     app.wait_for("Available offline · 2").unwrap();
     assert!(
         !app.screen()

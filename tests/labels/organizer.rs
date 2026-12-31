@@ -501,6 +501,19 @@ fn workflow_undo_only_changes_steps_that_were_not_already_set() -> Result<(), St
 }
 
 #[test]
+fn a_quick_action_that_fails_on_one_message_counts_it_in_the_singular() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    open_reader(&mut app, "Alpha report")?;
+    app.press("role:menuitem[Quick actions]")?;
+    app.press("role:menuitem[Read and archive]")?;
+    app.wait_for("text:/Steps failed on 1 message\\b/")?;
+    Ok(())
+}
+
+#[test]
 fn a_custom_workflow_survives_restart_and_can_be_edited_and_run() -> Result<(), String> {
     let dir = tempdir().unwrap();
     seed(dir.path());

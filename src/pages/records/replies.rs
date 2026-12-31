@@ -237,7 +237,13 @@ impl Panel {
                         )
                     }))
                     .child((skipped > 0).then(|| {
-                        ui::note(move || nsh_core::t!("office.replies.skipped", count = skipped))
+                        ui::note(move || {
+                            if skipped == 1 {
+                                nsh_core::t!("office.replies.skipped_one")
+                            } else {
+                                nsh_core::t!("office.replies.skipped", count = skipped)
+                            }
+                        })
                     }))
                     .child(if let Some(sender) = sender {
                         ui::caption(move || {

@@ -87,9 +87,11 @@ async fn load(store: Store, calendar: Calendar) -> Result<(), Message> {
     .await?
     {
         store.import_calendar(calendar.id, data, report).await?;
-        store
-            .notifications()
-            .done(nsh_core::t!("calendar.file.imported", count = report.add));
+        store.notifications().done(if report.add == 1 {
+            nsh_core::t!("calendar.file.imported_one")
+        } else {
+            nsh_core::t!("calendar.file.imported", count = report.add)
+        });
     }
     Ok(())
 }

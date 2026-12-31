@@ -146,6 +146,15 @@ fn open_review(app: &mut Headless, phone: bool) {
 }
 
 #[test]
+fn one_unreadable_recipient_is_counted_in_the_singular() {
+    let dir = tempdir().unwrap();
+    fixture_with(dir.path(), false, |sent| sent.to.push(person("team list")));
+    let mut app = desktop(dir.path());
+    review(&mut app, false);
+    app.wait_for("Skipped 1 unrecognized address.").unwrap();
+}
+
+#[test]
 fn reviewing_group_replies_distinguishes_branches_omits_blind_addresses_and_opens_the_linked_mail()
 {
     let dir = tempdir().unwrap();
