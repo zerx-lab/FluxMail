@@ -1,6 +1,6 @@
 //! A reviewed archive is a local, cancellable operation until explicit
 //! confirmation. The file picker and final import share the same target.
-use fluxmail_proto::{ImportDestination, ServerSettings};
+use fluxmail_proto::ImportDestination;
 use nsh_core::prelude::*;
 use std::{collections::HashSet, sync::Arc};
 
@@ -25,17 +25,11 @@ struct Review {
 }
 
 fn label(store: Store, destination: &ImportDestination) -> Option<String> {
-    let accounts = store.accounts();
-    let account = accounts.iter().find(|a| a.id == destination.account)?;
-    let scope = match account.settings.as_ref()? {
-        ServerSettings::Jmap(settings) => settings.account_id.clone(),
-        ServerSettings::Graph(settings) => settings.mailbox.as_ref().map(|v| v.to_string()),
-        _ => None,
-    };
     let folder = store.managed_folder(destination.mailbox)?;
-    let mut parts = vec![account.address.to_string()];
-    parts.extend(scope);
-    parts.push(folder_label(&folder));
+    let parts = [
+        super::super::portable_mailbox(&destination.target),
+        folder_label(&folder),
+    ];
     Some(clean_invisible_text(&parts.join(" · ")).replace(char::is_control, " "))
 }
 
@@ -43,7 +37,9 @@ impl Review {
     fn current(&self, store: Store, target: Memo<Option<Target>>) -> bool {
         target.get().as_ref() == Some(&self.target)
             && store.sender_epoch(self.destination.account) == self.epoch
-            && store.review_destination(self.destination.mailbox).as_ref()
+            && store
+                .review_destination(self.destination.mailbox, &self.destination.target)
+                .as_ref()
                 == Some(&self.destination)
     }
 
@@ -67,14 +63,25 @@ pub(super) fn controls(
         let Some(selected @ Target::Folder { id, .. }) = target.get_untracked() else {
             return;
         };
-        let Some(destination) = store.review_destination(id) else {
+        let Some(account) = store.managed_folder(id).map(|f| f.account) else {
             picker
                 .issue
                 .set(Some(Message::Label("data.preview.not_configured")));
             return;
         };
-        let epoch = store.sender_epoch(destination.account);
+        let epoch = store.sender_epoch(account);
         picker.run(async move {
+            let resolved = store.transfer_mailbox(account).await?;
+            let destination = store
+                .review_destination(id, &resolved)
+                .ok_or(Message::Label("data.preview.not_configured"))?;
+            if store.sender_epoch(account) != epoch || destination.account != account {
+                return Err(Message::Label("data.mail.selection.changed"));
+            }
+            if review.try_get().is_none() {
+                return Ok(());
+            }
+            selected.check(store, target)?;
             let paths = file_dialog()
                 .title(nsh_core::t!("data.preview.open"))
                 .button_label(nsh_core::t!("data.preview.browse"))
@@ -113,9 +120,14 @@ pub(super) fn controls(
                 .disabled(move || picker.blocked() || disabled())
                 .on_press(open),
         );
+    // Unrelated account refreshes must not rebuild the picker or lose
+    // selections. React only if this review actually became stale.
+    let current = computed(move || {
+        review.with(|v| v.as_ref().is_some_and(|held| held.current(store, target)))
+    });
     let dialog = dynamic(move || {
         let held = review.get()?;
-        let valid = held.current(store, target);
+        let valid = current.get();
         let close = move || review.set(None);
         if !valid {
             return Some(

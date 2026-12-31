@@ -263,14 +263,21 @@ impl Engine {
         let who = storage
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
+        Self::transfer_target(&*storage, &who)
+    }
+
+    pub(in crate::engine) fn transfer_target(
+        storage: &dyn Storage,
+        who: &fluxmail_proto::Account,
+    ) -> Result<TransferMailbox, Error> {
         let delegate = match who.settings.as_ref() {
             Some(ServerSettings::Graph(settings)) => {
                 settings.mailbox.clone().map(TransferDelegate::Graph)
             }
-            _ => mailbox(&*storage, &who)?.map(TransferDelegate::Jmap),
+            _ => mailbox(storage, who)?.map(TransferDelegate::Jmap),
         };
         Ok(TransferMailbox {
-            address: who.address,
+            address: who.address.clone(),
             delegate,
         })
     }

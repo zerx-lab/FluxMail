@@ -1,6 +1,6 @@
 //! Show the original, unresolved criteria. A date label like "Today" is
 //! deliberately not a timestamp captured on the previous computer.
-use fluxmail_proto::{AttachmentCategory, AttachmentOrder, TransferDelegate};
+use fluxmail_proto::{AttachmentCategory, AttachmentOrder};
 use nsh_core::t;
 
 use super::{Choice, Target, View};
@@ -14,17 +14,7 @@ pub(super) fn mailbox(target: &Target) -> String {
     let Target::Mailbox(value) = target else {
         return t!("data.views.all");
     };
-    let address = value.address.to_string();
-    let mut label = address;
-    if let Some(delegate) = &value.delegate {
-        let target = match delegate {
-            TransferDelegate::Jmap(id) => id.clone(),
-            TransferDelegate::Graph(mail) => mail.to_string(),
-        };
-        label.push_str(" · ");
-        label.push_str(&target);
-    }
-    clean_invisible_text(&label).replace(char::is_control, " ")
+    super::super::portable_mailbox(value)
 }
 
 pub(super) fn title(view: &View) -> String {
