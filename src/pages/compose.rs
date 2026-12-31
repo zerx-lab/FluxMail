@@ -25,7 +25,8 @@ use std::{
 
 use fluxmail_proto::{
     AttachmentContent, ComposeId, Correspondent, Draft, Event, NewAttachment, NewInvitation,
-    Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, ScheduledSend,
+    Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, QuotedBody,
+    ScheduledSend,
 };
 use nsh_core::{element::create_root, file_dialog::FileDialog, prelude::*};
 
@@ -106,6 +107,8 @@ fn attachment_size(attachment: &NewAttachment) -> Option<u64> {
 struct Prepared {
     senders: Vec<ComposeSender>,
     quote: Option<Rc<Draft>>,
+    /// `quote` without the signature it was made with, when it holds one.
+    unsigned: Option<Rc<QuotedBody>>,
     initial_body: Option<SharedString>,
     initial_to: Vec<Correspondent>,
 }
@@ -139,6 +142,7 @@ struct ComposeSnapshot {
     protection_chosen: bool,
     delivery: DeliveryChoice,
     schedule: Option<ScheduledSend>,
+    sealed: bool,
     dirty: Cell<bool>,
 }
 
@@ -699,6 +703,7 @@ impl ComposeSession {
             };
             let fields = self.active_fields.try_with(|slot| slot.clone()).flatten()?;
             prepared.quote = fields.quote.try_get()?;
+            prepared.unsigned = fields.unsigned.try_get()?;
             Some(ComposeSnapshot {
                 prepared,
                 sender: fields.sender.try_get()?,
@@ -725,6 +730,7 @@ impl ComposeSession {
                 protection_chosen: fields.protection_chosen.try_get()?,
                 delivery: fields.delivery.try_get()?,
                 schedule: fields.schedule.try_get()?,
+                sealed: fields.sealed.try_get()?,
                 dirty: Cell::new(self.dirty.try_get().unwrap_or(false)),
             })
         })
@@ -945,6 +951,7 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders: new_senders(store, place).await?,
                 quote: None,
+                unsigned: None,
                 initial_body: None,
                 initial_to: Vec::new(),
             });
@@ -959,6 +966,7 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders,
                 quote: None,
+                unsigned: None,
                 initial_body: None,
                 initial_to: Vec::new(),
             });
@@ -968,6 +976,7 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders: new_senders(store, place).await?,
                 quote: None,
+                unsigned: None,
                 initial_body: None,
                 initial_to,
             });
@@ -977,6 +986,7 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders: new_senders(store, place).await?,
                 quote: None,
+                unsigned: None,
                 initial_body: None,
                 initial_to,
             });
@@ -1003,6 +1013,7 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders,
                 quote: Some(Rc::clone(&edited.draft)),
+                unsigned: None,
                 initial_body: None,
                 initial_to: Vec::new(),
             });
@@ -1013,7 +1024,7 @@ async fn prepare_request(
     };
     let current = store.draft_read();
     let request = quote_request(store, message, kind, compose).await?;
-    let quote = store.quoted_draft(request).await?;
+    let (quote, unsigned) = store.quoted_draft(request).await?;
     current(&quote)?;
     let (quote, senders) = if Store::quote_needs_sender(&quote) {
         // Keep the original account first in the menu, without picking it.
@@ -1030,6 +1041,7 @@ async fn prepare_request(
     Ok(Prepared {
         senders,
         quote: Some(Rc::new(quote)),
+        unsigned: unsigned.map(Rc::new),
         initial_body,
         initial_to: Vec::new(),
     })
@@ -1223,6 +1235,10 @@ impl Issue {
 struct ComposeFields {
     sender: Signal<ComposeSender>,
     quote: Signal<Option<Rc<Draft>>>,
+    /// [`Prepared::unsigned`] of the latest quote.
+    unsigned: Signal<Option<Rc<QuotedBody>>>,
+    /// The quote may hold what was encrypted, and no message says so any more.
+    sealed: Signal<bool>,
     to_chips: Signal<Vec<Correspondent>>,
     to_input: Signal<String>,
     cc_chips: Signal<Vec<Correspondent>>,
@@ -1332,6 +1348,8 @@ impl ComposeFields {
             delivery: signal(DeliveryChoice::default()),
             schedule: signal(None),
             quote: signal(quote),
+            unsigned: signal(None),
+            sealed: signal(false),
         }
     }
 
@@ -1360,6 +1378,8 @@ impl ComposeFields {
             protection_chosen: signal(snap.protection_chosen),
             delivery: signal(snap.delivery),
             schedule: signal(snap.schedule),
+            unsigned: signal(snap.prepared.unsigned.clone()),
+            sealed: signal(snap.sealed),
         }
     }
 
@@ -1516,8 +1536,18 @@ fn compose_surface(
                                         prepared.initial_body.as_ref(),
                                         &prepared.initial_to,
                                     );
+                                    fields.unsigned.set(prepared.unsigned.clone());
                                     if let ComposeRequest::Edit(edited) = &*s.request.borrow() {
                                         editing::resume(store, &fields, edited);
+                                        let draft = &edited.draft;
+                                        // What a forward saved as a draft looks like: no header
+                                        // of it names the original.
+                                        fields.sealed.set(
+                                            draft.protection.is_some_and(|option| option.encrypt)
+                                                && draft.reply_of.is_none()
+                                                && draft.forward_of.is_none()
+                                                && (draft.text.is_some() || draft.html.is_some()),
+                                        );
                                         if let crate::nav::ReviewSource::Meeting(id, instance) =
                                             &edited.source
                                             && edited.draft.invitation.is_some()
@@ -1672,13 +1702,7 @@ fn compose_editor_body(
         quote,
         protection: fields.protection,
         chosen: fields.protection_chosen,
-        // What a forward saved as a draft looks like: no header of it names
-        // the original.
-        sealed: matches!(&*session.request.borrow(), ComposeRequest::Edit(edited)
-            if was_encrypted == Some(true)
-                && edited.draft.reply_of.is_none()
-                && edited.draft.forward_of.is_none()
-                && (edited.draft.text.is_some() || edited.draft.html.is_some())),
+        sealed: fields.sealed,
         was_encrypted,
         busy: editing_busy,
         edit: mark_dirty,
@@ -2564,6 +2588,14 @@ fn compose_editor_body(
     // A pick outlives the menu row that was pressed, which goes as the menu
     // closes, and belongs to the editor.
     let editor = Owner::current();
+    let links = sender::Links {
+        quote,
+        unsigned: fields.unsigned,
+        sealed: fields.sealed,
+        files: attachments_sig,
+        // Once the original is gone, a new answer counts as one to encrypted mail.
+        doubts: was_encrypted.unwrap_or(true),
+    };
     let select_sender = move |next: ComposeSender| {
         if editing_busy.get_untracked()
             || !store.sender_current(&next)
@@ -2589,8 +2621,7 @@ fn compose_editor_body(
         let pick = async move {
             let _held = held;
             let gone = if rebind {
-                let Some(gone) =
-                    sender::rebind(store, &next, quote, attachments_sig, sources.as_deref()).await
+                let Some(gone) = sender::rebind(store, &next, links, sources.as_deref()).await
                 else {
                     return;
                 };
@@ -2616,7 +2647,7 @@ fn compose_editor_body(
                         // Saving under a new target must not replace or
                         // discard a draft from the old mailbox.
                         store.adopt_draft(compose, None);
-                        sender::let_go(quote, attachments_sig, &next, &gone);
+                        sender::let_go(links, &next, &gone);
                     }
                     change_sender(next);
                 });
@@ -2627,20 +2658,21 @@ fn compose_editor_body(
                 let check_source = store.draft_read();
                 let mut request = quote_request(store, message, kind, compose).await?;
                 request.signature_identity = Some(signature);
-                let draft = store.quoted_draft(request).await?;
+                let (draft, unsigned) = store.quoted_draft(request).await?;
                 check_source(&draft)?;
-                Ok::<_, Message>(draft)
+                Ok::<_, Message>((draft, unsigned))
             }
             .await;
             if !current() {
                 return;
             }
             match result {
-                Ok(mut refreshed) => batch(|| {
+                Ok((mut refreshed, unsigned)) => batch(|| {
                     if rebind {
                         store.adopt_draft(compose, None);
-                        sender::let_go(quote, attachments_sig, &next, &gone);
+                        sender::let_go(links, &next, &gone);
                     }
+                    links.unsigned.set(unsigned.map(Rc::new));
                     // Only the signature was requested above. The choice is
                     // explicit even when it happens to be the sole default.
                     if Store::quote_needs_sender(&refreshed) {
@@ -3513,21 +3545,21 @@ mod tests {
                                 Ok(()) | Err(_) => {}
                             }
                         }
-                        let identity = |id, address: &str| Identity {
+                        let identity = |id, address: &str, signature: &str| Identity {
                             id: IdentityId::new(id),
                             account: AccountId::new(1),
                             name: "Ada".to_owned(),
                             address: EmailAddress::parse(address).unwrap(),
                             reply_to: None,
-                            signature: String::new(),
+                            signature: signature.to_owned(),
                             signature_html: None,
                             is_default: id == 1,
                             remote_id: None,
                             signature_position: Default::default(),
                         };
                         Ok(Response::Identities(vec![
-                            identity(1, "ada@example.org"),
-                            identity(2, "alias@example.org"),
+                            identity(1, "ada@example.org", "Ada Lovelace"),
+                            identity(2, "alias@example.org", "Alias desk"),
                         ]))
                     })
                 }
@@ -3610,7 +3642,11 @@ mod tests {
                     summary.id = id;
                     Box::pin(async move { Ok(Response::MessageSummary(summary)) })
                 }
-                Query::QuotedDraft { .. } => {
+                Query::QuotedDraft { request } => {
+                    if self.outside.is_some() {
+                        let quote = signed_quote(request.message);
+                        return Box::pin(async move { Ok(quote) });
+                    }
                     let gate = self.gate.clone();
                     Box::pin(async move {
                         if let Some(gate) = gate {
@@ -3618,10 +3654,10 @@ mod tests {
                                 Ok(()) | Err(_) => {}
                             }
                         }
-                        Ok(Response::QuotedDraft(new_draft(
-                            ComposeId(1),
-                            AccountId::new(1),
-                        )))
+                        Ok(Response::QuotedDraft {
+                            draft: new_draft(ComposeId(1), AccountId::new(1)),
+                            unsigned: None,
+                        })
                     })
                 }
                 _ => Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "not in test")) }),
@@ -3692,6 +3728,7 @@ mod tests {
             prepared: Prepared {
                 senders: vec![ada.clone(), alias],
                 quote: None,
+                unsigned: None,
                 initial_body: Some(SharedString::from("Here is the reply.")),
                 initial_to: vec![Correspondent {
                     address: "grace@example.org".to_owned(),
@@ -3722,74 +3759,89 @@ mod tests {
             protection_chosen: false,
             delivery: DeliveryChoice::default(),
             schedule: None,
+            sealed: false,
             dirty: Cell::new(true),
         }
     }
 
     #[component]
     fn RequoteProbe() -> impl IntoElement {
-        compose_probe(open_gated_backend, requote_snapshot())
+        compose_probe(open_gated_backend, Some(requote_snapshot()))
     }
 
     #[component]
     fn TemplatesProbe() -> impl IntoElement {
-        compose_probe(|| open_backend(None, None), requote_snapshot())
+        compose_probe(|| open_backend(None, None), Some(requote_snapshot()))
     }
 
     #[component]
     fn OpenMenuProbe() -> impl IntoElement {
-        compose_probe(|| open_backend(None, Some(&OPEN_MENU)), requote_snapshot())
+        compose_probe(
+            || open_backend(None, Some(&OPEN_MENU)),
+            Some(requote_snapshot()),
+        )
     }
 
-    /// A reply with the original's quote, a file read from it and one of the
-    /// writer's own.
+    /// A reply prepared from the backend's quote, as the composer opens one.
     #[component]
     fn MovedReplyProbe() -> impl IntoElement {
-        let original = MessageId::new(31);
-        let mut snapshot = requote_snapshot();
-        snapshot.prepared.quote = Some(Rc::new(Draft {
-            identity: Some(IdentityId::new(1)),
-            expected_sender: Some("ada@example.org".to_owned()),
-            reply_of: Some(original),
-            ..new_draft(ComposeId(1), AccountId::new(1))
-        }));
-        let file = |id, name: &str, content| AttachedFile {
-            id,
-            origin: AttachmentOrigin::Added,
-            attachment: NewAttachment {
-                name: name.to_owned(),
-                mime_type: "text/plain".to_owned(),
-                content_id: None,
-                content,
-            },
-            lease: None,
-            source_address: None,
+        compose_probe(|| open_backend(None, Some(&MOVED_REPLY)), None)
+    }
+
+    /// The reply quote a signed identity gets: a file read from the original
+    /// and one that needs nothing stored.
+    fn signed_quote(original: MessageId) -> Response {
+        let file = |name: &str, content| NewAttachment {
+            name: name.to_owned(),
+            mime_type: "text/plain".to_owned(),
+            content_id: None,
+            content,
         };
-        snapshot.attachments = vec![
-            file(
-                1,
-                "original.txt",
-                AttachmentContent::Part {
-                    message: original,
-                    part: PartId("2".to_owned()),
-                },
-            ),
-            file(2, "own.txt", AttachmentContent::Bytes(Bytes(vec![1, 2, 3]))),
-        ];
-        snapshot.next_attachment_id = 3;
-        compose_probe(|| open_backend(None, Some(&MOVED_REPLY)), snapshot)
+        let part = AttachmentContent::Part {
+            message: original,
+            part: PartId("2".to_owned()),
+        };
+        Response::QuotedDraft {
+            draft: Draft {
+                identity: Some(IdentityId::new(1)),
+                expected_sender: Some("ada@example.org".to_owned()),
+                to: vec![Correspondent {
+                    name: None,
+                    address: "grace@example.org".to_owned(),
+                }],
+                text: Some("\n\n-- \nAda Lovelace\n\n> The roof is open.".to_owned()),
+                html: Some(
+                    "<p><br></p><div>-- <br>Ada Lovelace</div>\
+                     <blockquote type=\"cite\">The roof is open.</blockquote>"
+                        .to_owned(),
+                ),
+                attachments: vec![
+                    file("original.txt", part),
+                    file("own.txt", AttachmentContent::Bytes(Bytes(vec![1, 2, 3]))),
+                ],
+                reply_of: Some(original),
+                ..new_draft(ComposeId(1), AccountId::new(1))
+            },
+            unsigned: Some(QuotedBody {
+                text: "\n\n> The roof is open.".to_owned(),
+                html: "<p><br></p><blockquote type=\"cite\">The roof is open.</blockquote>"
+                    .to_owned(),
+            }),
+        }
     }
 
     fn compose_probe(
         open: fn() -> BoxFuture<Result<SharedBackend, Failure>>,
-        snapshot: ComposeSnapshot,
+        snapshot: Option<ComposeSnapshot>,
     ) -> impl IntoElement {
         let store = Store::start(open);
         provide_context(store);
         provide_context(Extensions::new());
         let cache = ComposeTabCache::new(None, false);
         cache.open(1);
-        cache.save(1, Rc::new(snapshot));
+        if let Some(snapshot) = snapshot {
+            cache.save(1, Rc::new(snapshot));
+        }
         let shown = signal(true);
         view()
             .child(when(
@@ -3877,12 +3929,13 @@ mod tests {
 
     #[test]
     fn a_reply_whose_original_left_with_its_mailbox_can_still_be_moved_and_saved() {
+        const ALIAS: &str = "role:menuitemradio[alias@example.org]";
         let dir = tempfile::tempdir().unwrap();
         let mut config =
             nsh_engine::EngineConfig::new(crate::configure_root(Root::of::<MovedReplyProbe>()));
         config.data_dir = Some(dir.path().to_owned());
         let mut app = nsh_testing::Headless::start(config).unwrap();
-        app.wait_for(CHOOSE).unwrap();
+        app.wait_for("text:/original\\.txt/").unwrap();
         MOVED_REPLY
             .original_gone
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3890,8 +3943,8 @@ mod tests {
         app.wait_for(MOVED).unwrap();
         app.answer_dialogs_myself();
         app.press(CHOOSE).unwrap();
-        app.wait_for(ADA).unwrap();
-        app.press(ADA).unwrap();
+        app.wait_for(ALIAS).unwrap();
+        app.press(ALIAS).unwrap();
         app.wait_until("review the mailbox", Duration::from_secs(5), |screen| {
             !screen.dialogs().is_empty()
         })
@@ -3905,18 +3958,32 @@ mod tests {
         ))
         .unwrap();
         app.wait_for_gone(MOVED, Duration::from_secs(5)).unwrap();
+
+        // The quote may hold what was encrypted, also for the next editor.
+        app.press("role:button[Switch tab]").unwrap();
+        app.press("role:button[Back]").unwrap();
+        app.wait_for("role:button[More message actions]").unwrap();
         app.press("role:button[More message actions]").unwrap();
         app.press("role:menuitem[Save draft]").unwrap();
+        app.wait_for("text:/would be stored unencrypted/").unwrap();
+        assert!(MOVED_REPLY.saved.lock().unwrap().is_none());
+
+        app.press("role:button[Save without encryption]").unwrap();
         app.wait_until("save the draft", Duration::from_secs(5), |_| {
             MOVED_REPLY.saved.lock().unwrap().is_some()
         })
         .unwrap();
         let saved = MOVED_REPLY.saved.lock().unwrap().take().unwrap();
         assert_eq!((saved.reply_of, saved.forward_of), (None, None));
-        assert_eq!(saved.identity, Some(IdentityId::new(1)));
-        assert_eq!(saved.expected_sender.as_deref(), Some("ada@example.org"));
+        assert_eq!(saved.identity, Some(IdentityId::new(2)));
+        assert_eq!(saved.expected_sender.as_deref(), Some("alias@example.org"));
         let names: Vec<_> = saved.attachments.iter().map(|file| &file.name).collect();
         assert_eq!(names, ["own.txt"]);
+        // The engine signs for the new identity; the old signature is gone.
+        for body in [saved.text.unwrap(), saved.html.unwrap()] {
+            assert!(body.contains("The roof is open."), "{body}");
+            assert!(!body.contains("Ada Lovelace"), "{body}");
+        }
     }
 
     #[test]

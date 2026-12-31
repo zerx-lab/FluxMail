@@ -15,8 +15,9 @@ use std::{
 use fluxmail_proto::{
     AccountId, Command, ComposeId, DiscoveredKey, Draft, DraftSource, EditableDraft, EmailAddress,
     EncryptionRecommendation, Event, IdentityId, KeyInfo, MailboxRole, MergeRequest, MessageId,
-    OutboxId, OutboxItem, OutboxKind, OutboxState, Query, QuoteRequest, Response, ScheduledSend,
-    ServerSettings, SubmissionCapabilities, Template, TemplateDraft, TemplateId, TemplateRequest,
+    OutboxId, OutboxItem, OutboxKind, OutboxState, Query, QuoteRequest, QuotedBody, Response,
+    ScheduledSend, ServerSettings, SubmissionCapabilities, Template, TemplateDraft, TemplateId,
+    TemplateRequest,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use nsh_core::prelude::{SharedString, timer};
@@ -217,7 +218,7 @@ impl Store {
         request: QuoteRequest,
     ) -> Result<(Draft, ComposeSender), Message> {
         let current = self.draft_read();
-        let draft = self.quoted_draft(request).await?;
+        let (draft, _) = self.quoted_draft(request).await?;
         current(&draft)?;
         if Self::quote_needs_sender(&draft) {
             return Err(Message::Label("compose.quote.open_editor"));
@@ -262,9 +263,14 @@ impl Store {
         Ok((draft, sender))
     }
 
-    pub(crate) async fn quoted_draft(self, request: QuoteRequest) -> Result<Draft, Message> {
+    /// The quoted draft, and its quote without the signature when it holds
+    /// one.
+    pub(crate) async fn quoted_draft(
+        self,
+        request: QuoteRequest,
+    ) -> Result<(Draft, Option<QuotedBody>), Message> {
         match self.request(Query::QuotedDraft { request }).await? {
-            Response::QuotedDraft(draft) => Ok(draft),
+            Response::QuotedDraft { draft, unsigned } => Ok((draft, unsigned)),
             _ => Err(Message::Internal("expected a quoted draft".to_owned())),
         }
     }

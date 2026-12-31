@@ -997,7 +997,14 @@ pub enum Response {
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
     CalendarReminder(Option<Box<CalendarOccurrence>>),
-    QuotedDraft(Draft),
+    QuotedDraft {
+        draft: Draft,
+        /// The quote of `draft` without the signature, as
+        /// [`EditableDraft::unsigned`](crate::EditableDraft) has it; `None`
+        /// when the quote holds none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsigned: Option<crate::QuotedBody>,
+    },
     EditableDraft(Box<crate::EditableDraft>),
     RemoteContentRules(Vec<RemoteContentRule>),
     RevocationCertificate(String),
@@ -1016,7 +1023,10 @@ pub enum Response {
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
     RetentionPolicies(Vec<RetentionPolicy>),
-    RetentionPreview { count: u32, more: bool },
+    RetentionPreview {
+        count: u32,
+        more: bool,
+    },
     ExportMailbox(crate::ExportReport),
     ExportAccount(crate::ExportReport),
     ExportArchive(crate::ExportReport),
@@ -5877,7 +5887,13 @@ mod tests {
             },
         });
         round_trip(&Query::RemoteContentRules);
-        round_trip(&Response::QuotedDraft(draft()));
+        round_trip(&Response::QuotedDraft {
+            draft: draft(),
+            unsigned: Some(crate::QuotedBody {
+                text: "\n\n> quoted".to_owned(),
+                html: "<p><br></p><blockquote type=\"cite\">quoted</blockquote>".to_owned(),
+            }),
+        });
         for source in [
             crate::DraftSource::Message(MessageId::new(9)),
             crate::DraftSource::Outbox(crate::OutboxId::new(4)),

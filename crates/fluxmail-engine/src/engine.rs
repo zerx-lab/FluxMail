@@ -473,9 +473,9 @@ impl Engine {
             Query::AutocryptSetupCode => self
                 .autocrypt_setup_code()
                 .map(Response::AutocryptSetupCode),
-            Query::QuotedDraft { request } => {
-                self.quoted_draft(&request).map(Response::QuotedDraft)
-            }
+            Query::QuotedDraft { request } => self
+                .quoted_draft(&request)
+                .map(|(draft, unsigned)| Response::QuotedDraft { draft, unsigned }),
             Query::EditableDraft { source, compose } => self
                 .editable_draft(source, compose)
                 .map(|draft| Response::EditableDraft(Box::new(draft))),

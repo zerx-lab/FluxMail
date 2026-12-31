@@ -318,9 +318,10 @@ pub(super) struct Parts<E> {
     pub(super) protection: Signal<Option<Protection>>,
     /// The writer chose the protection: a recommendation no longer may.
     pub(super) chosen: Signal<bool>,
-    /// The draft was encrypted when it was taken up again, and holds a quote
-    /// whose original is not known here.
-    pub(super) sealed: bool,
+    /// The quote may hold what was encrypted, and no message here says so:
+    /// that of an encrypted draft taken up again, or of an original that a
+    /// mailbox switch took.
+    pub(super) sealed: Signal<bool>,
     /// Whether a draft was encrypted when it was taken up again: one that was
     /// not has been in the clear already. `None` for a new message.
     pub(super) was_encrypted: Option<bool>,
@@ -437,7 +438,7 @@ impl<E: Fn() + Copy + 'static> Security<E> {
         untracked(|| {
             let protection = self.parts.protection.get();
             let subject = self.parts.subject();
-            let sealed = self.parts.sealed;
+            let sealed = self.parts.sealed.get();
             let advise = sends && protection.is_none() && !self.parts.chosen.get();
             let quotes = self.parts.quote.with(|quote| {
                 quote

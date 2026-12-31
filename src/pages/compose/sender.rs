@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeSet, rc::Rc};
 
-use fluxmail_proto::{AttachmentContent, Draft, MessageId, ServerSettings};
+use fluxmail_proto::{AttachmentContent, Draft, MessageId, QuotedBody, ServerSettings};
 use nsh_core::prelude::*;
 
 use super::AttachedFile;
@@ -34,6 +34,17 @@ fn mailbox(settings: &ServerSettings) -> Option<String> {
     }
 }
 
+/// What of a draft leans on stored messages.
+#[derive(Clone, Copy)]
+pub(super) struct Links {
+    pub(super) quote: Signal<Option<Rc<Draft>>>,
+    pub(super) unsigned: Signal<Option<Rc<QuotedBody>>>,
+    pub(super) sealed: Signal<bool>,
+    pub(super) files: Signal<Vec<AttachedFile>>,
+    /// Whether a quote whose original cannot be read counts as encrypted.
+    pub(super) doubts: bool,
+}
+
 /// The stored message the engine reads this file from when the draft is
 /// saved or sent; staged files and typed bytes need none.
 fn stored_in(file: &AttachedFile) -> Option<MessageId> {
@@ -47,14 +58,11 @@ fn stored_in(file: &AttachedFile) -> Option<MessageId> {
 
 /// Which of the messages the draft leans on are no longer stored: another
 /// mailbox took their place.
-async fn missing(
-    store: Store,
-    quote: Signal<Option<Rc<Draft>>>,
-    files: Signal<Vec<AttachedFile>>,
-) -> Result<BTreeSet<MessageId>, Message> {
-    let mut wanted: BTreeSet<_> =
-        files.with_untracked(|files| files.iter().filter_map(stored_in).collect());
-    quote.with_untracked(|quote| {
+async fn missing(store: Store, links: Links) -> Result<BTreeSet<MessageId>, Message> {
+    let mut wanted: BTreeSet<_> = links
+        .files
+        .with_untracked(|files| files.iter().filter_map(stored_in).collect());
+    links.quote.with_untracked(|quote| {
         if let Some(draft) = quote {
             wanted.extend(draft.reply_of.into_iter().chain(draft.forward_of));
         }
@@ -72,20 +80,18 @@ async fn missing(
     Ok(gone)
 }
 
-/// Lets go of the messages `gone`: the quoted text stays, but it answers
-/// nothing any more, and the files read from them leave the draft.
-pub(super) fn let_go(
-    quote: Signal<Option<Rc<Draft>>>,
-    files: Signal<Vec<AttachedFile>>,
-    next: &ComposeSender,
-    gone: &BTreeSet<MessageId>,
-) {
+/// Lets go of the messages `gone`: the quoted text stays, without the last
+/// sender's signature, but it answers nothing any more, and the files read
+/// from them leave the draft.
+pub(super) fn let_go(links: Links, next: &ComposeSender, gone: &BTreeSet<MessageId>) {
     let lost = |message: Option<MessageId>| message.is_some_and(|id| gone.contains(&id));
+    let Links { quote, files, .. } = links;
     if quote.with_untracked(|quote| {
         quote
             .as_ref()
             .is_some_and(|draft| lost(draft.reply_of) || lost(draft.forward_of))
     }) {
+        let unsigned = links.unsigned.get_untracked();
         quote.update(|quote| {
             if let Some(draft) = quote {
                 let draft = Rc::make_mut(draft);
@@ -94,6 +100,14 @@ pub(super) fn let_go(
                 draft.account = next.account;
                 draft.identity = Some(next.identity);
                 draft.expected_sender = Some(next.address.to_string());
+                if let Some(body) = unsigned {
+                    draft.text = Some(body.text.clone());
+                    draft.html = Some(body.html.clone());
+                }
+                // Nothing can be asked about the original from here on.
+                if links.doubts && (draft.text.is_some() || draft.html.is_some()) {
+                    links.sealed.set(true);
+                }
             }
         });
     }
@@ -105,14 +119,13 @@ pub(super) fn let_go(
 async fn confirm(
     store: Store,
     next: &ComposeSender,
-    quote: Signal<Option<Rc<Draft>>>,
-    files: Signal<Vec<AttachedFile>>,
+    links: Links,
     sources: Option<&str>,
 ) -> Result<Option<BTreeSet<MessageId>>, Message> {
     if !store.sender_current(next) {
         return Err(CHANGED);
     }
-    let gone = missing(store, quote, files).await?;
+    let gone = missing(store, links).await?;
     let account = store
         .accounts()
         .into_iter()
@@ -126,7 +139,7 @@ async fn confirm(
     if let Some(name) = account.settings.as_ref().and_then(mailbox) {
         lines.push(name);
     }
-    let (kept, dropped) = files.with_untracked(|files| {
+    let (kept, dropped) = links.files.with_untracked(|files| {
         let dropped = files
             .iter()
             .filter(|file| stored_in(file).is_some_and(|id| gone.contains(&id)))
@@ -135,7 +148,7 @@ async fn confirm(
         (files.len() - dropped.len(), dropped)
     });
     lines.push(nsh_core::t!("compose.mailbox.preserve", count = kept));
-    if quote.with_untracked(|quote| {
+    if links.quote.with_untracked(|quote| {
         quote.as_ref().is_some_and(|draft| {
             draft
                 .reply_of
@@ -175,11 +188,10 @@ async fn confirm(
 pub(super) async fn rebind(
     store: Store,
     next: &ComposeSender,
-    quote: Signal<Option<Rc<Draft>>>,
-    files: Signal<Vec<AttachedFile>>,
+    links: Links,
     sources: Option<&str>,
 ) -> Option<BTreeSet<MessageId>> {
-    confirm(store, next, quote, files, sources)
+    confirm(store, next, links, sources)
         .await
         .unwrap_or_else(|error| {
             store.report("compose.sender_refresh_failed", error);

@@ -1,6 +1,6 @@
 use fluxmail_proto::{
     AttachmentContent, Command, ComposeId, Draft, EmailAddress, IdentityFields, MailboxRole,
-    MessageId, Query, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, Response,
+    MessageId, Query, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, QuotedBody, Response,
     SignaturePosition,
 };
 
@@ -50,6 +50,10 @@ fn start_in(folder: &str, raw: &str) -> (Rig, MessageId) {
 }
 
 fn quote(rig: &Rig, message: MessageId, kind: QuoteKind) -> Draft {
+    quoted(rig, message, kind).0
+}
+
+fn quoted(rig: &Rig, message: MessageId, kind: QuoteKind) -> (Draft, Option<QuotedBody>) {
     match rig
         .engine
         .query(Query::QuotedDraft {
@@ -64,7 +68,7 @@ fn quote(rig: &Rig, message: MessageId, kind: QuoteKind) -> Draft {
         })
         .unwrap()
     {
-        Response::QuotedDraft(draft) => draft,
+        Response::QuotedDraft { draft, unsigned } => (draft, unsigned),
         response => panic!("{response:?}"),
     }
 }
@@ -223,7 +227,7 @@ fn moving_an_incoming_message_to_sent_does_not_turn_its_recipients_into_reply_ta
         panic!("not identities");
     };
     let writer = identities.first().unwrap();
-    let Response::QuotedDraft(reply) = rig
+    let Response::QuotedDraft { draft: reply, .. } = rig
         .engine
         .query(Query::QuotedDraft {
             request: QuoteRequest {
@@ -450,11 +454,20 @@ fn the_signature_sits_above_or_below_the_quote_as_the_identity_says() {
             })
             .unwrap();
 
-        let text = quote(&rig, id, QuoteKind::Reply).text.unwrap();
+        let (draft, unsigned) = quoted(&rig, id, QuoteKind::Reply);
 
+        let text = draft.text.unwrap();
         let signature = text.find("Ada Lovelace").unwrap();
         let quoted = text.find("> Hello").unwrap();
         assert_eq!(signature < quoted, above, "{text:?}");
+        // The same quote, for a sender chosen once the original is gone.
+        let unsigned = unsigned.unwrap();
+        assert!(unsigned.text.contains("> Hello"), "{unsigned:?}");
+        assert!(unsigned.html.contains("Hello"), "{unsigned:?}");
+        assert!(
+            !unsigned.text.contains("Ada Lovelace") && !unsigned.html.contains("Ada Lovelace"),
+            "{unsigned:?}"
+        );
     }
 }
 

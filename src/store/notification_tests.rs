@@ -246,8 +246,8 @@ impl Backend for ScriptedBackend {
                 }]))
                 .unwrap(),
             ),
-            Query::QuotedDraft { request } => Response::QuotedDraft(
-                serde_json::from_value(serde_json::json!({
+            Query::QuotedDraft { request } => Response::QuotedDraft {
+                draft: serde_json::from_value(serde_json::json!({
                     "compose": request.compose, "account": ACCOUNT, "identity": 1,
                     "to": [{"name": "Partner", "address": "reply@outside.example"}],
                     "cc": [], "bcc": [],
@@ -256,7 +256,8 @@ impl Backend for ScriptedBackend {
                     "forward_of": null, "request_receipt": false, "protection": null
                 }))
                 .unwrap(),
-            ),
+                unsigned: None,
+            },
             // What the composer asks before it quotes.
             Query::MessageSummary { id } if ENCRYPTED_MAIL.get() => {
                 Response::MessageSummary(delivery(id.get()))

@@ -8,7 +8,7 @@
 
 use fluxmail_proto::{
     Attachment, AttachmentContent, Correspondent, Draft, Identity, MailboxRole, MessageSummary,
-    NewAttachment, QuoteKind, QuoteRequest,
+    NewAttachment, QuoteKind, QuoteRequest, QuotedBody,
 };
 
 use super::Engine;
@@ -22,8 +22,12 @@ use crate::sanitize::{self, Remote};
 use crate::{Error, parse};
 
 impl Engine {
-    /// A draft that answers or forwards the message as `request` asks.
-    pub(super) fn quoted_draft(&self, request: &QuoteRequest) -> Result<Draft, Error> {
+    /// A draft that answers or forwards the message as `request` asks, and
+    /// its quote without the signature when it holds one.
+    pub(super) fn quoted_draft(
+        &self,
+        request: &QuoteRequest,
+    ) -> Result<(Draft, Option<QuotedBody>), Error> {
         let message = request.message;
         let body = self.message_body(message)?;
         let (
@@ -111,7 +115,7 @@ impl Engine {
             )
         };
 
-        let (to, cc, subject, text, html, attachments, reply_of, forward_of) = match request.kind {
+        let (to, cc, subject, quoted, attachments, reply_of, forward_of) = match request.kind {
             QuoteKind::Reply | QuoteKind::ReplyAll => {
                 let (to, cc) = if ambiguous {
                     (Vec::new(), Vec::new())
@@ -126,11 +130,7 @@ impl Engine {
                 let attribution =
                     quote::expand(&style.attribution, &original, style.utc_offset_minutes);
                 let quoted = format!("{attribution}\n{}", quote::quote_text(text));
-                let html = quote::arrange_html(
-                    &quote::quote_html(&attribution, &html_source()),
-                    html_signature.as_deref(),
-                    position,
-                );
+                let html = quote::quote_html(&attribution, &html_source());
                 // The images the quote shows are the answer's too. One that
                 // is only marked inline is not: nothing in the answer names
                 // it, so it would go out as an attached file.
@@ -150,43 +150,28 @@ impl Engine {
                     to,
                     cc,
                     quote::reply_subject(&summary.subject),
-                    Some(quote::arrange_text(
-                        &quoted,
-                        text_signature.as_deref(),
-                        position,
-                    )),
-                    Some(html),
+                    Some((quoted, html)),
                     attachments,
                     Some(message),
                     None,
                 )
             }
-            QuoteKind::ForwardInline => {
-                let html = quote::arrange_html(
-                    &quote::forward_html(style, &original, &html_source()),
-                    html_signature.as_deref(),
-                    position,
-                );
-                (
-                    Vec::new(),
-                    Vec::new(),
-                    quote::forward_subject(&summary.subject),
-                    Some(quote::arrange_text(
-                        &quote::forward_text(style, &original, text),
-                        text_signature.as_deref(),
-                        position,
-                    )),
-                    Some(html),
-                    carried(message, body.attachments.iter().chain(&body.calendars)),
-                    None,
-                    Some(message),
-                )
-            }
+            QuoteKind::ForwardInline => (
+                Vec::new(),
+                Vec::new(),
+                quote::forward_subject(&summary.subject),
+                Some((
+                    quote::forward_text(style, &original, text),
+                    quote::forward_html(style, &original, &html_source()),
+                )),
+                carried(message, body.attachments.iter().chain(&body.calendars)),
+                None,
+                Some(message),
+            ),
             QuoteKind::ForwardAttachment => (
                 Vec::new(),
                 Vec::new(),
                 quote::forward_subject(&summary.subject),
-                text_signature.map(|signature| format!("\n\n{signature}")),
                 None,
                 vec![NewAttachment {
                     name: quote::attachment_name(&summary.subject),
@@ -198,7 +183,33 @@ impl Engine {
                 Some(message),
             ),
         };
-        Ok(Draft {
+        // For a client that changes the sender once the original is gone.
+        let unsigned = quoted
+            .as_ref()
+            .filter(|_| text_signature.is_some() || html_signature.is_some())
+            .map(|(text, html)| QuotedBody {
+                text: quote::arrange_text(text, None, position),
+                html: quote::arrange_html(html, None, position),
+            });
+        let (text, html) = match quoted {
+            Some((text, html)) => (
+                Some(quote::arrange_text(
+                    &text,
+                    text_signature.as_deref(),
+                    position,
+                )),
+                Some(quote::arrange_html(
+                    &html,
+                    html_signature.as_deref(),
+                    position,
+                )),
+            ),
+            None => (
+                text_signature.map(|signature| format!("\n\n{signature}")),
+                None,
+            ),
+        };
+        let draft = Draft {
             compose: request.compose,
             account: account.id,
             expected_mailbox: Some(account.mailbox_fingerprint()),
@@ -226,7 +237,8 @@ impl Engine {
             headers: Vec::new(),
             invitation: None,
             deliver_by: None,
-        })
+        };
+        Ok((draft, unsigned))
     }
 }
 

@@ -86,7 +86,10 @@ pub(in crate::store::list_view_tests) fn response(query: &Query) -> Option<Respo
         _ => {}
     }
     Some(if matches!(query, Query::QuotedDraft { .. }) {
-        Response::QuotedDraft(draft)
+        Response::QuotedDraft {
+            draft,
+            unsigned: None,
+        }
     } else {
         Response::EditableDraft(Box::new(EditableDraft {
             draft,

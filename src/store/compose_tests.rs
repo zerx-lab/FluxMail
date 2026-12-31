@@ -360,8 +360,8 @@ impl Backend for Scripted {
                 }])
             }
             Query::QuotedDraft { request } if self.case.forwards.is_some() => {
-                Response::QuotedDraft(
-                    serde_json::from_value(serde_json::json!({
+                Response::QuotedDraft {
+                    draft: serde_json::from_value(serde_json::json!({
                         "compose": request.compose, "account": ACCOUNT, "identity": 1,
                         "to": [{"name": null, "address": GRACE}], "cc": [], "bcc": [],
                         "subject": "Fwd: Orbit", "text": "The orbit.", "html": null,
@@ -377,12 +377,13 @@ impl Backend for Scripted {
                         "request_receipt": false, "protection": null
                     }))
                     .unwrap(),
-                )
+                    unsigned: None,
+                }
             }
             Query::Attachment { .. } => Response::Attachment(fluxmail_proto::Bytes(FILE.to_vec())),
             Query::StageAttachment { .. } => Response::StageAttachment("staged".to_owned()),
-            Query::QuotedDraft { request } => Response::QuotedDraft(
-                serde_json::from_value(serde_json::json!({
+            Query::QuotedDraft { request } => Response::QuotedDraft {
+                draft: serde_json::from_value(serde_json::json!({
                     "compose": request.compose, "account": ACCOUNT, "identity": 1,
                     "to": [{"name": null, "address": GRACE}], "cc": [], "bcc": [],
                     "subject": "Re: Orbit", "text": "The secret orbit.", "html": null,
@@ -390,7 +391,8 @@ impl Backend for Scripted {
                     "request_receipt": false, "protection": null
                 }))
                 .unwrap(),
-            ),
+                unsigned: None,
+            },
             Query::Accounts => Response::Accounts(vec![Account {
                 id: ACCOUNT,
                 display_name: "Ada".to_owned(),

@@ -122,7 +122,7 @@ fn quoted(engine: &Engine, message: MessageId, kind: QuoteKind) -> Draft {
         })
         .unwrap()
     {
-        Response::QuotedDraft(draft) => draft,
+        Response::QuotedDraft { draft, .. } => draft,
         response => panic!("unexpected response: {response:?}"),
     }
 }
