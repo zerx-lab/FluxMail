@@ -17,6 +17,7 @@ impl Panel {
                 invoice_count: line.invoice_count,
                 receipt: line.receipt.standalone(),
                 notes_included: false,
+                supplement: true,
             })
             .collect::<Rc<[_]>>();
         let mut body = vec![nsh_core::t!(

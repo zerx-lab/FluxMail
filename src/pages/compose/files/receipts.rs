@@ -69,6 +69,12 @@ async fn current(store: Store, source: &ReceiptSource, account: AccountId) -> bo
         if !source.notes_included {
             receipt.note.clear();
         }
+        // A new claim is for pending expenses only. On an explicit
+        // supplement the user may already have recorded the submission.
+        // Do not relax any identity, amount or original-file check.
+        if source.supplement && receipt.status == ExpenseStatus::Submitted {
+            receipt.status = ExpenseStatus::Pending;
+        }
         receipt.status == ExpenseStatus::Pending && receipt == source.receipt
     });
     matches.next().is_some() && matches.next().is_none()

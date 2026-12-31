@@ -75,6 +75,8 @@ pub(crate) struct ReceiptSource {
     pub(crate) receipt: fluxmail_proto::Expense,
     pub(crate) invoice_count: usize,
     pub(crate) notes_included: bool,
+    /// A returned invoice may already be marked submitted on the source.
+    pub(crate) supplement: bool,
 }
 
 /// A message to resume in the full editor, including a local handoff.

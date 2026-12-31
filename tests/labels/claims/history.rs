@@ -120,3 +120,37 @@ fn payments_can_be_undone_on_a_phone_without_deleting_the_source_record() {
     app.wait_for("text:/No saved batches/").unwrap();
     assert_eq!(db(dir.path()).message_record(hotel).unwrap(), original);
 }
+
+#[test]
+fn a_returned_submitted_invoice_offers_its_original_only_until_reimbursed() {
+    let dir = tempdir().unwrap();
+    let hotel = originals(dir.path());
+    save_batch(dir.path());
+    let status = |state| {
+        let mut db = db(dir.path());
+        let mut record = db.message_record(hotel).unwrap().unwrap();
+        record.expense.as_mut().unwrap().status = state;
+        db.set_message_record(hotel, &record).unwrap();
+    };
+    status(ExpenseStatus::Submitted);
+    let mut app = desktop(dir.path());
+    history(&mut app);
+    app.press(HOTEL_LINE).unwrap();
+    app.wait_for("role:switch[Needs supplement]").unwrap();
+    app.press("role:switch[Needs supplement]").unwrap();
+    app.wait_for("text:/Needs files · Paid USD/").unwrap();
+    app.press(BACK).unwrap();
+    app.wait_for("role:button[Supplement · 1]").unwrap();
+    app.press("role:button[Supplement · 1]").unwrap();
+    app.wait_for(FROM).unwrap();
+    app.press(DRAFT).unwrap();
+    app.wait_for(SOURCE_MENU).unwrap();
+    original_picker(&mut app);
+    app.press(CHOOSE).unwrap();
+    status(ExpenseStatus::Reimbursed);
+    app.press(ADD).unwrap();
+    app.wait_for("text:/The source changed or was removed/")
+        .unwrap();
+    assert!(!app.screen().matches(REMOVE).unwrap());
+    assert!(db(dir.path()).outbox(None).unwrap().is_empty());
+}
