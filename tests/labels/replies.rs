@@ -6,6 +6,8 @@ use fluxmail_proto::{IdentityFields, MessageId, OutboxKind, SignaturePosition};
 
 #[path = "replies/checklist.rs"]
 mod checklist;
+#[path = "replies/register.rs"]
+mod register;
 
 const OPEN: &str = "role:menuitem[Review replies by person…]";
 const PANEL: &str = "id:recipient-replies";

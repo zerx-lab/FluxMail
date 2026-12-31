@@ -607,6 +607,17 @@ fn form(
                         "organizer.remove.detail",
                     )
                 };
+                let has_reviews = kind == Kind::Task
+                    && before
+                        .task
+                        .iter()
+                        .chain(&before.other_tasks)
+                        .any(|task| !task.reviews.is_empty());
+                let detail = if has_reviews {
+                    "office.decision.remove"
+                } else {
+                    detail
+                };
                 match ui::confirm_destructive(title, detail, remove_label).await {
                     Ok(true) => {}
                     answer => {
@@ -705,6 +716,12 @@ fn form(
             let options = view()
                 .gap_3()
                 .child(labels)
+                .child(dynamic(move || {
+                    let count =
+                        draft.with(|record| record.task.as_ref().map(|task| task.reviews.len()))?;
+                    (count > 0)
+                        .then(|| ui::note(nsh_core::t!("office.decision.saved", count = count)))
+                }))
                 .child(dynamic(move || {
                     let task = draft.with(|record| record.task.clone())?;
                     let label = if let Some(event) = task.activity.last() {
